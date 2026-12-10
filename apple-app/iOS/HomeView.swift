@@ -1,0 +1,223 @@
+import SwiftUI
+
+struct HomeView: View {
+    @EnvironmentObject var appState: AppState
+    @State private var showSettings = false
+    @State private var selectedSource: SourceItem? = nil
+    @State private var quickPlaySession: PlaybackRequest? = nil
+
+    private let columns = [
+        GridItem(.adaptive(minimum: 150, maximum: 220), spacing: 14)
+    ]
+
+    var body: some View {
+        NavigationView {
+            ZStack {
+                LxbTheme.backgroundGradient
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        headerBar
+
+                        if let msg = appState.announcementMessage {
+                            announcementCard(title: appState.announcementTitle, message: msg)
+                        }
+
+                        if let err = appState.errorMessage {
+                            errorBanner(err)
+                        }
+
+                        if !appState.recents.isEmpty {
+                            recentStrip
+                        }
+
+                        sourcesGrid
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 10)
+                    .padding(.bottom, 28)
+                }
+                .refreshable {
+                    await appState.bootstrap()
+                }
+
+                NavigationLink(
+                    destination: Group {
+                        if let src = selectedSource {
+                            CatalogView(source: src)
+                        }
+                    },
+                    isActive: Binding(
+                        get: { selectedSource != nil },
+                        set: { if !$0 { selectedSource = nil } }
+                    )
+                ) {
+                    EmptyView()
+                }
+                .hidden()
+            }
+            .navigationBarHidden(true)
+            .sheet(isPresented: $showSettings) {
+                SettingsView()
+            }
+            .fullScreenCover(item: $quickPlaySession) { req in
+                PlayerScreen(request: req)
+            }
+        }
+        .navigationViewStyle(.stack)
+    }
+
+    private var headerBar: some View {
+        HStack(spacing: 12) {
+            Image("LuXuBuLogo")
+                .resizable()
+                .scaledToFit()
+                .frame(height: 38)
+
+            Spacer()
+
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(appState.activeHost == BackendClient.primaryHost ? Color.green : Color.orange)
+                    .frame(width: 7, height: 7)
+                Text(appState.tierLabel)
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(.white)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .lxbGlassCard(cornerRadius: 10)
+
+            Button {
+                showSettings = true
+            } label: {
+                Image(systemName: "gearshape.fill")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundColor(.white)
+                    .frame(width: 38, height: 38)
+                    .lxbGlassCard(cornerRadius: 11)
+            }
+        }
+    }
+
+    private func announcementCard(title: String?, message: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if let t = title, !t.isEmpty {
+                Text(t)
+                    .font(.subheadline.weight(.bold))
+                    .foregroundColor(LxbTheme.accentCyan)
+            }
+            Text(message)
+                .font(.footnote)
+                .foregroundColor(.white.opacity(0.9))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .lxbGlassCard(active: false, cornerRadius: 12)
+    }
+
+    private func errorBanner(_ err: String) -> some View {
+        HStack {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundColor(.orange)
+            Text(err)
+                .font(.footnote)
+                .foregroundColor(.white)
+            Spacer()
+            Button("Thử lại") {
+                Task { await appState.bootstrap() }
+            }
+            .font(.footnote.weight(.bold))
+            .foregroundColor(LxbTheme.accentCyan)
+        }
+        .padding(12)
+        .lxbGlassCard(cornerRadius: 12)
+    }
+
+    private var recentStrip: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Xem gần đây")
+                .font(.headline)
+                .foregroundColor(.white)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
+                    ForEach(appState.recents.prefix(12)) { rec in
+                        Button {
+                            let ch = rec.toChannelItem()
+                            quickPlaySession = PlaybackRequest(
+                                channel: ch,
+                                sourceId: rec.sourceId,
+                                siblingChannels: [ch],
+                                episodes: [],
+                                currentEpisodeIndex: 0
+                            )
+                        } label: {
+                            VStack(spacing: 6) {
+                                RemotePosterImage(urlString: rec.logo, contentMode: .fit)
+                                    .frame(width: 116, height: 68)
+                                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                Text(rec.name)
+                                    .font(.caption.weight(.medium))
+                                    .foregroundColor(.white)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.center)
+                                    .frame(width: 116, height: 32, alignment: .top)
+                            }
+                            .padding(8)
+                            .lxbGlassCard(cornerRadius: 12)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+    }
+
+    private var sourcesGrid: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Danh sách nguồn")
+                .font(.headline)
+                .foregroundColor(.white)
+
+            LazyVGrid(columns: columns, spacing: 14) {
+                ForEach(appState.sources) { src in
+                    Button {
+                        selectedSource = src
+                    } label: {
+                        VStack(spacing: 12) {
+                            ZStack {
+                                Circle()
+                                    .fill(LxbTheme.accentCyan.opacity(0.14))
+                                    .frame(width: 56, height: 56)
+                                Image(systemName: iconForSource(src))
+                                    .font(.system(size: 25, weight: .semibold))
+                                    .foregroundColor(LxbTheme.accentCyan)
+                            }
+                            Text(src.name)
+                                .font(.subheadline.weight(.bold))
+                                .foregroundColor(.white)
+                                .multilineTextAlignment(.center)
+                                .lineLimit(2)
+                                .frame(minHeight: 34)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 18)
+                        .padding(.horizontal, 10)
+                        .lxbGlassCard(cornerRadius: 14)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    private func iconForSource(_ src: SourceItem) -> String {
+        if src.isSports { return "sportscourt" }
+        if src.isTivi { return "tv.fill" }
+        if src.isYoutube { return "music.mic" }
+        if src.isFilm4k { return "4k.tv.fill" }
+        if src.isMovie { return "film.fill" }
+        return "play.rectangle.fill"
+    }
+}

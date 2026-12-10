@@ -1,0 +1,199 @@
+import Foundation
+
+public struct AccessResponse: Decodable, Sendable {
+    public let ok: Bool
+    public let updateRequired: Bool?
+    public let updateAvailable: Bool?
+    public let activationRequired: Bool?
+    public let token: String?
+    public let expires: Int64?
+    public let serverTime: Int64?
+    public let tier: String?
+    public let sessionType: String?
+    public let credentialType: String?
+    public let activationMode: String?
+    public let policyMode: String?
+    public let accessStatus: String?
+    public let homeTitle: String?
+    public let message: String?
+    public let announcement: AnnouncementPayload?
+    public let iosUpdate: IosUpdatePayload?
+}
+
+public struct AnnouncementPayload: Decodable, Sendable {
+    public let enabled: Bool?
+    public let title: String?
+    public let message: String?
+}
+
+public struct IosUpdatePayload: Decodable, Sendable {
+    public let ok: Bool?
+    public let enabled: Bool?
+    public let versionCode: Int?
+    public let versionName: String?
+    public let url: String?
+    public let tipaUrl: String?
+    public let sourceUrl: String?
+    public let appPageUrl: String?
+    public let sha256: String?
+    public let releaseNotes: String?
+    public let updateAvailable: Bool?
+}
+
+public struct SourceItem: Identifiable, Hashable, Codable, Sendable {
+    public let id: String
+    public let name: String
+    public let url: String
+    public let isFilm4k: Bool
+    public let isMovie: Bool
+    public let isSports: Bool
+    public let isTivi: Bool
+    public let isYoutube: Bool
+    public let searchUrl: String?
+
+    public init(
+        id: String,
+        name: String,
+        url: String,
+        isFilm4k: Bool = false,
+        isMovie: Bool = false,
+        isSports: Bool = false,
+        isTivi: Bool = false,
+        isYoutube: Bool = false,
+        searchUrl: String? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.url = url
+        self.isFilm4k = isFilm4k
+        self.isMovie = isMovie
+        self.isSports = isSports
+        self.isTivi = isTivi
+        self.isYoutube = isYoutube
+        self.searchUrl = searchUrl
+    }
+}
+
+public struct ChannelItem: Identifiable, Hashable, Codable, Sendable {
+    public let id: String
+    public let name: String
+    public let url: String
+    public let logo: String
+    public let group: String
+    public let episodesUrl: String?
+    public let referer: String
+    public let origin: String
+    public let userAgent: String
+    public let isInfoCard: Bool
+
+    public init(
+        id: String,
+        name: String,
+        url: String,
+        logo: String,
+        group: String,
+        episodesUrl: String? = nil,
+        referer: String = "",
+        origin: String = "",
+        userAgent: String = "",
+        isInfoCard: Bool = false
+    ) {
+        self.id = id
+        self.name = name
+        self.url = url
+        self.logo = logo
+        self.group = group
+        self.episodesUrl = episodesUrl
+        self.referer = referer
+        self.origin = origin
+        self.userAgent = userAgent
+        self.isInfoCard = isInfoCard
+    }
+
+    public var isSportsSeekable: Bool {
+        let g = group.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+        if g.contains("high light") || g.contains("highlight") || g.contains("full match") || g.contains("fullmatch") {
+            return true
+        }
+        let u = url.lowercased()
+        return u.contains("/hl?id=") || u.contains("xoilac-fullmatch") || u.contains("highlight")
+    }
+}
+
+public struct EpisodeItem: Identifiable, Hashable, Codable, Sendable {
+    public let id: String
+    public let name: String
+    public let server: String
+    public let url: String
+
+    public init(id: String = UUID().uuidString, name: String, server: String, url: String) {
+        self.id = id
+        self.name = name
+        self.server = server
+        self.url = url
+    }
+}
+
+public struct WatchFilmDetail: Sendable {
+    public let title: String
+    public let poster: String
+    public let episodes: [EpisodeItem]
+    public let firstUrl: String
+}
+
+public struct MovieSearchItem: Identifiable, Hashable, Sendable {
+    public let id: String
+    public let slug: String
+    public let name: String
+    public let poster: String
+    public let lang: String
+    public let year: String
+    public let episodesUrl: String
+    public let playUrl: String
+}
+
+public struct ResumeRecord: Codable, Sendable {
+    public let key: String
+    public let title: String
+    public let poster: String
+    public let url: String
+    public let episodeName: String?
+    public let positionSeconds: Double
+    public let durationSeconds: Double
+    public let updatedAt: TimeInterval
+}
+
+public struct FavoriteRecord: Identifiable, Codable, Hashable, Sendable {
+    public var id: String { key }
+    public let key: String
+    public let sourceId: String
+    public let name: String
+    public let url: String
+    public let logo: String
+    public let group: String
+    public let episodesUrl: String?
+    public let referer: String
+    public let origin: String
+    public let userAgent: String
+    public let addedAt: TimeInterval
+
+    public func toChannelItem() -> ChannelItem {
+        ChannelItem(
+            id: key,
+            name: name,
+            url: url,
+            logo: logo,
+            group: group,
+            episodesUrl: episodesUrl,
+            referer: referer,
+            origin: origin,
+            userAgent: userAgent,
+            isInfoCard: false
+        )
+    }
+}
+
+public enum ServerMode: String, Codable, Sendable {
+    case auto = "auto"
+    case standby = "standby"
+}
