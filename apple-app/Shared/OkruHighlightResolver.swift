@@ -42,7 +42,11 @@ public actor OkruHighlightResolver {
         if let cached = cache[okruId], Date().timeIntervalSince(cached.fetchedAt) < 60 {
             return cached
         }
-        guard let hlsUrl = await fetchHlsUrlFromDk(okruId: okruId) ?? fetchHlsUrlFromEmbed(okruId: okruId) else {
+        var hlsUrl = await fetchHlsUrlFromDk(okruId: okruId)
+        if hlsUrl == nil {
+            hlsUrl = await fetchHlsUrlFromEmbed(okruId: okruId)
+        }
+        guard let hlsUrl else {
             return nil
         }
         guard let url = URL(string: hlsUrl) else { return nil }
