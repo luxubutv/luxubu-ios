@@ -18,6 +18,7 @@ public struct AccessResponse: Decodable, Sendable {
     public let message: String?
     public let announcement: AnnouncementPayload?
     public let iosUpdate: IosUpdatePayload?
+    public let tvosUpdate: IosUpdatePayload?
 }
 
 public struct AnnouncementPayload: Decodable, Sendable {

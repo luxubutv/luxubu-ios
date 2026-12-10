@@ -1,0 +1,81 @@
+name: Build LuXuBu TV Apple TV (tvOS IPA)
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'apple-app/Shared/**'
+      - 'apple-app/tvOS/**'
+      - 'apple-app/project.yml'
+      - '.github/workflows/build-tvos.yml'
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: 'Version Name (vd: 1.0.0)'
+        required: true
+        default: '1.0.0'
+      build_number:
+        description: 'Build Number (vd: 1)'
+        required: true
+        default: '1'
+
+jobs:
+  build-tvos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen & ldid
+        run: |
+          brew install xcodegen ldid
+
+      - name: Generate Xcode Project
+        working-directory: apple-app
+        run: |
+          xcodegen generate
+
+      - name: Build LuXuBuTV.app (Release appletvos arm64)
+        working-directory: apple-app
+        env:
+          VER_NAME: ${{ github.event.inputs.version_name || '1.0.0' }}
+          BUILD_NUM: ${{ github.event.inputs.build_number || '1' }}
+        run: |
+          xcodebuild \
+            -project LuXuBuTV.xcodeproj \
+            -scheme LuXuBuTV-AppleTV \
+            -configuration Release \
+            -sdk appletvos \
+            -destination 'generic/platform=tvOS' \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            MARKETING_VERSION="$VER_NAME" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUM" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            -derivedDataPath build-tvos \
+            build
+
+      - name: Package LuXuBuTV-AppleTV.ipa
+        working-directory: apple-app
+        run: |
+          set -e
+          rm -rf dist/stage-tvos
+          mkdir -p dist/stage-tvos/Payload
+          cp -R build-tvos/Build/Products/Release-appletvos/LuXuBuTV.app dist/stage-tvos/Payload/
+          rm -rf dist/stage-tvos/Payload/LuXuBuTV.app/_CodeSignature
+          ldid -Sentitlements-trollstore.plist dist/stage-tvos/Payload/LuXuBuTV.app/LuXuBuTV
+          (cd dist/stage-tvos && zip -qry ../LuXuBuTV-AppleTV.ipa Payload)
+          shasum -a 256 dist/LuXuBuTV-AppleTV.ipa > dist/LuXuBuTV-tvos.sha256
+          ls -lh dist/LuXuBuTV-AppleTV.ipa
+          cat dist/LuXuBuTV-tvos.sha256
+
+      - name: Upload Apple TV IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LuXuBuTV-AppleTV-${{ github.event.inputs.version_name || '1.0.0' }}-b${{ github.event.inputs.build_number || '1' }}
+          path: |
+            apple-app/dist/LuXuBuTV-AppleTV.ipa
+            apple-app/dist/LuXuBuTV-tvos.sha256

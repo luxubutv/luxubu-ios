@@ -8,7 +8,11 @@ import UIKit
 public final class KeychainStore: @unchecked Sendable {
     public static let shared = KeychainStore()
 
+    #if os(tvOS)
+    private let service = "app.luxubu.tvos.storage"
+    #else
     private let service = "app.luxubu.ios.storage"
+    #endif
     private let deviceIdAccount = "device_id_sha256"
     private let tokenAccount = "access_token"
     private let defaults = UserDefaults.standard
@@ -38,7 +42,11 @@ public final class KeychainStore: @unchecked Sendable {
         var seed = UUID().uuidString
         #if canImport(UIKit)
         if let idfv = UIDevice.current.identifierForVendor?.uuidString, !idfv.isEmpty {
+            #if os(tvOS)
+            seed = "luxubu-tvos:\(idfv):\(UUID().uuidString)"
+            #else
             seed = "luxubu-ios:\(idfv):\(UUID().uuidString)"
+            #endif
         }
         #endif
         let digest = SHA256.hash(data: Data(seed.utf8))

@@ -8,12 +8,21 @@ public actor BackendClient {
 
     public static let primaryHost = "luxubu-free-test.tvluxubu.workers.dev"
     public static let standbyHost = "luxubu-free-test.luxubutv.workers.dev"
+    #if os(tvOS)
+    public static let appPackage = "app.luxubu.tvos"
+
+    public static var appVersionName: String {
+        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
+        return short.hasPrefix("tvOS-") ? short : "tvOS-\(short)"
+    }
+    #else
     public static let appPackage = "app.luxubu.ios"
 
     public static var appVersionName: String {
         let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
         return short.hasPrefix("iOS-") ? short : "iOS-\(short)"
     }
+    #endif
 
     public static var appVersionCode: Int {
         let raw = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
@@ -99,11 +108,22 @@ public actor BackendClient {
 
     private func buildAccessPayload(action: String, code: String?, token: String?, skipUpdate: Bool) -> [String: Any] {
         let deviceId = KeychainStore.shared.getOrCreateDeviceId()
+        #if os(tvOS)
+        var modelName = "AppleTV"
+        var osDesc = "tvOS"
+        let deviceKindStr = "tvos"
+        #if canImport(UIKit)
+        modelName = Self.hardwareModelIdentifier()
+        osDesc = "tvOS \(ProcessInfo.processInfo.operatingSystemVersionString)"
+        #endif
+        #else
         var modelName = "iPhone"
         var osDesc = "iOS"
+        let deviceKindStr = "ios"
         #if canImport(UIKit)
         modelName = Self.hardwareModelIdentifier()
         osDesc = "iOS \(ProcessInfo.processInfo.operatingSystemVersionString)"
+        #endif
         #endif
 
         var dict: [String: Any] = [
@@ -111,13 +131,17 @@ public actor BackendClient {
             "device": deviceId,
             "packageName": Self.appPackage,
             "versionCode": Self.appVersionCode,
-            "iosVersionCode": Self.appVersionCode,
             "versionName": Self.appVersionName,
             "deviceManufacturer": "Apple",
             "deviceModel": modelName,
-            "deviceKind": "ios",
+            "deviceKind": deviceKindStr,
             "deviceFirmware": osDesc
         ]
+        #if os(tvOS)
+        dict["tvosVersionCode"] = Self.appVersionCode
+        #else
+        dict["iosVersionCode"] = Self.appVersionCode
+        #endif
         if skipUpdate { dict["skipUpdate"] = true }
         if let c = code?.trimmingCharacters(in: .whitespacesAndNewlines), !c.isEmpty {
             dict["code"] = c
@@ -137,7 +161,11 @@ public actor BackendClient {
             guard let v = el.value as? Int8, v != 0 else { return acc }
             return acc + String(UnicodeScalar(UInt8(v)))
         }
+        #if os(tvOS)
+        return id.isEmpty ? "AppleTV" : id
+        #else
         return id.isEmpty ? "iPhone" : id
+        #endif
     }
 
     // MARK: - Access & Activation
@@ -398,8 +426,13 @@ public actor BackendClient {
     }
 
     public func checkIosUpdate() async -> IosUpdatePayload? {
+        #if os(tvOS)
+        let endpoint = "tvos-update.php"
+        #else
+        let endpoint = "ios-update.php"
+        #endif
         for host in candidateHosts() {
-            guard let url = URL(string: "https://\(host)/getlink/ios-update.php?versionCode=\(Self.appVersionCode)") else { continue }
+            guard let url = URL(string: "https://\(host)/getlink/\(endpoint)?versionCode=\(Self.appVersionCode)") else { continue }
             var req = URLRequest(url: url)
             req.timeoutInterval = 10
             if let (data, resp) = try? await session.data(for: req),
