@@ -1,13 +1,6 @@
 name: Build LuXuBu TV Apple TV (tvOS IPA)
 
 on:
-  push:
-    branches: [ main ]
-    paths:
-      - 'apple-app/Shared/**'
-      - 'apple-app/tvOS/**'
-      - 'apple-app/project.yml'
-      - '.github/workflows/build-tvos.yml'
   workflow_dispatch:
     inputs:
       version_name:
@@ -21,7 +14,7 @@ on:
 
 jobs:
   build-tvos:
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
