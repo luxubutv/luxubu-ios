@@ -56,6 +56,7 @@ struct TvSettingsView: View {
         VStack(alignment: .leading, spacing: 14) {
             row("Phiên bản", "\(BackendClient.appVersionName) (Build \(BackendClient.appVersionCode))")
             row("Gói quyền", appState.tierLabel)
+            row("Hạn sử dụng key", appState.licenseExpiryLabel)
             row("Máy chủ đang dùng", appState.activeHost == BackendClient.primaryHost ? "Chính (tvluxubu)" : "Dự phòng (luxubutv)")
             row("ID thiết bị (Keychain)", String(deviceId.prefix(28)) + "...")
             row("Trang tải bản mới", "https://tvluxubu.pages.dev/")

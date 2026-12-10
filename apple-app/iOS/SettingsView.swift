@@ -55,6 +55,7 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: 10) {
             row("Phiên bản", "\(BackendClient.appVersionName) (Build \(BackendClient.appVersionCode))")
             row("Gói quyền", appState.tierLabel)
+            row("Hạn sử dụng key", appState.licenseExpiryLabel)
             row("Máy chủ đang dùng", appState.activeHost == BackendClient.primaryHost ? "Chính (tvluxubu)" : "Dự phòng (luxubutv)")
 
             HStack {

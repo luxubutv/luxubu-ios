@@ -31,6 +31,7 @@ struct LuXuBuTVApp: App {
 
 struct RootContainerView: View {
     @EnvironmentObject var appState: AppState
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         ZStack {
@@ -57,6 +58,11 @@ struct RootContainerView: View {
         }
         .task {
             await appState.bootstrap()
+        }
+        .onChange(of: scenePhase) { newPhase in
+            if newPhase == .active {
+                appState.handleReturnToForeground()
+            }
         }
         .sheet(isPresented: $appState.showUpdateSheet) {
             if let upd = appState.pendingUpdate {

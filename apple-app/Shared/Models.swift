@@ -19,6 +19,33 @@ public struct AccessResponse: Decodable, Sendable {
     public let announcement: AnnouncementPayload?
     public let iosUpdate: IosUpdatePayload?
     public let tvosUpdate: IosUpdatePayload?
+
+    public func formattedLicenseExpiry() -> String {
+        let sess = (sessionType ?? "").lowercased()
+        if sess == "paid", let exp = expires, exp > 0 {
+            let expDate = Date(timeIntervalSince1970: TimeInterval(exp))
+            let df = DateFormatter()
+            df.locale = Locale(identifier: "vi_VN")
+            df.timeZone = TimeZone(identifier: "Asia/Ho_Chi_Minh") ?? TimeZone(secondsFromGMT: 7 * 3600)
+            df.dateFormat = "dd/MM/yyyy HH:mm"
+            let dateStr = df.string(from: expDate)
+            let refNow = (serverTime ?? 0) > 0 ? Int64(serverTime!) : Int64(Date().timeIntervalSince1970)
+            let remSec = exp - refNow
+            if remSec <= 0 {
+                return "\(dateStr) (đã hết hạn)"
+            }
+            let remDays = remSec / 86400
+            if remDays >= 1 {
+                return "\(dateStr) (còn \(remDays) ngày)"
+            }
+            let remHours = max(1, (remSec + 3599) / 3600)
+            return "\(dateStr) (còn \(remHours) giờ)"
+        }
+        if ok && (sess == "guest" || (activationMode ?? "").lowercased() == "free") {
+            return "Miễn phí (chưa gắn key)"
+        }
+        return ok ? "Đang hoạt động" : "Chưa kích hoạt / Hết hạn"
+    }
 }
 
 public struct AnnouncementPayload: Decodable, Sendable {
