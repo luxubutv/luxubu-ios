@@ -13,11 +13,11 @@ on:
       version_name:
         description: 'Version Name (vd: 1.0.0)'
         required: true
-        default: '1.0.0'
+        default: '1.0.1'
       build_number:
-        description: 'Build Number (vd: 1)'
+        description: 'Build Number (vd: 2)'
         required: true
-        default: '1'
+        default: '2'
 
 jobs:
   build-tvos:
@@ -38,8 +38,8 @@ jobs:
       - name: Build LuXuBuTV.app (Release appletvos arm64)
         working-directory: apple-app
         env:
-          VER_NAME: ${{ github.event.inputs.version_name || '1.0.0' }}
-          BUILD_NUM: ${{ github.event.inputs.build_number || '1' }}
+          VER_NAME: ${{ github.event.inputs.version_name || '1.0.1' }}
+          BUILD_NUM: ${{ github.event.inputs.build_number || '2' }}
         run: |
           xcodebuild \
             -project LuXuBuTV.xcodeproj \
@@ -75,7 +75,7 @@ jobs:
       - name: Upload Apple TV IPA Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: LuXuBuTV-AppleTV-${{ github.event.inputs.version_name || '1.0.0' }}-b${{ github.event.inputs.build_number || '1' }}
+          name: LuXuBuTV-AppleTV-${{ github.event.inputs.version_name || '1.0.1' }}-b${{ github.event.inputs.build_number || '2' }}
           path: |
             apple-app/dist/LuXuBuTV-AppleTV.ipa
             apple-app/dist/LuXuBuTV-tvos.sha256

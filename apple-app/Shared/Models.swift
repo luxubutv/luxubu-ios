@@ -225,3 +225,30 @@ public enum ServerMode: String, Codable, Sendable {
     case auto = "auto"
     case standby = "standby"
 }
+
+public struct StreamQualityOption: Identifiable, Hashable, Sendable {
+    public let id: String
+    public let label: String
+    public let shortLabel: String
+    public let minDimension: Int
+    public let bandwidth: Int
+    public let variantIndex: Int
+
+    public static let auto = StreamQualityOption(
+        id: "auto",
+        label: "Tự động",
+        shortLabel: "Auto",
+        minDimension: 0,
+        bandwidth: 0,
+        variantIndex: -1
+    )
+
+    public init(id: String, label: String, shortLabel: String, minDimension: Int, bandwidth: Int, variantIndex: Int) {
+        self.id = id
+        self.label = label
+        self.shortLabel = shortLabel
+        self.minDimension = minDimension
+        self.bandwidth = bandwidth
+        self.variantIndex = variantIndex
+    }
+}

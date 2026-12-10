@@ -1,6 +1,7 @@
 import SwiftUI
 import AVKit
 import AVFoundation
+import UIKit
 
 struct TvPlayerScreen: View {
     let request: TvPlaybackRequest
@@ -24,8 +25,22 @@ struct TvPlayerScreen: View {
         ZStack {
             Color.black.ignoresSafeArea()
 
-            TvAVPlayerRepresentable(player: controller.player)
-                .ignoresSafeArea()
+            TvAVPlayerRepresentable(
+                player: controller.player,
+                availableQualities: controller.availableQualities,
+                selectedQuality: controller.selectedQuality,
+                detectedResolutionLabel: controller.detectedResolutionLabel,
+                playbackRate: controller.playbackRate,
+                onSelectQuality: { opt in
+                    controller.selectQuality(opt)
+                    flashToast("Độ phân giải: \(opt.label)")
+                },
+                onSelectSpeed: { rate in
+                    controller.setPlaybackSpeed(rate)
+                    flashToast("Tốc độ phát: \(String(format: "%.2g×", rate))")
+                }
+            )
+            .ignoresSafeArea()
 
             if controller.isBuffering && controller.errorMessage == nil {
                 VStack(spacing: 16) {
@@ -196,23 +211,53 @@ final class TvNativePlayerController: ObservableObject {
     let player = AVPlayer()
     @Published var isBuffering: Bool = true
     @Published var errorMessage: String? = nil
+    @Published var availableQualities: [StreamQualityOption] = [.auto]
+    @Published var selectedQuality: StreamQualityOption = .auto
+    @Published var detectedResolutionLabel: String? = nil
+    @Published var playbackRate: Float = 1.0
 
     var onEnded: (() -> Void)? = nil
 
     private var statusObs: NSKeyValueObservation?
     private var timeControlObs: NSKeyValueObservation?
     private var endObserver: NSObjectProtocol?
+    private var qualitiesObserver: NSObjectProtocol?
     private var periodicObserver: Any?
 
+    private var currentSessionId: String = ""
     private var currentRawUrl: String = ""
     private var currentTitle: String = ""
     private var currentSubtitle: String = ""
     private var currentPoster: String = ""
     private var currentEpName: String? = nil
+    private var currentReferer: String = ""
+    private var currentOrigin: String = ""
+    private var currentUserAgent: String = ""
+    private var currentIsHlsHint: Bool = false
     private var hasRestoredResume: Bool = false
+    private var pendingQualitySeekSeconds: Double? = nil
 
     init() {
         player.automaticallyWaitsToMinimizeStalling = true
+
+        qualitiesObserver = NotificationCenter.default.addObserver(
+            forName: LocalProxyServer.qualitiesDetectedNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let sid = note.userInfo?["sid"] as? String,
+                  let list = note.userInfo?["qualities"] as? [StreamQualityOption] else { return }
+            Task { @MainActor in
+                guard let self, sid == self.currentSessionId, !list.isEmpty else { return }
+                self.availableQualities = list
+            }
+        }
+    }
+
+    deinit {
+        if let qObs = qualitiesObserver {
+            NotificationCenter.default.removeObserver(qObs)
+        }
     }
 
     func play(
@@ -226,28 +271,49 @@ final class TvNativePlayerController: ObservableObject {
         userAgent: String
     ) {
         stopAndSave()
+        currentSessionId = UUID().uuidString
         currentRawUrl = rawUrl
         currentTitle = title
         currentSubtitle = subtitle
         currentPoster = poster
         currentEpName = episodeName
+        currentReferer = referer
+        currentOrigin = origin
+        currentUserAgent = userAgent
         hasRestoredResume = false
+        pendingQualitySeekSeconds = nil
         errorMessage = nil
+        availableQualities = [.auto]
+        selectedQuality = .auto
+        detectedResolutionLabel = nil
+        playbackRate = 1.0
         isBuffering = true
 
         Task {
             // Resolve YouTube direct stream for Apple TV native AVPlayer (tvOS has no WKWebView)
             if let ytId = YoutubeResolver.extractVideoId(from: rawUrl) {
                 if let directStream = await YoutubeResolver.shared.resolveStreamUrl(videoId: ytId) {
-                    startAVPlayer(url: directStream)
+                    let isHls = directStream.absoluteString.lowercased().contains(".m3u8")
+                    if isHls, let proxied = LocalProxyServer.shared.buildProxyURL(
+                        targetUrl: directStream.absoluteString,
+                        isPlaylistHint: true,
+                        sessionId: currentSessionId,
+                        qualityIndex: nil
+                    ) {
+                        currentRawUrl = directStream.absoluteString
+                        currentIsHlsHint = true
+                        startAVPlayer(url: proxied)
+                    } else {
+                        startAVPlayer(url: directStream)
+                    }
                 } else {
                     isBuffering = false
-                    errorMessage = "Không lấy được luồng phát trực tiếp từ YouTube cho video này trên Apple TV. Vui lòng thử lại hoặc chọn mục khác."
+                    errorMessage = "YouTube đang giới hạn phát trực tiếp không qua trình duyệt cho video này trên Apple TV. Vui lòng xem mục này trên iPhone/iPad (có thể AirPlay lên Apple TV) hoặc chọn nguồn khác."
                 }
                 return
             }
 
-            let isHlsHint = rawUrl.lowercased().contains(".m3u8")
+            currentIsHlsHint = rawUrl.lowercased().contains(".m3u8")
                 || rawUrl.contains("/getlink/extra-play")
                 || rawUrl.contains("/getlink/vsmov-play")
                 || rawUrl.contains("/getlink/sport-play")
@@ -258,7 +324,9 @@ final class TvNativePlayerController: ObservableObject {
                 referer: referer,
                 userAgent: userAgent,
                 origin: origin,
-                isPlaylistHint: isHlsHint
+                isPlaylistHint: currentIsHlsHint,
+                sessionId: currentSessionId,
+                qualityIndex: nil
             ) else {
                 isBuffering = false
                 errorMessage = "Link phát không hợp lệ."
@@ -266,6 +334,43 @@ final class TvNativePlayerController: ObservableObject {
             }
 
             startAVPlayer(url: proxyUrl)
+        }
+    }
+
+    func selectQuality(_ option: StreamQualityOption) {
+        selectedQuality = option
+        guard !currentRawUrl.isEmpty else { return }
+
+        if let item = player.currentItem {
+            let cur = player.currentTime().seconds
+            let dur = item.duration.seconds
+            if cur.isFinite && dur.isFinite && dur > 30 && cur > 1 && cur < dur - 5 {
+                pendingQualitySeekSeconds = cur
+            } else {
+                pendingQualitySeekSeconds = nil
+            }
+        }
+
+        let qi: Int? = option.variantIndex >= 0 ? option.variantIndex : nil
+        guard let proxyUrl = LocalProxyServer.shared.buildProxyURL(
+            targetUrl: currentRawUrl,
+            referer: currentReferer,
+            userAgent: currentUserAgent,
+            origin: currentOrigin,
+            isPlaylistHint: currentIsHlsHint,
+            sessionId: currentSessionId,
+            qualityIndex: qi
+        ) else { return }
+
+        isBuffering = true
+        cleanupPlayerObserversOnly()
+        startAVPlayer(url: proxyUrl)
+    }
+
+    func setPlaybackSpeed(_ rate: Float) {
+        playbackRate = rate
+        if player.timeControlStatus == .playing || player.rate > 0 {
+            player.rate = rate
         }
     }
 
@@ -283,7 +388,13 @@ final class TvNativePlayerController: ObservableObject {
                     self.isBuffering = false
                     self.errorMessage = nil
                     self.selectVietnameseSubtitleIfAvailable(item: it)
-                    if !self.hasRestoredResume {
+                    self.updateDetectedResolution(from: it)
+
+                    if let seekPos = self.pendingQualitySeekSeconds {
+                        self.pendingQualitySeekSeconds = nil
+                        let target = CMTime(seconds: seekPos, preferredTimescale: 600)
+                        self.player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+                    } else if !self.hasRestoredResume {
                         self.hasRestoredResume = true
                         let saved = KeychainStore.shared.loadResumePosition(url: self.currentRawUrl)
                         let dur = it.duration.seconds
@@ -291,6 +402,16 @@ final class TvNativePlayerController: ObservableObject {
                             let target = CMTime(seconds: saved, preferredTimescale: 600)
                             self.player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
                         }
+                    }
+
+                    if abs(self.playbackRate - 1.0) > 0.01 {
+                        self.player.rate = self.playbackRate
+                    }
+
+                    Task { @MainActor [weak self, weak it] in
+                        try? await Task.sleep(nanoseconds: 1_500_000_000)
+                        guard let self, let it, self.player.currentItem === it else { return }
+                        self.updateDetectedResolution(from: it)
                     }
                 case .failed:
                     self.isBuffering = false
@@ -305,6 +426,9 @@ final class TvNativePlayerController: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 self.isBuffering = (p.timeControlStatus == .waitingToPlayAtSpecifiedRate)
+                if p.timeControlStatus == .playing, let it = p.currentItem {
+                    self.updateDetectedResolution(from: it)
+                }
             }
         }
 
@@ -341,6 +465,22 @@ final class TvNativePlayerController: ObservableObject {
 
         player.replaceCurrentItem(with: item)
         player.play()
+        if abs(playbackRate - 1.0) > 0.01 {
+            player.rate = playbackRate
+        }
+    }
+
+    private func updateDetectedResolution(from item: AVPlayerItem) {
+        let size = item.presentationSize
+        let minDim = Int(min(size.width, size.height).rounded())
+        guard minDim > 0 else { return }
+        if minDim >= 2100 { detectedResolutionLabel = "4K" }
+        else if minDim >= 1400 { detectedResolutionLabel = "2K" }
+        else if minDim >= 1000 { detectedResolutionLabel = "1080p" }
+        else if minDim >= 700 { detectedResolutionLabel = "720p" }
+        else if minDim >= 450 { detectedResolutionLabel = "480p" }
+        else if minDim >= 320 { detectedResolutionLabel = "360p" }
+        else { detectedResolutionLabel = "\(minDim)p" }
     }
 
     private func buildMetadata(title: String, subtitle: String) -> [AVMetadataItem] {
@@ -354,7 +494,7 @@ final class TvNativePlayerController: ObservableObject {
         if !subtitle.isEmpty {
             let descItem = AVMutableMetadataItem()
             descItem.identifier = .commonIdentifierDescription
-            descItem.value = "LuXuBu TV · \(subtitle) — Vuốt xuống trên Siri Remote để chọn Âm thanh & Phụ đề VN." as NSString
+            descItem.value = "LuXuBu TV · \(subtitle) — Nhấn xuống trên Siri Remote để chọn Độ phân giải, Tốc độ, Âm thanh & Phụ đề VN." as NSString
             descItem.extendedLanguageTag = "und"
             list.append(descItem)
         }
@@ -377,6 +517,13 @@ final class TvNativePlayerController: ObservableObject {
         }
     }
 
+    private func cleanupPlayerObserversOnly() {
+        statusObs?.invalidate(); statusObs = nil
+        timeControlObs?.invalidate(); timeControlObs = nil
+        if let obs = endObserver { NotificationCenter.default.removeObserver(obs); endObserver = nil }
+        if let pObs = periodicObserver { player.removeTimeObserver(pObs); periodicObserver = nil }
+    }
+
     func stopAndSave() {
         if let item = player.currentItem {
             let pos = player.currentTime().seconds
@@ -392,10 +539,7 @@ final class TvNativePlayerController: ObservableObject {
                 )
             }
         }
-        statusObs?.invalidate(); statusObs = nil
-        timeControlObs?.invalidate(); timeControlObs = nil
-        if let obs = endObserver { NotificationCenter.default.removeObserver(obs); endObserver = nil }
-        if let pObs = periodicObserver { player.removeTimeObserver(pObs); periodicObserver = nil }
+        cleanupPlayerObserversOnly()
         player.pause()
         player.replaceCurrentItem(with: nil)
     }
@@ -403,11 +547,22 @@ final class TvNativePlayerController: ObservableObject {
 
 struct TvAVPlayerRepresentable: UIViewControllerRepresentable {
     let player: AVPlayer
+    let availableQualities: [StreamQualityOption]
+    let selectedQuality: StreamQualityOption
+    let detectedResolutionLabel: String?
+    let playbackRate: Float
+    let onSelectQuality: (StreamQualityOption) -> Void
+    let onSelectSpeed: (Float) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
 
     func makeUIViewController(context: Context) -> AVPlayerViewController {
         let vc = AVPlayerViewController()
         vc.player = player
         vc.showsPlaybackControls = true
+        applyCustomMenus(to: vc, coordinator: context.coordinator)
         return vc
     }
 
@@ -415,5 +570,62 @@ struct TvAVPlayerRepresentable: UIViewControllerRepresentable {
         if uiViewController.player !== player {
             uiViewController.player = player
         }
+        applyCustomMenus(to: uiViewController, coordinator: context.coordinator)
+    }
+
+    private func applyCustomMenus(to vc: AVPlayerViewController, coordinator: Coordinator) {
+        let sig = availableQualities.map(\.id).joined(separator: ",")
+            + "|" + selectedQuality.id
+            + "|" + (detectedResolutionLabel ?? "")
+            + "|" + String(format: "%.2f", playbackRate)
+        guard coordinator.lastMenuSignature != sig else { return }
+        coordinator.lastMenuSignature = sig
+
+        let qualityActions: [UIAction] = availableQualities.map { opt in
+            let title: String
+            if opt.id == "auto", let det = detectedResolutionLabel {
+                title = "Tự động (\(det))"
+            } else {
+                title = opt.label
+            }
+            return UIAction(
+                title: title,
+                state: opt.id == selectedQuality.id ? .on : .off
+            ) { _ in
+                onSelectQuality(opt)
+            }
+        }
+        let qualityMenu = UIMenu(
+            title: "Độ phân giải",
+            image: UIImage(systemName: "slider.horizontal.3"),
+            children: qualityActions
+        )
+
+        let speeds: [(String, Float)] = [
+            ("0.75×", 0.75),
+            ("1× (Chuẩn)", 1.0),
+            ("1.25×", 1.25),
+            ("1.5×", 1.5),
+            ("2×", 2.0)
+        ]
+        let speedActions: [UIAction] = speeds.map { (label, rate) in
+            UIAction(
+                title: label,
+                state: abs(playbackRate - rate) < 0.01 ? .on : .off
+            ) { _ in
+                onSelectSpeed(rate)
+            }
+        }
+        let speedMenu = UIMenu(
+            title: "Tốc độ phát",
+            image: UIImage(systemName: "speedometer"),
+            children: speedActions
+        )
+
+        vc.transportBarCustomMenuItems = [qualityMenu, speedMenu]
+    }
+
+    final class Coordinator {
+        var lastMenuSignature: String = ""
     }
 }

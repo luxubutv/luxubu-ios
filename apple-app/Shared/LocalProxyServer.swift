@@ -10,6 +10,7 @@ import Network
 ///  - HTTP 206 Byte-Range requests & automatic transient retry
 public final class LocalProxyServer: @unchecked Sendable {
     public static let shared = LocalProxyServer()
+    public static let qualitiesDetectedNotification = Notification.Name("app.luxubu.localproxy.qualitiesDetected")
 
     private let queue = DispatchQueue(label: "app.luxubu.localproxy", qos: .userInitiated, attributes: .concurrent)
     private let stateLock = NSLock()
@@ -90,7 +91,9 @@ public final class LocalProxyServer: @unchecked Sendable {
         referer: String = "",
         userAgent: String = "",
         origin: String = "",
-        isPlaylistHint: Bool = false
+        isPlaylistHint: Bool = false,
+        sessionId: String? = nil,
+        qualityIndex: Int? = nil
     ) -> URL? {
         startIfNeeded()
         let p = self.port
@@ -107,6 +110,8 @@ public final class LocalProxyServer: @unchecked Sendable {
         if !referer.isEmpty { q.append(URLQueryItem(name: "ref", value: referer)) }
         if !userAgent.isEmpty { q.append(URLQueryItem(name: "ua", value: userAgent)) }
         if !origin.isEmpty { q.append(URLQueryItem(name: "ori", value: origin)) }
+        if let sid = sessionId, !sid.isEmpty { q.append(URLQueryItem(name: "sid", value: sid)) }
+        if let qi = qualityIndex, qi >= 0 { q.append(URLQueryItem(name: "qi", value: String(qi))) }
         comps.queryItems = q
         return comps.url
     }
@@ -184,6 +189,8 @@ public final class LocalProxyServer: @unchecked Sendable {
         let referer = comps.queryItems?.first(where: { $0.name == "ref" })?.value ?? ""
         let ua = comps.queryItems?.first(where: { $0.name == "ua" })?.value ?? ""
         let origin = comps.queryItems?.first(where: { $0.name == "ori" })?.value ?? ""
+        let sessionId = comps.queryItems?.first(where: { $0.name == "sid" })?.value
+        let qualityIndex = comps.queryItems?.first(where: { $0.name == "qi" })?.value.flatMap { Int($0) }
         let rangeHeader = reqHeaders["range"]
 
         do {
@@ -197,8 +204,13 @@ public final class LocalProxyServer: @unchecked Sendable {
                 let ep = qComps.queryItems?.first(where: { $0.name == "ep" })?.value ?? "first"
                 let f4kOrigin = await BackendClient.shared.currentFilm4kOrigin()
                 let resolved = try await Film4kResolver.shared.resolveFilteredMasterM3u8(origin: f4kOrigin, slug: slug, ep: ep)
+                let processed = processMasterQualities(
+                    manifest: resolved.manifest,
+                    sessionId: sessionId,
+                    qualityIndex: qualityIndex
+                )
                 let rewritten = rewriteHlsPlaylist(
-                    resolved.manifest,
+                    processed,
                     baseUrl: resolved.finalUrl,
                     referer: "\(f4kOrigin)/",
                     userAgent: Film4kResolver.browserUA,
@@ -212,8 +224,13 @@ public final class LocalProxyServer: @unchecked Sendable {
             // 2. Direct Ok.ru highlight intercept (/hl?id=...)
             if let okruId = OkruHighlightResolver.extractOkruId(from: targetUrl),
                let okHls = await OkruHighlightResolver.shared.tryResolveMasterHls(okruId: okruId) {
+                let processed = processMasterQualities(
+                    manifest: okHls.manifestText,
+                    sessionId: sessionId,
+                    qualityIndex: qualityIndex
+                )
                 let rewritten = rewriteHlsPlaylist(
-                    okHls.manifestText,
+                    processed,
                     baseUrl: okHls.finalUrl,
                     referer: "",
                     userAgent: okHls.userAgent,
@@ -245,8 +262,13 @@ public final class LocalProxyServer: @unchecked Sendable {
 
             let looksLikeM3u8 = isLikelyM3u8(data: outData, url: finalUrl, contentType: contentType)
             if looksLikeM3u8, let manifestStr = String(data: outData, encoding: .utf8) {
+                let processed = processMasterQualities(
+                    manifest: manifestStr,
+                    sessionId: sessionId,
+                    qualityIndex: qualityIndex
+                )
                 let rewritten = rewriteHlsPlaylist(
-                    manifestStr,
+                    processed,
                     baseUrl: finalUrl,
                     referer: referer,
                     userAgent: ua,
@@ -356,6 +378,145 @@ public final class LocalProxyServer: @unchecked Sendable {
             }
         }
         throw lastErr ?? URLError(.cannotLoadFromNetwork)
+    }
+
+    // MARK: - Master HLS Quality Parsing & Variant Filtering
+
+    private func processMasterQualities(manifest: String, sessionId: String?, qualityIndex: Int?) -> String {
+        guard manifest.contains("#EXT-X-STREAM-INF:") else { return manifest }
+        if let sid = sessionId, !sid.isEmpty {
+            let parsed = parseMasterVariants(from: manifest)
+            if parsed.count > 1 {
+                DispatchQueue.main.async {
+                    NotificationCenter.default.post(
+                        name: Self.qualitiesDetectedNotification,
+                        object: nil,
+                        userInfo: ["sid": sid, "qualities": parsed]
+                    )
+                }
+            }
+        }
+        if let qi = qualityIndex, qi >= 0 {
+            return filterMasterPlaylist(manifest, keepVariantIndex: qi)
+        }
+        return manifest
+    }
+
+    public func parseMasterVariants(from manifest: String) -> [StreamQualityOption] {
+        let lines = manifest.replacingOccurrences(of: "\r\n", with: "\n")
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+
+        var rawVariants: [StreamQualityOption] = []
+        var variantIdx = 0
+        var i = 0
+        while i < lines.count {
+            let line = lines[i]
+            if line.uppercased().hasPrefix("#EXT-X-STREAM-INF:") {
+                let attrs = line
+                var w = 0
+                var h = 0
+                if let resRange = attrs.range(of: #"RESOLUTION=(\d+)x(\d+)"#, options: [.regularExpression, .caseInsensitive]) {
+                    let resStr = String(attrs[resRange])
+                    let digits = resStr.replacingOccurrences(of: "RESOLUTION=", with: "", options: .caseInsensitive)
+                    let parts = digits.split(separator: "x")
+                    if parts.count == 2 {
+                        w = Int(parts[0]) ?? 0
+                        h = Int(parts[1]) ?? 0
+                    }
+                }
+                var bw = 0
+                if let bwRange = attrs.range(of: #"(?:^|,)BANDWIDTH=(\d+)"#, options: [.regularExpression, .caseInsensitive]) {
+                    let bwStr = String(attrs[bwRange]).replacingOccurrences(of: ",", with: "")
+                        .replacingOccurrences(of: "BANDWIDTH=", with: "", options: .caseInsensitive)
+                    bw = Int(bwStr) ?? 0
+                }
+                let minDim = (w > 0 && h > 0) ? min(w, h) : max(w, h)
+                let (label, shortLabel) = Self.formatQualityLabels(minDim: minDim, bandwidth: bw, index: variantIdx)
+                rawVariants.append(StreamQualityOption(
+                    id: "v:\(variantIdx)",
+                    label: label,
+                    shortLabel: shortLabel,
+                    minDimension: minDim,
+                    bandwidth: bw,
+                    variantIndex: variantIdx
+                ))
+                variantIdx += 1
+            }
+            i += 1
+        }
+
+        guard !rawVariants.isEmpty else { return [.auto] }
+
+        // Deduplicate identical labels (keep highest bandwidth per resolution) and sort highest -> lowest
+        var bestByShort: [String: StreamQualityOption] = [:]
+        for opt in rawVariants {
+            if let cur = bestByShort[opt.shortLabel] {
+                if opt.bandwidth > cur.bandwidth { bestByShort[opt.shortLabel] = opt }
+            } else {
+                bestByShort[opt.shortLabel] = opt
+            }
+        }
+        let sorted = bestByShort.values.sorted { lhs, rhs in
+            if lhs.minDimension != rhs.minDimension { return lhs.minDimension > rhs.minDimension }
+            return lhs.bandwidth > rhs.bandwidth
+        }
+        return [.auto] + sorted
+    }
+
+    private static func formatQualityLabels(minDim: Int, bandwidth: Int, index: Int) -> (String, String) {
+        if minDim >= 2100 { return ("4K (2160p)", "4K") }
+        if minDim >= 1400 { return ("2K (1440p)", "2K") }
+        if minDim >= 1000 { return ("1080p Full HD", "1080p") }
+        if minDim >= 700 { return ("720p HD", "720p") }
+        if minDim >= 450 { return ("480p SD", "480p") }
+        if minDim >= 320 { return ("360p", "360p") }
+        if minDim >= 200 { return ("240p", "240p") }
+        if minDim > 0 { return ("\(minDim)p", "\(minDim)p") }
+        if bandwidth > 0 {
+            let kbps = max(1, bandwidth / 1000)
+            return ("\(kbps) kbps", "\(kbps)k")
+        }
+        return ("Chất lượng #\(index + 1)", "Q\(index + 1)")
+    }
+
+    private func filterMasterPlaylist(_ manifest: String, keepVariantIndex: Int) -> String {
+        let lines = manifest.replacingOccurrences(of: "\r\n", with: "\n")
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map { String($0) }
+
+        var out: [String] = []
+        var variantIdx = 0
+        var keptAny = false
+        var i = 0
+        while i < lines.count {
+            let trimmed = lines[i].trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.uppercased().hasPrefix("#EXT-X-STREAM-INF:") {
+                let keep = (variantIdx == keepVariantIndex)
+                if keep {
+                    out.append(lines[i])
+                    keptAny = true
+                }
+                var j = i + 1
+                while j < lines.count {
+                    let nextTrim = lines[j].trimmingCharacters(in: .whitespacesAndNewlines)
+                    if nextTrim.isEmpty { j += 1; continue }
+                    if !nextTrim.hasPrefix("#") {
+                        if keep { out.append(lines[j]) }
+                        i = j
+                        break
+                    } else {
+                        if keep { out.append(lines[j]) }
+                    }
+                    j += 1
+                }
+                variantIdx += 1
+            } else {
+                out.append(lines[i])
+            }
+            i += 1
+        }
+        return keptAny ? (out.joined(separator: "\n") + "\n") : manifest
     }
 
     // MARK: - HLS Rewriter

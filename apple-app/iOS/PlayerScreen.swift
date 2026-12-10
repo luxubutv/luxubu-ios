@@ -14,7 +14,14 @@ struct PlayerScreen: View {
     @State private var currentEpIndex: Int
     @State private var isFav: Bool = false
     @State private var showDrawer: Bool = false
-    @State private var showAudioSubHint: String? = nil
+
+    private let speedOptions: [(label: String, rate: Float)] = [
+        ("0.75×", 0.75),
+        ("1×", 1.0),
+        ("1.25×", 1.25),
+        ("1.5×", 1.5),
+        ("2×", 2.0)
+    ]
 
     init(request: PlaybackRequest) {
         self.request = request
@@ -31,8 +38,21 @@ struct PlayerScreen: View {
                 topOverlayBar
 
                 ZStack {
-                    if let ytEmbed = controller.youtubeFallbackEmbedUrl {
-                        YoutubeEmbedWebView(url: ytEmbed)
+                    if let ytId = controller.youtubeVideoId {
+                        YoutubeEmbedWebView(
+                            videoId: ytId,
+                            reloadNonce: controller.youtubeReloadNonce,
+                            bridge: controller.youtubeBridge,
+                            onReady: {
+                                controller.handleYoutubeReady()
+                            },
+                            onEnded: {
+                                controller.onEnded?()
+                            },
+                            onQualities: { levels, current in
+                                controller.handleYoutubeQualities(levels: levels, current: current)
+                            }
+                        )
                     } else {
                         AVPlayerControllerRepresentable(player: controller.player)
                     }
@@ -48,6 +68,7 @@ struct PlayerScreen: View {
                         }
                         .padding(16)
                         .lxbGlassCard(cornerRadius: 12)
+                        .allowsHitTesting(false)
                     }
 
                     if let err = controller.errorMessage {
@@ -119,6 +140,22 @@ struct PlayerScreen: View {
         return currentChannel.name
     }
 
+    private func qualityMenuTitle(for opt: StreamQualityOption) -> String {
+        if opt.id == "auto", let det = controller.detectedResolutionLabel {
+            return "Tự động (\(det))"
+        }
+        return opt.label
+    }
+
+    private var speedButtonLabel: String {
+        if abs(controller.playbackRate - 1.0) < 0.01 { return "1×" }
+        if abs(controller.playbackRate - 0.75) < 0.01 { return "0.75×" }
+        if abs(controller.playbackRate - 1.25) < 0.01 { return "1.25×" }
+        if abs(controller.playbackRate - 1.5) < 0.01 { return "1.5×" }
+        if abs(controller.playbackRate - 2.0) < 0.01 { return "2×" }
+        return String(format: "%.2g×", controller.playbackRate)
+    }
+
     private var topOverlayBar: some View {
         HStack(spacing: 10) {
             Button {
@@ -173,14 +210,14 @@ struct PlayerScreen: View {
     }
 
     private var bottomQuickBar: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 7) {
             Button {
                 goPrevious()
             } label: {
-                Label("Trước", systemImage: "backward.end.fill")
-                    .font(.caption.weight(.semibold))
+                Image(systemName: "backward.end.fill")
+                    .font(.system(size: 13, weight: .bold))
                     .foregroundColor(canGoPrevious ? .white : .white.opacity(0.35))
-                    .padding(.horizontal, 10)
+                    .padding(.horizontal, 9)
                     .padding(.vertical, 7)
                     .lxbGlassCard(cornerRadius: 10)
             }
@@ -190,9 +227,9 @@ struct PlayerScreen: View {
                 controller.seekRelative(seconds: -10)
             } label: {
                 Image(systemName: "gobackward.10")
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(.system(size: 15, weight: .semibold))
                     .foregroundColor(.white)
-                    .padding(.horizontal, 10)
+                    .padding(.horizontal, 8)
                     .padding(.vertical, 7)
                     .lxbGlassCard(cornerRadius: 10)
             }
@@ -201,9 +238,9 @@ struct PlayerScreen: View {
                 controller.seekRelative(seconds: 10)
             } label: {
                 Image(systemName: "goforward.10")
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(.system(size: 15, weight: .semibold))
                     .foregroundColor(.white)
-                    .padding(.horizontal, 10)
+                    .padding(.horizontal, 8)
                     .padding(.vertical, 7)
                     .lxbGlassCard(cornerRadius: 10)
             }
@@ -211,29 +248,78 @@ struct PlayerScreen: View {
             Button {
                 goNext()
             } label: {
-                Label("Sau", systemImage: "forward.end.fill")
-                    .font(.caption.weight(.semibold))
+                Image(systemName: "forward.end.fill")
+                    .font(.system(size: 13, weight: .bold))
                     .foregroundColor(canGoNext ? .white : .white.opacity(0.35))
-                    .padding(.horizontal, 10)
+                    .padding(.horizontal, 9)
                     .padding(.vertical, 7)
                     .lxbGlassCard(cornerRadius: 10)
             }
             .disabled(!canGoNext)
 
-            Spacer()
+            Spacer(minLength: 4)
+
+            // Quality / Resolution picker (works on ALL players: 7 Cinemas, TV, Sports, Highlight, YouTube)
+            Menu {
+                ForEach(controller.availableQualities) { opt in
+                    Button {
+                        controller.selectQuality(opt)
+                    } label: {
+                        if opt.id == controller.selectedQuality.id {
+                            Label(qualityMenuTitle(for: opt), systemImage: "checkmark")
+                        } else {
+                            Text(qualityMenuTitle(for: opt))
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: 12, weight: .bold))
+                    Text(controller.qualityButtonLabel)
+                        .font(.caption.weight(.bold))
+                        .lineLimit(1)
+                }
+                .foregroundColor(controller.selectedQuality.id == "auto" ? .white : LxbTheme.accentCyan)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 7)
+                .lxbGlassCard(active: controller.selectedQuality.id != "auto", cornerRadius: 10)
+            }
+
+            // Playback Speed picker
+            Menu {
+                ForEach(speedOptions, id: \.rate) { item in
+                    Button {
+                        controller.setPlaybackSpeed(item.rate)
+                    } label: {
+                        if abs(controller.playbackRate - item.rate) < 0.01 {
+                            Label(item.label, systemImage: "checkmark")
+                        } else {
+                            Text(item.label)
+                        }
+                    }
+                }
+            } label: {
+                Text(speedButtonLabel)
+                    .font(.caption.weight(.bold))
+                    .foregroundColor(abs(controller.playbackRate - 1.0) > 0.01 ? LxbTheme.accentCyan : .white)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 7)
+                    .lxbGlassCard(active: abs(controller.playbackRate - 1.0) > 0.01, cornerRadius: 10)
+            }
 
             Button {
                 loadCurrentStream()
             } label: {
                 Image(systemName: "arrow.clockwise")
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(.system(size: 14, weight: .semibold))
                     .foregroundColor(.white)
-                    .padding(.horizontal, 10)
+                    .padding(.horizontal, 8)
                     .padding(.vertical, 7)
                     .lxbGlassCard(cornerRadius: 10)
             }
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 10)
         .padding(.vertical, 8)
         .background(Color.black.opacity(0.85))
     }
@@ -282,7 +368,7 @@ struct PlayerScreen: View {
     private func advanceNextIfPossible() {
         if episodes.count > 1 && currentEpIndex + 1 < episodes.count {
             goNext()
-        } else if currentChannel.isSportsSeekable && canGoNext {
+        } else if (currentChannel.isSportsSeekable || controller.youtubeVideoId != nil) && canGoNext {
             goNext()
         }
     }
@@ -303,29 +389,93 @@ struct PlayerScreen: View {
 }
 
 @MainActor
+final class YoutubeWebBridge {
+    weak var webView: WKWebView?
+
+    func seek(delta: Double) {
+        webView?.evaluateJavaScript("window.__lxbSeek && window.__lxbSeek(\(delta));", completionHandler: nil)
+    }
+
+    func setQuality(_ id: String) {
+        let safe = id.replacingOccurrences(of: "'", with: "")
+        webView?.evaluateJavaScript("window.__lxbSetQuality && window.__lxbSetQuality('\(safe)');", completionHandler: nil)
+    }
+
+    func setRate(_ rate: Float) {
+        webView?.evaluateJavaScript("window.__lxbSetRate && window.__lxbSetRate(\(rate));", completionHandler: nil)
+    }
+
+    func loadVideo(id: String) {
+        let safe = id.replacingOccurrences(of: "'", with: "")
+        webView?.evaluateJavaScript("window.__lxbLoadVideo && window.__lxbLoadVideo('\(safe)');", completionHandler: nil)
+    }
+}
+
+@MainActor
 final class NativePlayerController: ObservableObject {
     let player = AVPlayer()
+    let youtubeBridge = YoutubeWebBridge()
+
     @Published var isBuffering: Bool = true
     @Published var errorMessage: String? = nil
-    @Published var youtubeFallbackEmbedUrl: URL? = nil
+    @Published var youtubeVideoId: String? = nil
+    @Published var youtubeReloadNonce: Int = 0
+    @Published var availableQualities: [StreamQualityOption] = [.auto]
+    @Published var selectedQuality: StreamQualityOption = .auto
+    @Published var detectedResolutionLabel: String? = nil
+    @Published var playbackRate: Float = 1.0
 
     var onEnded: (() -> Void)? = nil
+
+    var qualityButtonLabel: String {
+        if selectedQuality.id == "auto" {
+            if let det = detectedResolutionLabel { return "HD \(det)" }
+            return "HD Auto"
+        }
+        return "HD \(selectedQuality.shortLabel)"
+    }
 
     private var statusObs: NSKeyValueObservation?
     private var timeControlObs: NSKeyValueObservation?
     private var endObserver: NSObjectProtocol?
+    private var qualitiesObserver: NSObjectProtocol?
     private var periodicObserver: Any?
 
+    private var currentSessionId: String = ""
     private var currentRawUrl: String = ""
     private var currentTitle: String = ""
     private var currentPoster: String = ""
     private var currentEpName: String? = nil
+    private var currentReferer: String = ""
+    private var currentOrigin: String = ""
+    private var currentUserAgent: String = ""
+    private var currentIsHlsHint: Bool = false
     private var hasRestoredResume: Bool = false
+    private var pendingQualitySeekSeconds: Double? = nil
 
     init() {
         player.allowsExternalPlayback = true
         player.usesExternalPlaybackWhileExternalScreenIsActive = true
         player.automaticallyWaitsToMinimizeStalling = true
+
+        qualitiesObserver = NotificationCenter.default.addObserver(
+            forName: LocalProxyServer.qualitiesDetectedNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let sid = note.userInfo?["sid"] as? String,
+                  let list = note.userInfo?["qualities"] as? [StreamQualityOption] else { return }
+            Task { @MainActor in
+                guard let self, sid == self.currentSessionId, !list.isEmpty else { return }
+                self.availableQualities = list
+            }
+        }
+    }
+
+    deinit {
+        if let qObs = qualitiesObserver {
+            NotificationCenter.default.removeObserver(qObs)
+        }
     }
 
     func play(
@@ -338,46 +488,123 @@ final class NativePlayerController: ObservableObject {
         userAgent: String
     ) {
         stopAndSave()
+        currentSessionId = UUID().uuidString
         currentRawUrl = rawUrl
         currentTitle = title
         currentPoster = poster
         currentEpName = episodeName
+        currentReferer = referer
+        currentOrigin = origin
+        currentUserAgent = userAgent
         hasRestoredResume = false
+        pendingQualitySeekSeconds = nil
         errorMessage = nil
-        youtubeFallbackEmbedUrl = nil
+        availableQualities = [.auto]
+        selectedQuality = .auto
+        detectedResolutionLabel = nil
+        playbackRate = 1.0
         isBuffering = true
 
-        Task {
-            // Check YouTube video first (Karaoke / Phim AI / YouTube Highlights)
-            if let ytId = YoutubeResolver.extractVideoId(from: rawUrl) {
-                if let directStream = await YoutubeResolver.shared.resolveStreamUrl(videoId: ytId) {
-                    startAVPlayer(url: directStream)
-                } else if let embed = URL(string: "https://www.youtube.com/embed/\(ytId)?autoplay=1&playsinline=1") {
-                    youtubeFallbackEmbedUrl = embed
-                    isBuffering = false
-                }
-                return
+        // 1. YouTube playback (Phim AI / Karaoke / YouTube Highlights):
+        // Use dedicated HTTPS player wrapper (https://tvluxubu.pages.dev/yt-player.html?v=<id>)
+        // so WKWebView always sends a valid Referer header -> eliminates YouTube Error 153 completely!
+        if let ytId = YoutubeResolver.extractVideoId(from: rawUrl) {
+            availableQualities = YoutubeResolver.qualityOptions(fromYouTubeLevels: [])
+            youtubeVideoId = ytId
+            youtubeReloadNonce += 1
+            return
+        }
+
+        youtubeVideoId = nil
+
+        currentIsHlsHint = rawUrl.lowercased().contains(".m3u8")
+            || rawUrl.contains("/getlink/extra-play")
+            || rawUrl.contains("/getlink/vsmov-play")
+            || rawUrl.contains("/getlink/sport-play")
+            || rawUrl.contains("/hl?id=")
+
+        guard let proxyUrl = LocalProxyServer.shared.buildProxyURL(
+            targetUrl: rawUrl,
+            referer: referer,
+            userAgent: userAgent,
+            origin: origin,
+            isPlaylistHint: currentIsHlsHint,
+            sessionId: currentSessionId,
+            qualityIndex: nil
+        ) else {
+            isBuffering = false
+            errorMessage = "Link phát không hợp lệ."
+            return
+        }
+
+        startAVPlayer(url: proxyUrl)
+    }
+
+    func handleYoutubeReady() {
+        isBuffering = false
+        if selectedQuality.id != "auto" {
+            youtubeBridge.setQuality(selectedQuality.id)
+        }
+        if abs(playbackRate - 1.0) > 0.01 {
+            youtubeBridge.setRate(playbackRate)
+        }
+    }
+
+    func handleYoutubeQualities(levels: [String], current: String) {
+        if !levels.isEmpty {
+            availableQualities = YoutubeResolver.qualityOptions(fromYouTubeLevels: levels)
+        }
+        let lower = current.lowercased()
+        if let match = availableQualities.first(where: { $0.id == lower }) {
+            detectedResolutionLabel = match.shortLabel
+        }
+    }
+
+    func selectQuality(_ option: StreamQualityOption) {
+        selectedQuality = option
+
+        if youtubeVideoId != nil {
+            youtubeBridge.setQuality(option.id == "auto" ? "default" : option.id)
+            return
+        }
+
+        guard !currentRawUrl.isEmpty else { return }
+
+        // Preserve exact playback position for VOD when switching resolution
+        if let item = player.currentItem {
+            let cur = player.currentTime().seconds
+            let dur = item.duration.seconds
+            if cur.isFinite && dur.isFinite && dur > 30 && cur > 1 && cur < dur - 5 {
+                pendingQualitySeekSeconds = cur
+            } else {
+                pendingQualitySeekSeconds = nil
             }
+        }
 
-            let isHlsHint = rawUrl.lowercased().contains(".m3u8")
-                || rawUrl.contains("/getlink/extra-play")
-                || rawUrl.contains("/getlink/vsmov-play")
-                || rawUrl.contains("/getlink/sport-play")
-                || rawUrl.contains("/hl?id=")
+        let qi: Int? = option.variantIndex >= 0 ? option.variantIndex : nil
+        guard let proxyUrl = LocalProxyServer.shared.buildProxyURL(
+            targetUrl: currentRawUrl,
+            referer: currentReferer,
+            userAgent: currentUserAgent,
+            origin: currentOrigin,
+            isPlaylistHint: currentIsHlsHint,
+            sessionId: currentSessionId,
+            qualityIndex: qi
+        ) else { return }
 
-            guard let proxyUrl = LocalProxyServer.shared.buildProxyURL(
-                targetUrl: rawUrl,
-                referer: referer,
-                userAgent: userAgent,
-                origin: origin,
-                isPlaylistHint: isHlsHint
-            ) else {
-                isBuffering = false
-                errorMessage = "Link phát không hợp lệ."
-                return
-            }
+        isBuffering = true
+        cleanupPlayerObserversOnly()
+        startAVPlayer(url: proxyUrl)
+    }
 
-            startAVPlayer(url: proxyUrl)
+    func setPlaybackSpeed(_ rate: Float) {
+        playbackRate = rate
+        if youtubeVideoId != nil {
+            youtubeBridge.setRate(rate)
+            return
+        }
+        if player.timeControlStatus == .playing || player.rate > 0 {
+            player.rate = rate
         }
     }
 
@@ -394,7 +621,13 @@ final class NativePlayerController: ObservableObject {
                     self.isBuffering = false
                     self.errorMessage = nil
                     self.selectVietnameseSubtitleIfAvailable(item: it)
-                    if !self.hasRestoredResume {
+                    self.updateDetectedResolution(from: it)
+
+                    if let seekPos = self.pendingQualitySeekSeconds {
+                        self.pendingQualitySeekSeconds = nil
+                        let target = CMTime(seconds: seekPos, preferredTimescale: 600)
+                        self.player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+                    } else if !self.hasRestoredResume {
                         self.hasRestoredResume = true
                         let saved = KeychainStore.shared.loadResumePosition(url: self.currentRawUrl)
                         let dur = it.duration.seconds
@@ -402,6 +635,17 @@ final class NativePlayerController: ObservableObject {
                             let target = CMTime(seconds: saved, preferredTimescale: 600)
                             self.player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
                         }
+                    }
+
+                    if abs(self.playbackRate - 1.0) > 0.01 {
+                        self.player.rate = self.playbackRate
+                    }
+
+                    // Re-check presentationSize once initial video frame decodes
+                    Task { @MainActor [weak self, weak it] in
+                        try? await Task.sleep(nanoseconds: 1_500_000_000)
+                        guard let self, let it, self.player.currentItem === it else { return }
+                        self.updateDetectedResolution(from: it)
                     }
                 case .failed:
                     self.isBuffering = false
@@ -416,6 +660,9 @@ final class NativePlayerController: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 self.isBuffering = (p.timeControlStatus == .waitingToPlayAtSpecifiedRate)
+                if p.timeControlStatus == .playing, let it = p.currentItem {
+                    self.updateDetectedResolution(from: it)
+                }
             }
         }
 
@@ -452,6 +699,22 @@ final class NativePlayerController: ObservableObject {
 
         player.replaceCurrentItem(with: item)
         player.play()
+        if abs(playbackRate - 1.0) > 0.01 {
+            player.rate = playbackRate
+        }
+    }
+
+    private func updateDetectedResolution(from item: AVPlayerItem) {
+        let size = item.presentationSize
+        let minDim = Int(min(size.width, size.height).rounded())
+        guard minDim > 0 else { return }
+        if minDim >= 2100 { detectedResolutionLabel = "4K" }
+        else if minDim >= 1400 { detectedResolutionLabel = "2K" }
+        else if minDim >= 1000 { detectedResolutionLabel = "1080p" }
+        else if minDim >= 700 { detectedResolutionLabel = "720p" }
+        else if minDim >= 450 { detectedResolutionLabel = "480p" }
+        else if minDim >= 320 { detectedResolutionLabel = "360p" }
+        else { detectedResolutionLabel = "\(minDim)p" }
     }
 
     private func selectVietnameseSubtitleIfAvailable(item: AVPlayerItem) {
@@ -471,10 +734,21 @@ final class NativePlayerController: ObservableObject {
     }
 
     func seekRelative(seconds: Double) {
+        if youtubeVideoId != nil {
+            youtubeBridge.seek(delta: seconds)
+            return
+        }
         let cur = player.currentTime().seconds
         guard cur.isFinite else { return }
         let target = max(0, cur + seconds)
         player.seek(to: CMTime(seconds: target, preferredTimescale: 600))
+    }
+
+    private func cleanupPlayerObserversOnly() {
+        statusObs?.invalidate(); statusObs = nil
+        timeControlObs?.invalidate(); timeControlObs = nil
+        if let obs = endObserver { NotificationCenter.default.removeObserver(obs); endObserver = nil }
+        if let pObs = periodicObserver { player.removeTimeObserver(pObs); periodicObserver = nil }
     }
 
     func stopAndSave() {
@@ -492,10 +766,7 @@ final class NativePlayerController: ObservableObject {
                 )
             }
         }
-        statusObs?.invalidate(); statusObs = nil
-        timeControlObs?.invalidate(); timeControlObs = nil
-        if let obs = endObserver { NotificationCenter.default.removeObserver(obs); endObserver = nil }
-        if let pObs = periodicObserver { player.removeTimeObserver(pObs); periodicObserver = nil }
+        cleanupPlayerObserversOnly()
         player.pause()
         player.replaceCurrentItem(with: nil)
     }
@@ -522,20 +793,104 @@ struct AVPlayerControllerRepresentable: UIViewControllerRepresentable {
 }
 
 struct YoutubeEmbedWebView: UIViewRepresentable {
-    let url: URL
+    let videoId: String
+    let reloadNonce: Int
+    let bridge: YoutubeWebBridge
+    let onReady: () -> Void
+    let onEnded: () -> Void
+    let onQualities: ([String], String) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
 
     func makeUIView(context: Context) -> WKWebView {
         let cfg = WKWebViewConfiguration()
         cfg.allowsInlineMediaPlayback = true
+        cfg.allowsPictureInPictureMediaPlayback = true
         cfg.mediaTypesRequiringUserActionForPlayback = []
+        let ucc = WKUserContentController()
+        ucc.add(context.coordinator, name: "lxbYt")
+        cfg.userContentController = ucc
+
         let web = WKWebView(frame: .zero, configuration: cfg)
         web.isOpaque = false
         web.backgroundColor = .black
-        web.load(URLRequest(url: url))
+        web.scrollView.isScrollEnabled = false
+        web.scrollView.bounces = false
+        web.customUserAgent = YoutubeResolver.safariMobileUA
+        web.navigationDelegate = context.coordinator
+
+        bridge.webView = web
+        context.coordinator.loadedVideoId = videoId
+        context.coordinator.loadedNonce = reloadNonce
+        if let url = YoutubeResolver.iosPlayerURL(videoId: videoId) {
+            web.load(URLRequest(url: url))
+        }
         return web
     }
 
-    func updateUIView(_ uiView: WKWebView, context: Context) {}
+    func updateUIView(_ uiView: WKWebView, context: Context) {
+        context.coordinator.parent = self
+        bridge.webView = uiView
+        if context.coordinator.loadedNonce != reloadNonce {
+            context.coordinator.loadedNonce = reloadNonce
+            context.coordinator.loadedVideoId = videoId
+            if let url = YoutubeResolver.iosPlayerURL(videoId: videoId) {
+                uiView.load(URLRequest(url: url))
+            }
+        } else if context.coordinator.loadedVideoId != videoId {
+            context.coordinator.loadedVideoId = videoId
+            bridge.loadVideo(id: videoId)
+        }
+    }
+
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        uiView.configuration.userContentController.removeScriptMessageHandler(forName: "lxbYt")
+        uiView.stopLoading()
+    }
+
+    final class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
+        var parent: YoutubeEmbedWebView
+        var loadedVideoId: String = ""
+        var loadedNonce: Int = 0
+
+        init(parent: YoutubeEmbedWebView) {
+            self.parent = parent
+        }
+
+        func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+            guard message.name == "lxbYt", let dict = message.body as? [String: Any] else { return }
+            let type = (dict["type"] as? String) ?? ""
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                switch type {
+                case "ready", "playing":
+                    self.parent.onReady()
+                case "ended":
+                    self.parent.onEnded()
+                case "qualities":
+                    let lvls = (dict["levels"] as? [String]) ?? []
+                    let cur = (dict["current"] as? String) ?? "auto"
+                    self.parent.onQualities(lvls, cur)
+                case "qualityChanged":
+                    let cur = (dict["current"] as? String) ?? "auto"
+                    self.parent.onQualities([], cur)
+                case "error":
+                    self.parent.onReady()
+                default:
+                    break
+                }
+            }
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            // Ensure buffering overlay clears cleanly once player page finishes loading
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                self?.parent.onReady()
+            }
+        }
+    }
 }
 
 struct PlayerListSheet: View {
