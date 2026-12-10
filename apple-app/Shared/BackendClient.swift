@@ -338,6 +338,24 @@ public actor BackendClient {
     // MARK: - Episodes & Search
 
     public func fetchEpisodes(episodesUrl: String) async throws -> WatchFilmDetail {
+        if episodesUrl.lowercased().hasPrefix("data:") {
+            guard let commaIdx = episodesUrl.firstIndex(of: ",") else {
+                throw URLError(.cannotParseResponse)
+            }
+            let meta = String(episodesUrl[..<commaIdx]).lowercased()
+            let payloadStr = String(episodesUrl[episodesUrl.index(after: commaIdx)...])
+            let rawData: Data
+            if meta.contains(";base64") {
+                guard let decoded = Data(base64Encoded: payloadStr, options: [.ignoreUnknownCharacters]) else {
+                    throw URLError(.cannotDecodeContentData)
+                }
+                rawData = decoded
+            } else {
+                rawData = Data((payloadStr.removingPercentEncoding ?? payloadStr).utf8)
+            }
+            return try parseWatchFilmDetail(from: rawData)
+        }
+
         if let u = URL(string: episodesUrl),
            Self.isBackendHost(u.host),
            (u.path == "/getlink/extra-movie.php" || u.path == "/getlink/extra-episodes.php"),
@@ -348,6 +366,10 @@ public actor BackendClient {
         }
 
         let data = try await fetchBackendOrExternal(rawUrl: episodesUrl, expectM3U: false)
+        return try parseWatchFilmDetail(from: data)
+    }
+
+    private func parseWatchFilmDetail(from data: Data) throws -> WatchFilmDetail {
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw URLError(.cannotParseResponse)
         }
@@ -373,6 +395,18 @@ public actor BackendClient {
         }
         let first = (obj["first"] as? String) ?? episodes.first?.url ?? ""
         return WatchFilmDetail(title: title, poster: poster, episodes: episodes, firstUrl: first)
+    }
+
+    public func forceRefreshToken() async -> String? {
+        for host in candidateHosts() {
+            if let fresh = await refreshTokenOnHost(host) {
+                sessionToken = fresh
+                KeychainStore.shared.saveSessionToken(fresh)
+                markSuccess(host)
+                return fresh
+            }
+        }
+        return nil
     }
 
     public func searchMovies(source: SourceItem, query: String, page: Int = 1) async throws -> [MovieSearchItem] {

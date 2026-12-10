@@ -132,7 +132,10 @@ public final class KeychainStore: @unchecked Sendable {
                 referer: channel.referer,
                 origin: channel.origin,
                 userAgent: channel.userAgent,
-                addedAt: Date().timeIntervalSince1970
+                addedAt: Date().timeIntervalSince1970,
+                manifestType: channel.manifestType,
+                licenseType: channel.licenseType,
+                clearKeyHex: channel.clearKeyHex
             )
             list.insert(rec, at: 0)
             if list.count > 200 { list = Array(list.prefix(200)) }
@@ -178,7 +181,10 @@ public final class KeychainStore: @unchecked Sendable {
             referer: channel.referer,
             origin: channel.origin,
             userAgent: channel.userAgent,
-            addedAt: Date().timeIntervalSince1970
+            addedAt: Date().timeIntervalSince1970,
+            manifestType: channel.manifestType,
+            licenseType: channel.licenseType,
+            clearKeyHex: channel.clearKeyHex
         )
         list.insert(rec, at: 0)
         if list.count > kMaxRecentEntries {

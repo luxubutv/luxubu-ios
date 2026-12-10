@@ -383,7 +383,9 @@ struct PlayerScreen: View {
             episodeName: epName,
             referer: currentChannel.referer,
             origin: currentChannel.origin,
-            userAgent: currentChannel.userAgent
+            userAgent: currentChannel.userAgent,
+            manifestType: currentChannel.manifestType,
+            clearKeyHex: currentChannel.clearKeyHex
         )
     }
 }
@@ -449,7 +451,11 @@ final class NativePlayerController: ObservableObject {
     private var currentReferer: String = ""
     private var currentOrigin: String = ""
     private var currentUserAgent: String = ""
+    private var currentManifestType: String = ""
+    private var currentClearKeyHex: String = ""
+    private var currentIsDash: Bool = false
     private var currentIsHlsHint: Bool = false
+    private var prepareTask: Task<Void, Never>? = nil
     private var hasRestoredResume: Bool = false
     private var pendingQualitySeekSeconds: Double? = nil
 
@@ -485,10 +491,13 @@ final class NativePlayerController: ObservableObject {
         episodeName: String?,
         referer: String,
         origin: String,
-        userAgent: String
+        userAgent: String,
+        manifestType: String = "",
+        clearKeyHex: String = ""
     ) {
         stopAndSave()
-        currentSessionId = UUID().uuidString
+        let sid = UUID().uuidString
+        currentSessionId = sid
         currentRawUrl = rawUrl
         currentTitle = title
         currentPoster = poster
@@ -496,6 +505,9 @@ final class NativePlayerController: ObservableObject {
         currentReferer = referer
         currentOrigin = origin
         currentUserAgent = userAgent
+        currentManifestType = manifestType
+        currentClearKeyHex = clearKeyHex
+        currentIsDash = false
         hasRestoredResume = false
         pendingQualitySeekSeconds = nil
         errorMessage = nil
@@ -517,27 +529,28 @@ final class NativePlayerController: ObservableObject {
 
         youtubeVideoId = nil
 
-        currentIsHlsHint = rawUrl.lowercased().contains(".m3u8")
-            || rawUrl.contains("/getlink/extra-play")
-            || rawUrl.contains("/getlink/vsmov-play")
-            || rawUrl.contains("/getlink/sport-play")
-            || rawUrl.contains("/hl?id=")
-
-        guard let proxyUrl = LocalProxyServer.shared.buildProxyURL(
-            targetUrl: rawUrl,
-            referer: referer,
-            userAgent: userAgent,
-            origin: origin,
-            isPlaylistHint: currentIsHlsHint,
-            sessionId: currentSessionId,
-            qualityIndex: nil
-        ) else {
-            isBuffering = false
-            errorMessage = "Link phát không hợp lệ."
-            return
+        prepareTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            guard let prepared = await LocalProxyServer.shared.preparePlayableURL(
+                rawUrl: rawUrl,
+                referer: referer,
+                userAgent: userAgent,
+                origin: origin,
+                manifestType: manifestType,
+                clearKeyHex: clearKeyHex,
+                sessionId: sid,
+                qualityIndex: nil
+            ) else {
+                guard self.currentSessionId == sid else { return }
+                self.isBuffering = false
+                self.errorMessage = "Link phát không hợp lệ."
+                return
+            }
+            guard !Task.isCancelled, self.currentSessionId == sid else { return }
+            self.currentIsDash = prepared.isDash
+            self.currentIsHlsHint = prepared.isPlaylistHint
+            self.startAVPlayer(url: prepared.url)
         }
-
-        startAVPlayer(url: proxyUrl)
     }
 
     func handleYoutubeReady() {
@@ -582,11 +595,14 @@ final class NativePlayerController: ObservableObject {
         }
 
         let qi: Int? = option.variantIndex >= 0 ? option.variantIndex : nil
+        let route = currentIsDash ? "/proxy/dash-master.m3u8" : (currentIsHlsHint ? "/proxy/master.m3u8" : nil)
         guard let proxyUrl = LocalProxyServer.shared.buildProxyURL(
+            route: route,
             targetUrl: currentRawUrl,
             referer: currentReferer,
             userAgent: currentUserAgent,
             origin: currentOrigin,
+            clearKeyHex: currentClearKeyHex,
             isPlaylistHint: currentIsHlsHint,
             sessionId: currentSessionId,
             qualityIndex: qi
@@ -752,6 +768,8 @@ final class NativePlayerController: ObservableObject {
     }
 
     func stopAndSave() {
+        prepareTask?.cancel()
+        prepareTask = nil
         if let item = player.currentItem {
             let pos = player.currentTime().seconds
             let dur = item.duration.seconds

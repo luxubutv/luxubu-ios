@@ -201,7 +201,9 @@ struct TvPlayerScreen: View {
             episodeName: epName,
             referer: currentChannel.referer,
             origin: currentChannel.origin,
-            userAgent: currentChannel.userAgent
+            userAgent: currentChannel.userAgent,
+            manifestType: currentChannel.manifestType,
+            clearKeyHex: currentChannel.clearKeyHex
         )
     }
 }
@@ -233,7 +235,11 @@ final class TvNativePlayerController: ObservableObject {
     private var currentReferer: String = ""
     private var currentOrigin: String = ""
     private var currentUserAgent: String = ""
+    private var currentManifestType: String = ""
+    private var currentClearKeyHex: String = ""
+    private var currentIsDash: Bool = false
     private var currentIsHlsHint: Bool = false
+    private var prepareTask: Task<Void, Never>? = nil
     private var hasRestoredResume: Bool = false
     private var pendingQualitySeekSeconds: Double? = nil
 
@@ -268,10 +274,13 @@ final class TvNativePlayerController: ObservableObject {
         episodeName: String?,
         referer: String,
         origin: String,
-        userAgent: String
+        userAgent: String,
+        manifestType: String = "",
+        clearKeyHex: String = ""
     ) {
         stopAndSave()
-        currentSessionId = UUID().uuidString
+        let sid = UUID().uuidString
+        currentSessionId = sid
         currentRawUrl = rawUrl
         currentTitle = title
         currentSubtitle = subtitle
@@ -280,6 +289,9 @@ final class TvNativePlayerController: ObservableObject {
         currentReferer = referer
         currentOrigin = origin
         currentUserAgent = userAgent
+        currentManifestType = manifestType
+        currentClearKeyHex = clearKeyHex
+        currentIsDash = false
         hasRestoredResume = false
         pendingQualitySeekSeconds = nil
         errorMessage = nil
@@ -289,51 +301,53 @@ final class TvNativePlayerController: ObservableObject {
         playbackRate = 1.0
         isBuffering = true
 
-        Task {
+        prepareTask = Task { @MainActor [weak self] in
+            guard let self else { return }
             // Resolve YouTube direct stream for Apple TV native AVPlayer (tvOS has no WKWebView)
             if let ytId = YoutubeResolver.extractVideoId(from: rawUrl) {
                 if let directStream = await YoutubeResolver.shared.resolveStreamUrl(videoId: ytId) {
+                    guard !Task.isCancelled, self.currentSessionId == sid else { return }
                     let isHls = directStream.absoluteString.lowercased().contains(".m3u8")
                     if isHls, let proxied = LocalProxyServer.shared.buildProxyURL(
+                        route: "/proxy/master.m3u8",
                         targetUrl: directStream.absoluteString,
                         isPlaylistHint: true,
-                        sessionId: currentSessionId,
+                        sessionId: sid,
                         qualityIndex: nil
                     ) {
-                        currentRawUrl = directStream.absoluteString
-                        currentIsHlsHint = true
-                        startAVPlayer(url: proxied)
+                        self.currentRawUrl = directStream.absoluteString
+                        self.currentIsHlsHint = true
+                        self.startAVPlayer(url: proxied)
                     } else {
-                        startAVPlayer(url: directStream)
+                        self.startAVPlayer(url: directStream)
                     }
                 } else {
-                    isBuffering = false
-                    errorMessage = "YouTube đang giới hạn phát trực tiếp không qua trình duyệt cho video này trên Apple TV. Vui lòng xem mục này trên iPhone/iPad (có thể AirPlay lên Apple TV) hoặc chọn nguồn khác."
+                    guard self.currentSessionId == sid else { return }
+                    self.isBuffering = false
+                    self.errorMessage = "YouTube đang giới hạn phát trực tiếp không qua trình duyệt cho video này trên Apple TV. Vui lòng xem mục này trên iPhone/iPad (có thể AirPlay lên Apple TV) hoặc chọn nguồn khác."
                 }
                 return
             }
 
-            currentIsHlsHint = rawUrl.lowercased().contains(".m3u8")
-                || rawUrl.contains("/getlink/extra-play")
-                || rawUrl.contains("/getlink/vsmov-play")
-                || rawUrl.contains("/getlink/sport-play")
-                || rawUrl.contains("/hl?id=")
-
-            guard let proxyUrl = LocalProxyServer.shared.buildProxyURL(
-                targetUrl: rawUrl,
+            guard let prepared = await LocalProxyServer.shared.preparePlayableURL(
+                rawUrl: rawUrl,
                 referer: referer,
                 userAgent: userAgent,
                 origin: origin,
-                isPlaylistHint: currentIsHlsHint,
-                sessionId: currentSessionId,
+                manifestType: manifestType,
+                clearKeyHex: clearKeyHex,
+                sessionId: sid,
                 qualityIndex: nil
             ) else {
-                isBuffering = false
-                errorMessage = "Link phát không hợp lệ."
+                guard self.currentSessionId == sid else { return }
+                self.isBuffering = false
+                self.errorMessage = "Link phát không hợp lệ."
                 return
             }
-
-            startAVPlayer(url: proxyUrl)
+            guard !Task.isCancelled, self.currentSessionId == sid else { return }
+            self.currentIsDash = prepared.isDash
+            self.currentIsHlsHint = prepared.isPlaylistHint
+            self.startAVPlayer(url: prepared.url)
         }
     }
 
@@ -352,11 +366,14 @@ final class TvNativePlayerController: ObservableObject {
         }
 
         let qi: Int? = option.variantIndex >= 0 ? option.variantIndex : nil
+        let route = currentIsDash ? "/proxy/dash-master.m3u8" : (currentIsHlsHint ? "/proxy/master.m3u8" : nil)
         guard let proxyUrl = LocalProxyServer.shared.buildProxyURL(
+            route: route,
             targetUrl: currentRawUrl,
             referer: currentReferer,
             userAgent: currentUserAgent,
             origin: currentOrigin,
+            clearKeyHex: currentClearKeyHex,
             isPlaylistHint: currentIsHlsHint,
             sessionId: currentSessionId,
             qualityIndex: qi
@@ -525,6 +542,8 @@ final class TvNativePlayerController: ObservableObject {
     }
 
     func stopAndSave() {
+        prepareTask?.cancel()
+        prepareTask = nil
         if let item = player.currentItem {
             let pos = player.currentTime().seconds
             let dur = item.duration.seconds

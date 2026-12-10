@@ -113,6 +113,9 @@ public struct ChannelItem: Identifiable, Hashable, Codable, Sendable {
     public let origin: String
     public let userAgent: String
     public let isInfoCard: Bool
+    public let manifestType: String
+    public let licenseType: String
+    public let clearKeyHex: String
 
     public init(
         id: String,
@@ -124,7 +127,10 @@ public struct ChannelItem: Identifiable, Hashable, Codable, Sendable {
         referer: String = "",
         origin: String = "",
         userAgent: String = "",
-        isInfoCard: Bool = false
+        isInfoCard: Bool = false,
+        manifestType: String = "",
+        licenseType: String = "",
+        clearKeyHex: String = ""
     ) {
         self.id = id
         self.name = name
@@ -136,6 +142,38 @@ public struct ChannelItem: Identifiable, Hashable, Codable, Sendable {
         self.origin = origin
         self.userAgent = userAgent
         self.isInfoCard = isInfoCard
+        self.manifestType = manifestType
+        self.licenseType = licenseType
+        self.clearKeyHex = clearKeyHex
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, url, logo, group, episodesUrl, referer, origin, userAgent, isInfoCard, manifestType, licenseType, clearKeyHex
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        url = try c.decode(String.self, forKey: .url)
+        logo = try c.decodeIfPresent(String.self, forKey: .logo) ?? ""
+        group = try c.decodeIfPresent(String.self, forKey: .group) ?? "Khác"
+        episodesUrl = try c.decodeIfPresent(String.self, forKey: .episodesUrl)
+        referer = try c.decodeIfPresent(String.self, forKey: .referer) ?? ""
+        origin = try c.decodeIfPresent(String.self, forKey: .origin) ?? ""
+        userAgent = try c.decodeIfPresent(String.self, forKey: .userAgent) ?? ""
+        isInfoCard = try c.decodeIfPresent(Bool.self, forKey: .isInfoCard) ?? false
+        manifestType = try c.decodeIfPresent(String.self, forKey: .manifestType) ?? ""
+        licenseType = try c.decodeIfPresent(String.self, forKey: .licenseType) ?? ""
+        clearKeyHex = try c.decodeIfPresent(String.self, forKey: .clearKeyHex) ?? ""
+    }
+
+    public var isDashOrClearKey: Bool {
+        let mt = manifestType.lowercased()
+        if mt == "mpd" || mt == "dash" { return true }
+        if !clearKeyHex.isEmpty { return true }
+        let u = url.lowercased()
+        return u.contains(".mpd") || u.contains("/mpd.php") || u.contains("dash_drm")
     }
 
     public var isSportsSeekable: Bool {
@@ -204,6 +242,63 @@ public struct FavoriteRecord: Identifiable, Codable, Hashable, Sendable {
     public let origin: String
     public let userAgent: String
     public let addedAt: TimeInterval
+    public let manifestType: String
+    public let licenseType: String
+    public let clearKeyHex: String
+
+    public init(
+        key: String,
+        sourceId: String,
+        name: String,
+        url: String,
+        logo: String,
+        group: String,
+        episodesUrl: String? = nil,
+        referer: String = "",
+        origin: String = "",
+        userAgent: String = "",
+        addedAt: TimeInterval,
+        manifestType: String = "",
+        licenseType: String = "",
+        clearKeyHex: String = ""
+    ) {
+        self.key = key
+        self.sourceId = sourceId
+        self.name = name
+        self.url = url
+        self.logo = logo
+        self.group = group
+        self.episodesUrl = episodesUrl
+        self.referer = referer
+        self.origin = origin
+        self.userAgent = userAgent
+        self.addedAt = addedAt
+        self.manifestType = manifestType
+        self.licenseType = licenseType
+        self.clearKeyHex = clearKeyHex
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case key, sourceId, name, url, logo, group, episodesUrl, referer, origin, userAgent, addedAt, manifestType, licenseType, clearKeyHex
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        key = try c.decode(String.self, forKey: .key)
+        sourceId = try c.decode(String.self, forKey: .sourceId)
+        name = try c.decode(String.self, forKey: .name)
+        url = try c.decode(String.self, forKey: .url)
+        logo = try c.decodeIfPresent(String.self, forKey: .logo) ?? ""
+        group = try c.decodeIfPresent(String.self, forKey: .group) ?? "Khác"
+        episodesUrl = try c.decodeIfPresent(String.self, forKey: .episodesUrl)
+        referer = try c.decodeIfPresent(String.self, forKey: .referer) ?? ""
+        origin = try c.decodeIfPresent(String.self, forKey: .origin) ?? ""
+        userAgent = try c.decodeIfPresent(String.self, forKey: .userAgent) ?? ""
+        addedAt = try c.decodeIfPresent(TimeInterval.self, forKey: .addedAt) ?? 0
+        manifestType = try c.decodeIfPresent(String.self, forKey: .manifestType) ?? ""
+        licenseType = try c.decodeIfPresent(String.self, forKey: .licenseType) ?? ""
+        clearKeyHex = try c.decodeIfPresent(String.self, forKey: .clearKeyHex) ?? ""
+    }
 
     public func toChannelItem() -> ChannelItem {
         ChannelItem(
@@ -216,7 +311,10 @@ public struct FavoriteRecord: Identifiable, Codable, Hashable, Sendable {
             referer: referer,
             origin: origin,
             userAgent: userAgent,
-            isInfoCard: false
+            isInfoCard: false,
+            manifestType: manifestType,
+            licenseType: licenseType,
+            clearKeyHex: clearKeyHex
         )
     }
 }

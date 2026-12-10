@@ -112,6 +112,7 @@ final class AppState: ObservableObject {
     }
 
     func handleReturnToForeground() {
+        LocalProxyServer.shared.ensureRunning()
         guard !isLoading else { return }
         if Date().timeIntervalSince(lastAccessCheckAt) >= 240 {
             Task { [weak self] in

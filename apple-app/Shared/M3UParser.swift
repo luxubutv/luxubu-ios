@@ -22,6 +22,9 @@ public enum M3UParser {
         var pendingReferer = ""
         var pendingOrigin = ""
         var pendingUa = ""
+        var pendingManifestType = ""
+        var pendingLicenseType = ""
+        var pendingClearKey = ""
         var hasInf = false
 
         var indexCounter = 0
@@ -35,6 +38,9 @@ public enum M3UParser {
                 pendingReferer = ""
                 pendingOrigin = ""
                 pendingUa = ""
+                pendingManifestType = ""
+                pendingLicenseType = ""
+                pendingClearKey = ""
 
                 let attrsPart: String
                 if let commaIdx = findTitleComma(in: line) {
@@ -57,12 +63,36 @@ public enum M3UParser {
 
             if line.hasPrefix("#EXTVLCOPT:") {
                 let val = String(line.dropFirst("#EXTVLCOPT:".count)).trimmingCharacters(in: .whitespaces)
-                if val.lowercased().hasPrefix("http-referrer=") {
+                let lower = val.lowercased()
+                if lower.hasPrefix("http-referrer=") {
                     pendingReferer = String(val.dropFirst("http-referrer=".count)).trimmingCharacters(in: .whitespaces)
-                } else if val.lowercased().hasPrefix("http-origin=") {
+                } else if lower.hasPrefix("http-user-referer=") {
+                    pendingReferer = String(val.dropFirst("http-user-referer=".count)).trimmingCharacters(in: .whitespaces)
+                } else if lower.hasPrefix("http-referer=") {
+                    pendingReferer = String(val.dropFirst("http-referer=".count)).trimmingCharacters(in: .whitespaces)
+                } else if lower.hasPrefix("http-origin=") {
                     pendingOrigin = String(val.dropFirst("http-origin=".count)).trimmingCharacters(in: .whitespaces)
-                } else if val.lowercased().hasPrefix("http-user-agent=") {
+                } else if lower.hasPrefix("http-user-agent=") {
                     pendingUa = String(val.dropFirst("http-user-agent=".count)).trimmingCharacters(in: .whitespaces)
+                }
+                continue
+            }
+
+            if line.hasPrefix("#KODIPROP:") {
+                let val = String(line.dropFirst("#KODIPROP:".count)).trimmingCharacters(in: .whitespaces)
+                let lower = val.lowercased()
+                if lower.hasPrefix("inputstream.adaptive.manifest_type=") {
+                    pendingManifestType = String(val.dropFirst("inputstream.adaptive.manifest_type=".count))
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .lowercased()
+                } else if lower.hasPrefix("inputstream.adaptive.license_type=") {
+                    pendingLicenseType = String(val.dropFirst("inputstream.adaptive.license_type=".count))
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .lowercased()
+                } else if lower.hasPrefix("inputstream.adaptive.license_key=") {
+                    let rawKey = String(val.dropFirst("inputstream.adaptive.license_key=".count))
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    pendingClearKey = normalizeClearKey(rawKey)
                 }
                 continue
             }
@@ -88,7 +118,29 @@ public enum M3UParser {
 
             if hasInf || line.lowercased().hasPrefix("http://") || line.lowercased().hasPrefix("https://") {
                 indexCounter += 1
-                let cleanUrl = line
+                var cleanUrl = line
+                var ref = pendingReferer
+                var ori = pendingOrigin
+                var ua = pendingUa
+
+                // Support optional Kodi/VLC pipe headers: https://...m3u8|User-Agent=...&Referer=...
+                if let pipeIdx = cleanUrl.firstIndex(of: "|") {
+                    let tail = String(cleanUrl[cleanUrl.index(after: pipeIdx)...])
+                    cleanUrl = String(cleanUrl[..<pipeIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    for part in tail.split(separator: "&") {
+                        let kv = part.split(separator: "=", maxSplits: 1)
+                        guard kv.count == 2 else { continue }
+                        let k = String(kv[0]).trimmingCharacters(in: .whitespaces).lowercased()
+                        let v = String(kv[1]).removingPercentEncoding ?? String(kv[1])
+                        switch k {
+                        case "referer", "referrer": if ref.isEmpty { ref = v }
+                        case "origin": if ori.isEmpty { ori = v }
+                        case "user-agent": if ua.isEmpty { ua = v }
+                        default: break
+                        }
+                    }
+                }
+
                 let name = pendingName.isEmpty ? "Kênh #\(indexCounter)" : pendingName
                 let isInfo = pendingId.hasPrefix("info-")
                     || cleanUrl.contains("/info/logo.jpg")
@@ -102,10 +154,13 @@ public enum M3UParser {
                         logo: pendingLogo,
                         group: pendingGroup,
                         episodesUrl: pendingEpisodesUrl,
-                        referer: pendingReferer,
-                        origin: pendingOrigin,
-                        userAgent: pendingUa,
-                        isInfoCard: isInfo
+                        referer: ref,
+                        origin: ori,
+                        userAgent: ua,
+                        isInfoCard: isInfo,
+                        manifestType: pendingManifestType,
+                        licenseType: pendingLicenseType,
+                        clearKeyHex: pendingClearKey
                     )
                 )
                 hasInf = false
@@ -117,6 +172,9 @@ public enum M3UParser {
                 pendingReferer = ""
                 pendingOrigin = ""
                 pendingUa = ""
+                pendingManifestType = ""
+                pendingLicenseType = ""
+                pendingClearKey = ""
             }
         }
 
@@ -130,6 +188,56 @@ public enum M3UParser {
             byGroup[ch.group, default: []].append(ch)
         }
         return ParsedM3U(groups: groups, channels: channels, byGroup: byGroup)
+    }
+
+    /// Normalizes Kodi ClearKey definitions into canonical "kidHex:keyHex,..." form.
+    /// Supports both "kidHex:keyHex" pairs AND JWK JSON {"keys":[{"kty":"oct","k":"...","kid":"..."}]}.
+    public static func normalizeClearKey(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+
+        if trimmed.hasPrefix("{") {
+            if let data = trimmed.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let keys = obj["keys"] as? [[String: Any]] {
+                var pairs: [String] = []
+                for entry in keys {
+                    guard let kB64 = entry["k"] as? String,
+                          let kidB64 = entry["kid"] as? String,
+                          let kData = decodeBase64Flexible(kB64), kData.count == 16,
+                          let kidData = decodeBase64Flexible(kidB64), kidData.count == 16 else { continue }
+                    pairs.append("\(hexString(kidData)):\(hexString(kData))")
+                }
+                if !pairs.isEmpty { return pairs.joined(separator: ",") }
+            }
+            return ""
+        }
+
+        // Standard "kidHex:keyHex" (or multiple separated by comma/semicolon)
+        var pairs: [String] = []
+        for token in trimmed.split(whereSeparator: { $0 == "," || $0 == ";" }) {
+            let parts = token.split(separator: ":", maxSplits: 1)
+            guard parts.count == 2 else { continue }
+            let kid = String(parts[0]).replacingOccurrences(of: "-", with: "").trimmingCharacters(in: .whitespaces).lowercased()
+            let key = String(parts[1]).replacingOccurrences(of: "-", with: "").trimmingCharacters(in: .whitespaces).lowercased()
+            if kid.count == 32 && key.count == 32 {
+                pairs.append("\(kid):\(key)")
+            }
+        }
+        return pairs.joined(separator: ",")
+    }
+
+    private static func decodeBase64Flexible(_ raw: String) -> Data? {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let rem = s.count % 4
+        if rem > 0 { s += String(repeating: "=", count: 4 - rem) }
+        return Data(base64Encoded: s)
+    }
+
+    private static func hexString(_ data: Data) -> String {
+        data.map { String(format: "%02x", $0) }.joined()
     }
 
     private static func findTitleComma(in line: String) -> String.Index? {

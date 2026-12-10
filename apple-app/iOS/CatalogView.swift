@@ -346,7 +346,7 @@ struct CatalogView: View {
 
     private func handleChannelTap(_ ch: ChannelItem) {
         if ch.isInfoCard { return }
-        if let epUrl = ch.episodesUrl, !epUrl.isEmpty {
+        if YoutubeResolver.extractVideoId(from: ch.url) == nil, let epUrl = ch.episodesUrl, !epUrl.isEmpty, !epUrl.contains("highlight-youtube.html") {
             loadingEpisodesFor = ch
             Task {
                 do {
