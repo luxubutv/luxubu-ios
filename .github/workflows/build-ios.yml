@@ -11,11 +11,11 @@ on:
       version_name:
         description: 'Version Name (vd: 1.0.0)'
         required: true
-        default: '1.0.1'
+        default: '1.0.2'
       build_number:
-        description: 'Build Number (vd: 2)'
+        description: 'Build Number (vd: 3)'
         required: true
-        default: '2'
+        default: '3'
 
 jobs:
   build-ios:
@@ -36,8 +36,8 @@ jobs:
       - name: Build LuXuBuTV.app (Release iphoneos arm64)
         working-directory: apple-app
         env:
-          VER_NAME: ${{ github.event.inputs.version_name || '1.0.1' }}
-          BUILD_NUM: ${{ github.event.inputs.build_number || '2' }}
+          VER_NAME: ${{ github.event.inputs.version_name || '1.0.2' }}
+          BUILD_NUM: ${{ github.event.inputs.build_number || '3' }}
         run: |
           xcodebuild \
             -project LuXuBuTV.xcodeproj \
@@ -74,7 +74,7 @@ jobs:
       - name: Upload IPA & TIPA Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: LuXuBuTV-iOS-${{ github.event.inputs.version_name || '1.0.1' }}-b${{ github.event.inputs.build_number || '2' }}
+          name: LuXuBuTV-iOS-${{ github.event.inputs.version_name || '1.0.2' }}-b${{ github.event.inputs.build_number || '3' }}
           path: |
             apple-app/dist/LuXuBuTV.ipa
             apple-app/dist/LuXuBuTV.tipa

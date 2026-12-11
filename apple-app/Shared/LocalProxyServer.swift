@@ -207,6 +207,7 @@ public final class LocalProxyServer: @unchecked Sendable {
             || lower.contains("/getlink/vsmov-play")
             || lower.contains("/getlink/sport-play")
             || lower.contains("/hl?id=")
+            || OkruHighlightResolver.extractOkruId(from: rawUrl) != nil
 
         if isKnownHls {
             guard let u = buildProxyURL(
@@ -1018,15 +1019,21 @@ public final class LocalProxyServer: @unchecked Sendable {
         let lines = text.replacingOccurrences(of: "\r\n", with: "\n").split(separator: "\n", omittingEmptySubsequences: false).map { String($0) }
         var out: [String] = []
         out.reserveCapacity(lines.count)
+        var expectingStreamInfUri = false
 
         for rawLine in lines {
             let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty { continue }
 
             if !trimmed.hasPrefix("#") {
+                let forceChildPlaylist = expectingStreamInfUri
+                expectingStreamInfUri = false
                 if let resolved = URL(string: trimmed, relativeTo: base)?.absoluteString {
                     let low = resolved.lowercased()
-                    let isChildPlaylist = low.contains(".m3u8")
+                    // Critical for AVPlayer (especially Ok.ru /vkuser.net highlights whose variant URI ends with "/video/"):
+                    // ANY URI immediately following #EXT-X-STREAM-INF MUST use a .m3u8 path extension!
+                    let isChildPlaylist = forceChildPlaylist
+                        || low.contains(".m3u8")
                         || trimmed.lowercased().contains(".m3u8")
                         || low.contains("/getlink/")
                     let route: String
@@ -1044,7 +1051,10 @@ public final class LocalProxyServer: @unchecked Sendable {
             }
 
             var line = trimmed
-            if line.uppercased().hasPrefix("#EXT-X-MEDIA:") {
+            let upperLine = line.uppercased()
+            if upperLine.hasPrefix("#EXT-X-STREAM-INF:") {
+                expectingStreamInfUri = true
+            } else if upperLine.hasPrefix("#EXT-X-MEDIA:") {
                 line = Film4kResolver.cleanBrandFromMediaName(line)
             }
 
@@ -1064,7 +1074,7 @@ public final class LocalProxyServer: @unchecked Sendable {
         guard !matches.isEmpty else { return line }
 
         let upper = line.uppercased()
-        let isMediaTag = upper.hasPrefix("#EXT-X-MEDIA:")
+        let isMediaTag = upper.hasPrefix("#EXT-X-MEDIA:") || upper.hasPrefix("#EXT-X-I-FRAME-STREAM-INF:")
         let isMapTag = upper.hasPrefix("#EXT-X-MAP:")
         let isKeyTag = upper.hasPrefix("#EXT-X-KEY:")
         var result = line

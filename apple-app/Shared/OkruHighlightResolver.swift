@@ -26,16 +26,26 @@ public actor OkruHighlightResolver {
     }
 
     public static func extractOkruId(from targetUrl: String) -> String? {
-        guard let url = URL(string: targetUrl),
-              url.path.lowercased() == "/hl",
-              let host = url.host?.lowercased(), host.contains("xoilac-fullmatch"),
-              let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
-              let id = comps.queryItems?.first(where: { $0.name.lowercased() == "id" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines),
-              id.count >= 5 && id.count <= 20,
-              id.allSatisfy({ $0.isNumber }) else {
-            return nil
+        guard let url = URL(string: targetUrl) else { return nil }
+        let host = (url.host ?? "").lowercased()
+        let path = url.path.lowercased()
+        if path == "/hl",
+           let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+           let id = comps.queryItems?.first(where: { $0.name.lowercased() == "id" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines),
+           id.count >= 5 && id.count <= 20,
+           id.allSatisfy({ $0.isNumber }) {
+            return id
         }
-        return id
+        if host == "ok.ru" || host.hasSuffix(".ok.ru") {
+            let parts = url.pathComponents.filter { $0 != "/" }
+            if parts.count >= 2 && (parts[0].lowercased() == "video" || parts[0].lowercased() == "videoembed") {
+                let id = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
+                if id.count >= 5 && id.count <= 20 && id.allSatisfy({ $0.isNumber }) {
+                    return id
+                }
+            }
+        }
+        return nil
     }
 
     public func tryResolveMasterHls(okruId: String) async -> ResolvedHls? {

@@ -34,6 +34,7 @@ public actor BackendClient {
     private var retryPrimaryAfter: Date = .distantPast
     private var film4kOrigin: String = "https://film4k.pl"
     private var film4kGroupNames: [String: String] = [:]
+    private var lastFilm4kPingAt: Date = .distantPast
     private var sessionToken: String
 
     private let session: URLSession
@@ -325,6 +326,11 @@ public actor BackendClient {
                 backendHost: activeHost,
                 forceFresh: forceFresh
             )
+            let byteCount = m3u.utf8.count
+            let signedUrl = source.url
+            Task(priority: .utility) {
+                await self.sendFilm4kStatsPing(sourceUrl: signedUrl, bytes: byteCount)
+            }
             return M3UParser.parse(m3u)
         }
 
@@ -559,6 +565,21 @@ public actor BackendClient {
         }
         if let t = decoded.token, t.count == 64 { return t }
         return sessionToken.count == 64 ? sessionToken : nil
+    }
+
+    private func sendFilm4kStatsPing(sourceUrl: String, bytes: Int) async {
+        guard !sourceUrl.isEmpty,
+              sourceUrl.contains("id=movie-film4k-test"),
+              !sourceUrl.contains("ping=1") else { return }
+        let now = Date()
+        guard now.timeIntervalSince(lastFilm4kPingAt) >= 60 else { return }
+        lastFilm4kPingAt = now
+        let sep = sourceUrl.contains("?") ? "&" : "?"
+        guard let url = URL(string: "\(sourceUrl)\(sep)ping=1&bytes=\(max(0, bytes))") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 5
+        _ = try? await session.data(for: req)
     }
 
     private func isJsonError(_ data: Data) -> Bool {
