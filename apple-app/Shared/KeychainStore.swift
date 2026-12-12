@@ -135,7 +135,10 @@ public final class KeychainStore: @unchecked Sendable {
                 addedAt: Date().timeIntervalSince1970,
                 manifestType: channel.manifestType,
                 licenseType: channel.licenseType,
-                clearKeyHex: channel.clearKeyHex
+                clearKeyHex: channel.clearKeyHex,
+                searchProvider: channel.searchProvider,
+                searchSlug: channel.searchSlug,
+                searchBadge: channel.searchBadge
             )
             list.insert(rec, at: 0)
             if list.count > 200 { list = Array(list.prefix(200)) }
@@ -184,7 +187,10 @@ public final class KeychainStore: @unchecked Sendable {
             addedAt: Date().timeIntervalSince1970,
             manifestType: channel.manifestType,
             licenseType: channel.licenseType,
-            clearKeyHex: channel.clearKeyHex
+            clearKeyHex: channel.clearKeyHex,
+            searchProvider: channel.searchProvider,
+            searchSlug: channel.searchSlug,
+            searchBadge: channel.searchBadge
         )
         list.insert(rec, at: 0)
         if list.count > kMaxRecentEntries {
@@ -239,7 +245,14 @@ public final class KeychainStore: @unchecked Sendable {
     }
 
     public func channelKey(_ ch: ChannelItem) -> String {
-        let base = ch.episodesUrl?.isEmpty == false ? ch.episodesUrl! : ch.url
+        let base: String
+        if !ch.searchProvider.isEmpty && !ch.searchSlug.isEmpty {
+            base = "search:\(ch.searchProvider):\(ch.searchSlug)"
+        } else if let ep = ch.episodesUrl, !ep.isEmpty {
+            base = ep
+        } else {
+            base = ch.url
+        }
         let digest = SHA256.hash(data: Data(base.utf8))
         return digest.prefix(12).map { String(format: "%02x", $0) }.joined()
     }

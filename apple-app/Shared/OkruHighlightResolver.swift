@@ -49,7 +49,7 @@ public actor OkruHighlightResolver {
     }
 
     public func tryResolveMasterHls(okruId: String) async -> ResolvedHls? {
-        if let cached = cache[okruId], Date().timeIntervalSince(cached.fetchedAt) < 60 {
+        if let cached = cache[okruId], Date().timeIntervalSince(cached.fetchedAt) < 600 {
             return cached
         }
         var hlsUrl = await fetchHlsUrlFromDk(okruId: okruId)

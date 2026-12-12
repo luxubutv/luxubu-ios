@@ -273,30 +273,33 @@ public actor BackendClient {
             let rawUrl = (item["url"] as? String) ?? ""
             guard !rawUrl.isEmpty else { continue }
             let lowerId = id.lowercased()
-            let lowerName = name.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+            let lowerName = name.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current).trimmingCharacters(in: .whitespacesAndNewlines)
             let isFilm4k = lowerId == "movie-film4k-test" || rawUrl.contains("id=movie-film4k-test")
-            let isMovie = lowerId.contains("movie") || lowerName.contains("rap phim") || lowerName.contains("phim")
-            let isSports = lowerId.contains("sport") || lowerName.contains("the thao") || lowerName.contains("highlight")
+            let isYoutube = lowerId == "highlight-test"
+                || lowerId == "karaoke-test"
+                || lowerId == "phimai-test"
+                || lowerId.contains("youtube")
+                || lowerName == "highlight"
+                || lowerName == "karaoke"
+                || lowerName == "phim ai"
+            let isMovie = !isYoutube && (lowerId.contains("movie") || lowerName.contains("rap phim") || lowerName.contains("phim"))
+            let isSports = !isYoutube && (lowerId.contains("sport") || lowerName.contains("the thao"))
             let isTivi = lowerId.contains("tivi") || lowerName == "tivi"
-            let isYoutube = lowerId.contains("youtube") || lowerName.contains("karaoke") || lowerName.contains("phim ai")
+
+            var movieProvider = ""
+            if isFilm4k { movieProvider = "film4k" }
+            else if lowerId.contains("vsmov") || rawUrl.contains("id=movie-vsmov") { movieProvider = "vs" }
+            else if lowerId.contains("kk") { movieProvider = "kk" }
+            else if lowerId.contains("mam") { movieProvider = "mam" }
+            else if lowerId.contains("hihi") { movieProvider = "hihi" }
+            else if lowerId.contains("nguonphim") || lowerId.contains("np") { movieProvider = "np" }
+            else if lowerId.contains("cobe") { movieProvider = "cobe" }
 
             var searchUrl: String? = nil
-            if isFilm4k {
-                searchUrl = "https://\(activeHost)/getlink/extra-search.php?provider=film4k"
-            } else if let s = item["searchUrl"] as? String, !s.isEmpty {
+            if let s = item["searchUrl"] as? String, !s.isEmpty {
                 searchUrl = s
-            } else if lowerId.contains("vsmov") || rawUrl.contains("id=movie-vsmov") {
-                searchUrl = "https://\(activeHost)/getlink/extra-search.php?provider=vsmov"
-            } else if lowerId.contains("kk") {
-                searchUrl = "https://\(activeHost)/getlink/extra-search.php?provider=kk"
-            } else if lowerId.contains("mam") {
-                searchUrl = "https://\(activeHost)/getlink/extra-search.php?provider=mam"
-            } else if lowerId.contains("hihi") {
-                searchUrl = "https://\(activeHost)/getlink/extra-search.php?provider=hihi"
-            } else if lowerId.contains("nguonphim") || lowerId.contains("np") {
-                searchUrl = "https://\(activeHost)/getlink/extra-search.php?provider=np"
-            } else if lowerId.contains("cobe") {
-                searchUrl = "https://\(activeHost)/getlink/extra-search.php?provider=cobe"
+            } else if ["hihi", "np", "cobe", "film4k"].contains(movieProvider) {
+                searchUrl = "https://\(activeHost)/getlink/extra-search.php?provider=\(movieProvider)"
             }
 
             out.append(
@@ -309,6 +312,7 @@ public actor BackendClient {
                     isSports: isSports,
                     isTivi: isTivi,
                     isYoutube: isYoutube,
+                    movieProvider: movieProvider,
                     searchUrl: searchUrl
                 )
             )
@@ -415,54 +419,410 @@ public actor BackendClient {
         return nil
     }
 
-    public func searchMovies(source: SourceItem, query: String, page: Int = 1) async throws -> [MovieSearchItem] {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return [] }
+    // MARK: - Android-Parity 7-Cinema Search & YouTube Online Search
 
-        if source.isFilm4k {
-            return try await Film4kResolver.shared.search(origin: film4kOrigin, query: trimmed, page: page)
-        }
-        guard let baseSearch = source.searchUrl,
-              var comps = URLComponents(string: baseSearch) else {
-            return []
-        }
-        var items = comps.queryItems ?? []
-        items.append(URLQueryItem(name: "q", value: trimmed))
-        items.append(URLQueryItem(name: "page", value: String(page)))
-        comps.queryItems = items
-        guard let urlStr = comps.url?.absoluteString else { return [] }
+    public func searchAllCinemas(query: String, scope: String = "all", page: Int = 1) async -> CinemaSearchResponse {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return CinemaSearchResponse(items: [], hasMore: false, failedProviders: []) }
+        let p = max(1, page)
+        let targets: [String] = (scope.isEmpty || scope == "all")
+            ? ["film4k", "kk", "mam", "vs", "hihi", "np", "cobe"]
+            : [scope]
 
+        var perProvider = Array(repeating: (rows: [ChannelItem](), more: false, ok: false, prov: ""), count: targets.count)
+
+        await withTaskGroup(of: (Int, [ChannelItem], Bool, Bool, String).self) { group in
+            for (idx, prov) in targets.enumerated() {
+                group.addTask {
+                    do {
+                        let res = try await self.searchSingleCinema(provider: prov, query: q, page: p)
+                        return (idx, res.rows, res.hasMore, true, prov)
+                    } catch {
+                        return (idx, [], false, false, prov)
+                    }
+                }
+            }
+            for await (idx, rows, more, ok, prov) in group {
+                perProvider[idx] = (rows, more, ok, prov)
+            }
+        }
+
+        var maxLen = 0
+        var hasMore = false
+        var failed: [String] = []
+        for entry in perProvider {
+            if entry.rows.count > maxLen { maxLen = entry.rows.count }
+            if entry.more { hasMore = true }
+            if !entry.ok { failed.append(CinemaProviderOption.shortName(for: entry.prov)) }
+        }
+
+        // Round-robin interleave across all 7 cinemas (exact Android MovieSearchApi parity)
+        var items: [ChannelItem] = []
+        for r in 0..<maxLen {
+            for entry in perProvider {
+                if r < entry.rows.count {
+                    items.append(entry.rows[r])
+                }
+            }
+        }
+        return CinemaSearchResponse(items: items, hasMore: hasMore, failedProviders: failed)
+    }
+
+    private func makeSearchChannel(provider: String, slug: String, title: String, poster: String, lang: String, year: String, idx: Int) -> ChannelItem {
+        let badge = CinemaProviderOption.shortName(for: provider)
+        var parts = [badge]
+        if !year.isEmpty { parts.append(year) }
+        if !lang.isEmpty { parts.append(lang) }
+        let meta = parts.joined(separator: " · ")
+        return ChannelItem(
+            id: "srch-\(provider)-\(idx)-\(slug)",
+            name: title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? slug : title.trimmingCharacters(in: .whitespacesAndNewlines),
+            url: "",
+            logo: poster,
+            group: meta,
+            episodesUrl: nil,
+            isInfoCard: false,
+            searchProvider: provider,
+            searchSlug: slug,
+            searchBadge: meta
+        )
+    }
+
+    private static func absHttpUrl(_ raw: String, base: String) -> String {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.isEmpty { return "" }
+        if s.lowercased().hasPrefix("http://") || s.lowercased().hasPrefix("https://") { return s }
+        if s.hasPrefix("//") { return "https:" + s }
+        let cleanBase = base.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if cleanBase.isEmpty { return "" }
+        return cleanBase + (s.hasPrefix("/") ? s : "/\(s)")
+    }
+
+    private func fetchPublicJson(_ urlString: String, timeout: TimeInterval = 12) async throws -> [String: Any] {
+        guard let url = URL(string: urlString) else { throw URLError(.badURL) }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = timeout
+        req.setValue(Film4kResolver.browserUA, forHTTPHeaderField: "User-Agent")
+        let (data, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw URLError(.badServerResponse)
+        }
+        return obj
+    }
+
+    private func searchSingleCinema(provider: String, query: String, page: Int) async throws -> (rows: [ChannelItem], hasMore: Bool) {
+        let p = max(1, page)
+        let encQ = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query
+
+        if provider == "kk" {
+            let d = try await fetchPublicJson("https://phimapi.com/v1/api/tim-kiem?keyword=\(encQ)&page=\(p)&limit=24")
+            let data = (d["data"] as? [String: Any]) ?? [:]
+            let cdn = ((data["APP_DOMAIN_CDN_IMAGE"] as? String) ?? "https://phimimg.com").trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let list = (data["items"] as? [[String: Any]]) ?? []
+            var rows: [ChannelItem] = []
+            var seen = Set<String>()
+            for (i, it) in list.enumerated() {
+                let slug = ((it["slug"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !slug.isEmpty, seen.insert(slug).inserted else { continue }
+                let title = Film4kResolver.pickLocalizedString(it["name"]).isEmpty
+                    ? Film4kResolver.pickLocalizedString(it["origin_name"])
+                    : Film4kResolver.pickLocalizedString(it["name"])
+                let rawPoster = (it["poster_url"] as? String) ?? (it["thumb_url"] as? String) ?? ""
+                let poster = Self.absHttpUrl(rawPoster, base: cdn)
+                let lang = Film4kResolver.pickLocalizedString(it["lang"])
+                let yr = Film4kResolver.pickLocalizedString(it["year"])
+                rows.append(makeSearchChannel(provider: "kk", slug: slug, title: title, poster: poster, lang: lang, year: yr, idx: i))
+            }
+            let pag = ((data["params"] as? [String: Any])?["pagination"] as? [String: Any])
+            let totalPages = (pag?["totalPages"] as? Int) ?? (pag?["totalPages"] as? NSNumber)?.intValue ?? p
+            return (rows, p < totalPages)
+        }
+
+        if provider == "mam" {
+            let d = try await fetchPublicJson("https://api.mamphim.site/api/v1/movies/filterV2?q=\(encQ)&exclude_status=Upcoming&page=\(p)&limit=24")
+            let res = (d["result"] as? [String: Any]) ?? [:]
+            let list = (res["items"] as? [[String: Any]]) ?? []
+            var rows: [ChannelItem] = []
+            var seen = Set<String>()
+            for (i, it) in list.enumerated() {
+                let slug = ((it["public_id"] as? String) ?? (it["slug"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !slug.isEmpty, seen.insert(slug).inserted else { continue }
+                var poster = (it["poster_url"] as? String) ?? (it["thumb_url"] as? String) ?? ""
+                if let imgs = it["images"] as? [String: Any],
+                   let posters = imgs["posters"] as? [[String: Any]],
+                   let firstPath = posters.first?["path"] as? String, !firstPath.isEmpty {
+                    poster = firstPath
+                }
+                let title = Film4kResolver.pickLocalizedString(it["title"]).isEmpty
+                    ? Film4kResolver.pickLocalizedString(it["name"])
+                    : Film4kResolver.pickLocalizedString(it["title"])
+                rows.append(makeSearchChannel(
+                    provider: "mam",
+                    slug: slug,
+                    title: title,
+                    poster: Self.absHttpUrl(poster, base: "https://api.mamphim.site"),
+                    lang: Film4kResolver.pickLocalizedString(it["lang"]),
+                    year: Film4kResolver.pickLocalizedString(it["year"]),
+                    idx: i
+                ))
+            }
+            let hasMoreFlag = (res["has_more"] as? Bool) ?? false
+            let totalPages = (res["totalPages"] as? Int) ?? (res["total_pages"] as? Int) ?? p
+            return (rows, hasMoreFlag || p < totalPages)
+        }
+
+        if provider == "vs" {
+            let d = try await fetchPublicJson("https://vsmov.com/api/tim-kiem?keyword=\(encQ)&page=\(p)&limit=24")
+            let list = (d["items"] as? [[String: Any]]) ?? []
+            var rows: [ChannelItem] = []
+            var seen = Set<String>()
+            for (i, it) in list.enumerated() {
+                let slug = ((it["slug"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !slug.isEmpty, seen.insert(slug).inserted else { continue }
+                let rawPoster = (it["poster_url"] as? String) ?? (it["thumb_url"] as? String) ?? (it["poster"] as? String) ?? ""
+                let title = Film4kResolver.pickLocalizedString(it["name"]).isEmpty
+                    ? Film4kResolver.pickLocalizedString(it["title"])
+                    : Film4kResolver.pickLocalizedString(it["name"])
+                rows.append(makeSearchChannel(
+                    provider: "vs",
+                    slug: slug,
+                    title: title,
+                    poster: Self.absHttpUrl(rawPoster, base: "https://vsmov.com"),
+                    lang: Film4kResolver.pickLocalizedString(it["lang"]),
+                    year: Film4kResolver.pickLocalizedString(it["year"]),
+                    idx: i
+                ))
+            }
+            let pag = d["pagination"] as? [String: Any]
+            let totalPages = (pag?["totalPages"] as? Int) ?? (pag?["totalPages"] as? NSNumber)?.intValue ?? p
+            return (rows, p < totalPages)
+        }
+
+        if provider == "film4k" {
+            if let items = try? await Film4kResolver.shared.search(origin: film4kOrigin, query: query, page: p) {
+                let rows = items.enumerated().map { idx, it in
+                    makeSearchChannel(provider: "film4k", slug: it.slug, title: it.name, poster: it.poster, lang: it.lang, year: it.year, idx: idx)
+                }
+                return (rows, items.count >= 20)
+            }
+        }
+
+        // hihi, np, cobe (and film4k backend fallback) via authenticated /getlink/extra-search.php
+        let urlStr = "https://\(activeHost)/getlink/extra-search.php?provider=\(provider)&q=\(encQ)&page=\(p)"
         let data = try await fetchBackendOrExternal(rawUrl: urlStr, expectM3U: false)
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let list = obj["items"] as? [[String: Any]] else {
-            return []
+            return ([], false)
         }
-        let provider = comps.queryItems?.first(where: { $0.name == "provider" })?.value ?? ""
-        var out: [MovieSearchItem] = []
+        var rows: [ChannelItem] = []
+        var seen = Set<String>()
         for (i, row) in list.enumerated() {
-            let slug = (row["slug"] as? String) ?? (row["id"] as? String) ?? "\(i)"
-            let name = (row["name"] as? String) ?? (row["title"] as? String) ?? slug
-            let poster = (row["poster"] as? String) ?? ""
-            let lang = (row["lang"] as? String) ?? ""
-            let year = (row["year"] as? String) ?? ""
-            let epUrl = (row["episodesUrl"] as? String)
-                ?? "https://\(activeHost)/getlink/extra-episodes.php?provider=\(provider)&slug=\(slug)"
-            let playUrl = (row["url"] as? String)
-                ?? "https://\(activeHost)/getlink/extra-play.m3u8?provider=\(provider)&slug=\(slug)&ep=first"
+            let slug = ((row["slug"] as? String) ?? (row["id"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !slug.isEmpty, seen.insert(slug).inserted else { continue }
+            let title = Film4kResolver.pickLocalizedString(row["name"]).isEmpty
+                ? Film4kResolver.pickLocalizedString(row["title"])
+                : Film4kResolver.pickLocalizedString(row["name"])
+            rows.append(makeSearchChannel(
+                provider: provider,
+                slug: slug,
+                title: title,
+                poster: Film4kResolver.pickLocalizedString(row["poster"]),
+                lang: Film4kResolver.pickLocalizedString(row["lang"]),
+                year: Film4kResolver.pickLocalizedString(row["year"]),
+                idx: i
+            ))
+        }
+        let more = (obj["more"] as? Bool) ?? false
+        return (rows, more)
+    }
+
+    public func prepareSearchedMovie(_ ch: ChannelItem) async throws -> WatchFilmDetail {
+        let prov = ch.searchProvider.lowercased()
+        let slug = ch.searchSlug.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prov.isEmpty, !slug.isEmpty else { throw URLError(.badURL) }
+
+        if prov == "film4k" {
+            return try await Film4kResolver.shared.getWatchDetail(origin: film4kOrigin, slug: slug, forceFresh: false)
+        }
+
+        if prov == "kk" {
+            let enc = slug.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? slug
+            let d = try await fetchPublicJson("https://phimapi.com/phim/\(enc)", timeout: 15)
+            var eps: [EpisodeItem] = []
+            let groups = (d["episodes"] as? [[String: Any]]) ?? []
+            for (i, grp) in groups.enumerated() {
+                let srv = ((grp["server_name"] as? String) ?? "Server \(i + 1)").trimmingCharacters(in: .whitespaces)
+                let sdata = (grp["server_data"] as? [[String: Any]]) ?? []
+                for (j, it) in sdata.enumerated() {
+                    let u = ((it["link_m3u8"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard u.lowercased().hasPrefix("http") else { continue }
+                    let epName = ((it["name"] as? String) ?? "Tập \(j + 1)").trimmingCharacters(in: .whitespaces)
+                    let display = groups.count > 1 ? "\(epName) · \(srv)" : epName
+                    eps.append(EpisodeItem(id: "kk-\(i)-\(j)", name: display, server: srv, url: u))
+                }
+            }
+            guard !eps.isEmpty else { throw URLError(.resourceUnavailable) }
+            let movie = d["movie"] as? [String: Any]
+            let title = (movie?["name"] as? String) ?? ch.name
+            let poster = (movie?["poster_url"] as? String) ?? (movie?["thumb_url"] as? String) ?? ch.logo
+            return WatchFilmDetail(title: title, poster: poster, episodes: eps, firstUrl: eps[0].url)
+        }
+
+        if prov == "mam" {
+            let versions = [(1, "Vietsub"), (2, "Thuyết minh"), (3, "Lồng tiếng")]
+            var eps: [EpisodeItem] = []
+            var seenUrls = Set<String>()
+            let dataRe = try? NSRegularExpression(pattern: #"const\s+data\s*=\s*(\{[\s\S]*?\});"#)
+            let seasonRe = try? NSRegularExpression(pattern: #"jw-season-label[^>]*data-number="(\d+)""#)
+            let numRe = try? NSRegularExpression(pattern: #"(\d+)(?:[^0-9]*)$"#)
+
+            for (ver, verLabel) in versions {
+                var season = 0
+                var number = 0
+                var seenStep = Set<String>()
+                for step in 0..<60 {
+                    let sk = "\(season)|\(number)"
+                    if !seenStep.insert(sk).inserted { break }
+                    let enc = slug.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? slug
+                    let q = "id=\(enc)&ver=\(ver)" + (season > 0 ? "&season=\(season)&episode=\(number)" : "")
+                    guard let url = URL(string: "https://api.mamphim.site/api/v1/player/embed?\(q)") else { break }
+                    var req = URLRequest(url: url)
+                    req.timeoutInterval = 12
+                    req.setValue(Film4kResolver.browserUA, forHTTPHeaderField: "User-Agent")
+                    guard let (raw, resp) = try? await session.data(for: req),
+                          let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                          let html = String(data: raw, encoding: .utf8) else { break }
+                    let ns = html as NSString
+                    guard let m = dataRe?.firstMatch(in: html, range: NSRange(location: 0, length: ns.length)),
+                          m.numberOfRanges >= 2 else { break }
+                    let jsonStr = ns.substring(with: m.range(at: 1))
+                    guard let jData = jsonStr.data(using: .utf8),
+                          let obj = try? JSONSerialization.jsonObject(with: jData) as? [String: Any],
+                          let epObj = obj["episode"] as? [String: Any],
+                          let link = (epObj["link"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          link.lowercased().hasPrefix("http"), link.lowercased().contains(".m3u8") else { break }
+                    if seenUrls.insert(link).inserted {
+                        var curS = season
+                        if curS <= 0, let sm = seasonRe?.firstMatch(in: html, range: NSRange(location: 0, length: ns.length)), sm.numberOfRanges >= 2 {
+                            curS = Int(ns.substring(with: sm.range(at: 1))) ?? 1
+                        }
+                        if curS <= 0 { curS = 1 }
+                        var curN = number
+                        if curN <= 0 {
+                            let labelStr = (epObj["slug"] as? String) ?? (epObj["name"] as? String) ?? ""
+                            let lns = labelStr as NSString
+                            if let nm = numRe?.firstMatch(in: labelStr, range: NSRange(location: 0, length: lns.length)), nm.numberOfRanges >= 2 {
+                                curN = Int(lns.substring(with: nm.range(at: 1))) ?? (step + 1)
+                            } else {
+                                curN = step + 1
+                            }
+                        }
+                        let isSingle = (obj["isSingleMovie"] as? Bool) == true && (obj["nextEpisode"] as? [String: Any]) == nil
+                        let epName = isSingle ? "Full · \(verLabel)" : ((curS > 1 ? "P\(curS) · " : "") + "Tập \(curN) · \(verLabel)")
+                        eps.append(EpisodeItem(id: "mam-\(ver)-\(curS)-\(curN)", name: epName, server: verLabel, url: link))
+                    }
+                    guard let nxt = obj["nextEpisode"] as? [String: Any],
+                          let nsNum = (nxt["season_number"] as? Int) ?? (nxt["season_number"] as? NSNumber)?.intValue,
+                          let neNum = (nxt["episode"] as? Int) ?? (nxt["episode"] as? NSNumber)?.intValue,
+                          nsNum > 0, neNum > 0 else { break }
+                    season = nsNum
+                    number = neNum
+                }
+                if eps.count >= 2 { break }
+            }
+            guard !eps.isEmpty else { throw URLError(.resourceUnavailable) }
+            return WatchFilmDetail(title: ch.name, poster: ch.logo, episodes: eps, firstUrl: eps[0].url)
+        }
+
+        if prov == "vs" {
+            let enc = slug.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? slug
+            let data = try await fetchBackendOrExternal(rawUrl: "https://\(activeHost)/getlink/vsmov-movie.php?slug=\(enc)&version=0", expectM3U: false)
+            let detail = try parseWatchFilmDetail(from: data)
+            if !detail.episodes.isEmpty { return detail }
+            if !detail.firstUrl.isEmpty {
+                return WatchFilmDetail(title: detail.title, poster: detail.poster.isEmpty ? ch.logo : detail.poster, episodes: [EpisodeItem(id: "vs-0", name: "Full", server: "VSMOV", url: detail.firstUrl)], firstUrl: detail.firstUrl)
+            }
+            throw URLError(.resourceUnavailable)
+        }
+
+        // hihi, np, cobe via /getlink/extra-movie.php (returns signed playback tickets!)
+        let enc = slug.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? slug
+        let data = try await fetchBackendOrExternal(rawUrl: "https://\(activeHost)/getlink/extra-movie.php?provider=\(prov)&slug=\(enc)", expectM3U: false)
+        let detail = try parseWatchFilmDetail(from: data)
+        if !detail.episodes.isEmpty { return detail }
+        if !detail.firstUrl.isEmpty {
+            return WatchFilmDetail(title: detail.title, poster: detail.poster.isEmpty ? ch.logo : detail.poster, episodes: [EpisodeItem(id: "\(prov)-0", name: "Full", server: CinemaProviderOption.shortName(for: prov), url: detail.firstUrl)], firstUrl: detail.firstUrl)
+        }
+        throw URLError(.resourceUnavailable)
+    }
+
+    public func searchYoutubeCatalog(source: SourceItem, query: String) async throws -> [ChannelItem] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty, var comps = URLComponents(string: source.url) else { return [] }
+        if Self.isBackendHost(comps.host) {
+            comps.host = activeHost
+        }
+        comps.path = "/getlink/youtube-search"
+        var qItems = (comps.queryItems ?? []).filter { $0.name != "provider" && $0.name != "event" && $0.name != "q" }
+        qItems.append(URLQueryItem(name: "provider", value: "yt"))
+        qItems.append(URLQueryItem(name: "event", value: "search"))
+        qItems.append(URLQueryItem(name: "q", value: q))
+        comps.queryItems = qItems
+        guard let targetUrl = comps.url else { return [] }
+
+        var req = URLRequest(url: targetUrl)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 15
+        let (data, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rows = obj["rows"] as? [[String: Any]] else {
+            throw URLError(.badServerResponse)
+        }
+
+        var out: [ChannelItem] = []
+        for (idx, row) in rows.enumerated() {
+            let vid = ((row["id"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let pageUrl = ((row["page"] as? String) ?? (vid.isEmpty ? "" : "https://www.youtube.com/watch?v=\(vid)")).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !pageUrl.isEmpty else { continue }
+            let title = ((row["title"] as? String) ?? "Video #\(idx + 1)").trimmingCharacters(in: .whitespacesAndNewlines)
+            let thumb = (row["thumbnail"] as? String) ?? (vid.isEmpty ? "" : "https://i.ytimg.com/vi/\(vid)/hqdefault.jpg")
+            var subParts: [String] = []
+            if let chName = row["channel"] as? String, !chName.isEmpty { subParts.append(chName) }
+            if let dur = row["duration"] as? String, !dur.isEmpty { subParts.append(dur) }
+            let badge = subParts.isEmpty ? "YouTube" : subParts.joined(separator: " · ")
             out.append(
-                MovieSearchItem(
-                    id: "\(provider)-\(slug)-\(i)",
-                    slug: slug,
-                    name: name,
-                    poster: poster,
-                    lang: lang,
-                    year: year,
-                    episodesUrl: epUrl,
-                    playUrl: playUrl
+                ChannelItem(
+                    id: "yt-s-\(idx)-\(vid)",
+                    name: title,
+                    url: pageUrl,
+                    logo: thumb,
+                    group: badge,
+                    episodesUrl: nil,
+                    isInfoCard: false,
+                    searchBadge: badge
                 )
             )
         }
         return out
+    }
+
+    public func searchMovies(source: SourceItem, query: String, page: Int = 1) async throws -> [MovieSearchItem] {
+        let scope = source.movieProvider.isEmpty ? "all" : source.movieProvider
+        let res = await searchAllCinemas(query: query, scope: scope, page: page)
+        return res.items.map { ch in
+            MovieSearchItem(
+                id: ch.id,
+                slug: ch.searchSlug,
+                name: ch.name,
+                poster: ch.logo,
+                lang: ch.searchBadge,
+                year: "",
+                episodesUrl: ch.episodesUrl ?? "",
+                playUrl: ch.url
+            )
+        }
     }
 
     public func checkIosUpdate() async -> IosUpdatePayload? {
@@ -574,8 +934,16 @@ public actor BackendClient {
         let now = Date()
         guard now.timeIntervalSince(lastFilm4kPingAt) >= 60 else { return }
         lastFilm4kPingAt = now
-        let sep = sourceUrl.contains("?") ? "&" : "?"
-        guard let url = URL(string: "\(sourceUrl)\(sep)ping=1&bytes=\(max(0, bytes))") else { return }
+        var targetUrl = sourceUrl
+        if var comps = URLComponents(string: sourceUrl), Self.isBackendHost(comps.host) {
+            comps.host = activeHost
+            if let rebuilt = comps.url?.absoluteString {
+                targetUrl = rebuilt
+            }
+        }
+        let sep = targetUrl.contains("?") ? "&" : "?"
+        let safeBytes = max(0, min(10_000_000, bytes))
+        guard let url = URL(string: "\(targetUrl)\(sep)ping=1&bytes=\(safeBytes)") else { return }
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         req.timeoutInterval = 5

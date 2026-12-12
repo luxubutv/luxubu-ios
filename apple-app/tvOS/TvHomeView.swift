@@ -151,12 +151,21 @@ struct TvHomeView: View {
                     ForEach(appState.recents.prefix(12)) { rec in
                         Button {
                             let ch = rec.toChannelItem()
+                            let lid = rec.sourceId.lowercased()
+                            let isYt = lid == "highlight-test" || lid == "karaoke-test" || lid == "phimai-test" || lid.contains("youtube") || YoutubeResolver.extractVideoId(from: ch.url) != nil
+                            let isTv = lid.contains("tivi")
+                            let isSp = !isYt && lid.contains("sport")
+                            let isMv = !isYt && (lid.contains("movie") || !ch.searchProvider.isEmpty)
                             quickPlaySession = TvPlaybackRequest(
                                 channel: ch,
                                 sourceId: rec.sourceId,
                                 siblingChannels: [ch],
                                 episodes: [],
-                                currentEpisodeIndex: 0
+                                currentEpisodeIndex: 0,
+                                isTivi: isTv,
+                                isSports: isSp,
+                                isMovie: isMv,
+                                isYoutube: isYt
                             )
                         } label: {
                             VStack(spacing: 12) {

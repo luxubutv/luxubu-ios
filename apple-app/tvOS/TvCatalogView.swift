@@ -7,6 +7,32 @@ struct TvPlaybackRequest: Identifiable {
     let siblingChannels: [ChannelItem]
     let episodes: [EpisodeItem]
     let currentEpisodeIndex: Int
+    let isTivi: Bool
+    let isSports: Bool
+    let isMovie: Bool
+    let isYoutube: Bool
+
+    init(
+        channel: ChannelItem,
+        sourceId: String,
+        siblingChannels: [ChannelItem],
+        episodes: [EpisodeItem],
+        currentEpisodeIndex: Int,
+        isTivi: Bool = false,
+        isSports: Bool = false,
+        isMovie: Bool = false,
+        isYoutube: Bool = false
+    ) {
+        self.channel = channel
+        self.sourceId = sourceId
+        self.siblingChannels = siblingChannels
+        self.episodes = episodes
+        self.currentEpisodeIndex = currentEpisodeIndex
+        self.isTivi = isTivi
+        self.isSports = isSports
+        self.isMovie = isMovie
+        self.isYoutube = isYoutube
+    }
 }
 
 struct TvCatalogView: View {
@@ -19,11 +45,18 @@ struct TvCatalogView: View {
     @State private var isLoading: Bool = true
     @State private var errorMsg: String? = nil
 
+    // Android-parity 7-Cinema Search & YouTube Online Search
     @State private var searchText: String = ""
-    @State private var remoteResults: [MovieSearchItem] = []
+    @State private var searchScope: String = "all"
+    @State private var searchPage: Int = 1
+    @State private var searchHasMore: Bool = false
+    @State private var remoteChannels: [ChannelItem] = []
+    @State private var hasExecutedRemoteSearch: Bool = false
     @State private var isSearchingRemote: Bool = false
+    @State private var searchStatusNote: String? = nil
 
     @State private var loadingEpisodesFor: ChannelItem? = nil
+    @State private var episodeErrorBanner: String? = nil
     @State private var activeWatchDetail: (channel: ChannelItem, detail: WatchFilmDetail)? = nil
     @State private var activePlayback: TvPlaybackRequest? = nil
 
@@ -34,12 +67,35 @@ struct TvCatalogView: View {
         GridItem(.adaptive(minimum: 270, maximum: 340), spacing: 26)
     ]
 
+    private var supportsOnlineSearch: Bool {
+        source.isMovie || source.isYoutube
+    }
+
     var body: some View {
         ZStack {
             TvTheme.backgroundGradient
 
-            VStack(spacing: 22) {
+            VStack(spacing: 18) {
                 topBar
+
+                if source.isMovie {
+                    cinemaScopeBar
+                }
+
+                if let banner = episodeErrorBanner {
+                    HStack(spacing: 14) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundColor(.orange)
+                        Text(banner)
+                            .font(.callout.weight(.semibold))
+                            .foregroundColor(.white)
+                            .lineLimit(2)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 22)
+                    .padding(.vertical, 12)
+                    .tvGlassCard(cornerRadius: 14)
+                }
 
                 if isLoading && parsed == nil {
                     Spacer()
@@ -74,6 +130,21 @@ struct TvCatalogView: View {
                     }
                     Spacer()
                 } else {
+                    if let note = searchStatusNote, !searchText.trimmingCharacters(in: .whitespaces).isEmpty {
+                        HStack {
+                            Text(note)
+                                .font(.callout.weight(.semibold))
+                                .foregroundColor(TvTheme.accentCyan)
+                            Spacer()
+                            if source.isMovie && hasExecutedRemoteSearch {
+                                Text("Trang \(searchPage)")
+                                    .font(.callout.weight(.bold))
+                                    .foregroundColor(TvTheme.textSecondary)
+                            }
+                        }
+                        .padding(.horizontal, 8)
+                    }
+
                     HStack(alignment: .top, spacing: 28) {
                         if searchText.trimmingCharacters(in: .whitespaces).isEmpty {
                             categorySidebar
@@ -85,8 +156,8 @@ struct TvCatalogView: View {
                 }
             }
             .padding(.horizontal, 54)
-            .padding(.top, 34)
-            .padding(.bottom, 34)
+            .padding(.top, 30)
+            .padding(.bottom, 30)
 
             if loadingEpisodesFor != nil {
                 Color.black.opacity(0.55).ignoresSafeArea()
@@ -103,6 +174,15 @@ struct TvCatalogView: View {
         .task {
             await loadPlaylist(forceFresh: false)
         }
+        .onChange(of: searchText) { newVal in
+            if newVal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                remoteChannels = []
+                hasExecutedRemoteSearch = false
+                searchStatusNote = nil
+                searchPage = 1
+                searchHasMore = false
+            }
+        }
         .sheet(isPresented: Binding(
             get: { activeWatchDetail != nil },
             set: { if !$0 { activeWatchDetail = nil } }
@@ -117,10 +197,8 @@ struct TvCatalogView: View {
                         activeWatchDetail = nil
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
                             appState.recordWatched(pair.channel, sourceId: source.id)
-                            activePlayback = TvPlaybackRequest(
+                            activePlayback = makePlaybackRequest(
                                 channel: pair.channel,
-                                sourceId: source.id,
-                                siblingChannels: currentVisibleChannels.filter { !$0.isInfoCard },
                                 episodes: eps,
                                 currentEpisodeIndex: idx
                             )
@@ -132,6 +210,12 @@ struct TvCatalogView: View {
         .fullScreenCover(item: $activePlayback) { req in
             TvPlayerScreen(request: req)
         }
+    }
+
+    private var searchPlaceholder: String {
+        if source.isMovie { return "Tìm phim trên cả 7 rạp..." }
+        if source.isYoutube { return "Tìm YouTube (\(source.name))..." }
+        return "Lọc danh sách..."
     }
 
     private var topBar: some View {
@@ -160,17 +244,21 @@ struct TvCatalogView: View {
             HStack(spacing: 12) {
                 Image(systemName: "magnifyingglass")
                     .foregroundColor(TvTheme.textSecondary)
-                TextField(source.searchUrl != nil ? "Tìm phim / kênh..." : "Lọc danh sách...", text: $searchText)
-                    .frame(width: 360)
+                TextField(searchPlaceholder, text: $searchText)
+                    .frame(width: 380)
                     .onSubmit {
-                        if source.searchUrl != nil {
-                            Task { await runRemoteSearch() }
+                        if supportsOnlineSearch {
+                            Task { await runRemoteSearch(page: 1) }
                         }
                     }
                 if !searchText.isEmpty {
                     Button {
                         searchText = ""
-                        remoteResults = []
+                        remoteChannels = []
+                        hasExecutedRemoteSearch = false
+                        searchStatusNote = nil
+                        searchPage = 1
+                        searchHasMore = false
                     } label: {
                         Text("Xóa")
                             .font(.callout.weight(.bold))
@@ -180,9 +268,9 @@ struct TvCatalogView: View {
                     }
                     .buttonStyle(TvFocusCardStyle(cornerRadius: 12))
                 }
-                if source.searchUrl != nil && !searchText.trimmingCharacters(in: .whitespaces).isEmpty {
+                if supportsOnlineSearch && !searchText.trimmingCharacters(in: .whitespaces).isEmpty {
                     Button {
-                        Task { await runRemoteSearch() }
+                        Task { await runRemoteSearch(page: 1) }
                     } label: {
                         if isSearchingRemote {
                             ProgressView()
@@ -209,6 +297,31 @@ struct TvCatalogView: View {
                     .padding(.vertical, 14)
             }
             .buttonStyle(TvFocusCardStyle(cornerRadius: 16))
+        }
+    }
+
+    private var cinemaScopeBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 14) {
+                ForEach(CinemaProviderOption.allOptions) { opt in
+                    let active = (searchScope == opt.id)
+                    Button {
+                        searchScope = opt.id
+                        if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Task { await runRemoteSearch(page: 1) }
+                        }
+                    } label: {
+                        Text(opt.shortLabel)
+                            .font(.callout.weight(.bold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 20)
+                            .padding(.vertical, 10)
+                    }
+                    .buttonStyle(TvFocusCardStyle(active: active, cornerRadius: 14, focusScale: 1.04))
+                }
+            }
+            .padding(.vertical, 6)
+            .padding(.horizontal, 6)
         }
     }
 
@@ -247,23 +360,22 @@ struct TvCatalogView: View {
         }
     }
 
+    private static func normalizeSearch(_ s: String) -> String {
+        s.replacingOccurrences(of: "đ", with: "d")
+            .replacingOccurrences(of: "Đ", with: "d")
+            .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     private var currentVisibleChannels: [ChannelItem] {
-        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+        let q = Self.normalizeSearch(searchText)
         if !q.isEmpty {
-            if !remoteResults.isEmpty {
-                return remoteResults.map { item in
-                    ChannelItem(
-                        id: item.id,
-                        name: item.name,
-                        url: item.playUrl,
-                        logo: item.poster,
-                        group: "Kết quả tìm kiếm",
-                        episodesUrl: item.episodesUrl,
-                        isInfoCard: false
-                    )
-                }
+            if hasExecutedRemoteSearch && !remoteChannels.isEmpty {
+                return remoteChannels
             }
-            return (parsed?.channels ?? []).filter { !$0.isInfoCard && $0.name.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current).contains(q) }
+            return (parsed?.channels ?? []).filter {
+                !$0.isInfoCard && Self.normalizeSearch($0.name).contains(q)
+            }
         }
 
         if selectedGroup == specialWatched {
@@ -278,12 +390,21 @@ struct TvCatalogView: View {
     private var contentGrid: some View {
         ScrollView {
             let items = currentVisibleChannels
-            if items.isEmpty {
+            if isSearchingRemote && items.isEmpty {
+                VStack(spacing: 18) {
+                    ProgressView().scaleEffect(1.4)
+                    Text(source.isMovie ? "Đang tìm kiếm trên các rạp phim..." : "Đang tìm kiếm YouTube...")
+                        .font(.title3)
+                        .foregroundColor(TvTheme.textSecondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.top, 120)
+            } else if items.isEmpty {
                 VStack(spacing: 16) {
-                    Image(systemName: "film")
+                    Image(systemName: supportsOnlineSearch && !searchText.isEmpty ? "magnifyingglass" : "film")
                         .font(.system(size: 52))
                         .foregroundColor(TvTheme.textSecondary)
-                    Text("Chưa có mục nào trong danh mục này")
+                    Text(searchText.isEmpty ? "Chưa có mục nào trong danh mục này" : "Không tìm thấy kết quả phù hợp")
                         .font(.title3)
                         .foregroundColor(TvTheme.textSecondary)
                 }
@@ -295,13 +416,27 @@ struct TvCatalogView: View {
                         Button {
                             handleChannelTap(ch)
                         } label: {
-                            VStack(spacing: 12) {
-                                TvPosterImage(urlString: ch.logo, contentMode: .fit)
-                                    .frame(maxWidth: .infinity)
-                                    .aspectRatio(16/9, contentMode: .fit)
-                                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                    .padding(.top, 12)
-                                    .padding(.horizontal, 12)
+                            VStack(spacing: 10) {
+                                ZStack(alignment: .topLeading) {
+                                    TvPosterImage(urlString: ch.logo, contentMode: .fit)
+                                        .frame(maxWidth: .infinity)
+                                        .aspectRatio(16/9, contentMode: .fit)
+                                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                                    if !ch.searchBadge.isEmpty {
+                                        Text(ch.searchBadge)
+                                            .font(.caption2.weight(.bold))
+                                            .foregroundColor(.white)
+                                            .lineLimit(1)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 5)
+                                            .background(Color.black.opacity(0.78))
+                                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                            .padding(8)
+                                    }
+                                }
+                                .padding(.top, 12)
+                                .padding(.horizontal, 12)
 
                                 Text(ch.name)
                                     .font(.callout.weight(.semibold))
@@ -318,6 +453,39 @@ struct TvCatalogView: View {
                 }
                 .padding(.vertical, 16)
                 .padding(.horizontal, 14)
+
+                if source.isMovie && hasExecutedRemoteSearch && (searchPage > 1 || searchHasMore) {
+                    HStack(spacing: 24) {
+                        Button {
+                            Task { await runRemoteSearch(page: max(1, searchPage - 1)) }
+                        } label: {
+                            Text("← Trang trước")
+                                .font(.headline)
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 26)
+                                .padding(.vertical, 14)
+                        }
+                        .buttonStyle(TvFocusCardStyle(cornerRadius: 14))
+                        .disabled(searchPage <= 1 || isSearchingRemote)
+
+                        Text("Trang \(searchPage)")
+                            .font(.headline)
+                            .foregroundColor(TvTheme.accentCyan)
+
+                        Button {
+                            Task { await runRemoteSearch(page: searchPage + 1) }
+                        } label: {
+                            Text("Trang sau →")
+                                .font(.headline)
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 26)
+                                .padding(.vertical, 14)
+                        }
+                        .buttonStyle(TvFocusCardStyle(active: searchHasMore, cornerRadius: 14))
+                        .disabled(!searchHasMore || isSearchingRemote)
+                    }
+                    .padding(.vertical, 24)
+                }
             }
         }
     }
@@ -341,20 +509,83 @@ struct TvCatalogView: View {
         isLoading = false
     }
 
-    private func runRemoteSearch() async {
+    private func runRemoteSearch(page: Int) async {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return }
         isSearchingRemote = true
-        do {
-            remoteResults = try await BackendClient.shared.searchMovies(source: source, query: q, page: 1)
-        } catch {
-            remoteResults = []
+        episodeErrorBanner = nil
+
+        if source.isMovie {
+            let res = await BackendClient.shared.searchAllCinemas(query: q, scope: searchScope, page: page)
+            searchPage = page
+            searchHasMore = res.hasMore
+            remoteChannels = res.items
+            hasExecutedRemoteSearch = true
+            let scopeName = CinemaProviderOption.allOptions.first(where: { $0.id == searchScope })?.shortLabel ?? "Cả 7 rạp"
+            searchStatusNote = res.items.isEmpty
+                ? "Không thấy phim \"\(q)\" trên \(scopeName)"
+                : "Tìm thấy \(res.items.count) phim (\(scopeName))"
+        } else if source.isYoutube {
+            do {
+                let rows = try await BackendClient.shared.searchYoutubeCatalog(source: source, query: q)
+                remoteChannels = rows
+                hasExecutedRemoteSearch = true
+                searchHasMore = false
+                searchStatusNote = rows.isEmpty
+                    ? "Không thấy video YouTube cho \"\(q)\" — đang lọc danh sách có sẵn"
+                    : "Tìm thấy \(rows.count) video YouTube trực tuyến"
+            } catch {
+                remoteChannels = []
+                hasExecutedRemoteSearch = false
+                searchStatusNote = "Tìm trực tuyến tạm bận — đang lọc danh sách có sẵn"
+            }
         }
+
         isSearchingRemote = false
+    }
+
+    private func makePlaybackRequest(channel: ChannelItem, episodes: [EpisodeItem], currentEpisodeIndex: Int) -> TvPlaybackRequest {
+        TvPlaybackRequest(
+            channel: channel,
+            sourceId: source.id,
+            siblingChannels: currentVisibleChannels.filter { !$0.isInfoCard },
+            episodes: episodes,
+            currentEpisodeIndex: currentEpisodeIndex,
+            isTivi: source.isTivi,
+            isSports: source.isSports,
+            isMovie: source.isMovie,
+            isYoutube: source.isYoutube
+        )
     }
 
     private func handleChannelTap(_ ch: ChannelItem) {
         if ch.isInfoCard { return }
+        episodeErrorBanner = nil
+
+        if !ch.searchProvider.isEmpty && !ch.searchSlug.isEmpty {
+            loadingEpisodesFor = ch
+            Task {
+                do {
+                    let detail = try await BackendClient.shared.prepareSearchedMovie(ch)
+                    loadingEpisodesFor = nil
+                    if detail.episodes.count > 1 {
+                        activeWatchDetail = (ch, detail)
+                    } else {
+                        appState.recordWatched(ch, sourceId: source.id)
+                        activePlayback = makePlaybackRequest(
+                            channel: ch,
+                            episodes: detail.episodes,
+                            currentEpisodeIndex: 0
+                        )
+                    }
+                } catch {
+                    loadingEpisodesFor = nil
+                    episodeErrorBanner = "Không lấy được link phát cho \"\(ch.name)\". Vui lòng chọn rạp hoặc phim khác."
+                }
+            }
+            return
+        }
+
         if YoutubeResolver.extractVideoId(from: ch.url) == nil, let epUrl = ch.episodesUrl, !epUrl.isEmpty, !epUrl.contains("highlight-youtube.html") {
             loadingEpisodesFor = ch
             Task {
@@ -365,10 +596,8 @@ struct TvCatalogView: View {
                         activeWatchDetail = (ch, detail)
                     } else {
                         appState.recordWatched(ch, sourceId: source.id)
-                        activePlayback = TvPlaybackRequest(
+                        activePlayback = makePlaybackRequest(
                             channel: ch,
-                            sourceId: source.id,
-                            siblingChannels: currentVisibleChannels.filter { !$0.isInfoCard },
                             episodes: detail.episodes,
                             currentEpisodeIndex: 0
                         )
@@ -376,10 +605,8 @@ struct TvCatalogView: View {
                 } catch {
                     loadingEpisodesFor = nil
                     appState.recordWatched(ch, sourceId: source.id)
-                    activePlayback = TvPlaybackRequest(
+                    activePlayback = makePlaybackRequest(
                         channel: ch,
-                        sourceId: source.id,
-                        siblingChannels: currentVisibleChannels.filter { !$0.isInfoCard },
                         episodes: [],
                         currentEpisodeIndex: 0
                     )
@@ -389,10 +616,8 @@ struct TvCatalogView: View {
         }
 
         appState.recordWatched(ch, sourceId: source.id)
-        activePlayback = TvPlaybackRequest(
+        activePlayback = makePlaybackRequest(
             channel: ch,
-            sourceId: source.id,
-            siblingChannels: currentVisibleChannels.filter { !$0.isInfoCard },
             episodes: [],
             currentEpisodeIndex: 0
         )

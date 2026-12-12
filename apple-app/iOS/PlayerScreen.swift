@@ -47,6 +47,13 @@ enum VideoScaleMode: Int, CaseIterable {
     }
 }
 
+enum PlayerPickerKind: Equatable {
+    case quality
+    case subtitles
+    case audio
+    case speed
+}
+
 struct MediaTrackOption: Identifiable, Hashable {
     let id: String
     let label: String
@@ -98,6 +105,7 @@ struct PlayerScreen: View {
     @State private var currentEpIndex: Int
     @State private var isFav: Bool = false
     @State private var showDrawer: Bool = false
+    @State private var activePicker: PlayerPickerKind? = nil
 
     // Android-mobile style auto-hiding HUD & gesture states
     @State private var controlsVisible: Bool = true
@@ -107,7 +115,7 @@ struct PlayerScreen: View {
     @State private var lockHideWorkItem: DispatchWorkItem? = nil
     @State private var scaleMode: VideoScaleMode = .fit
 
-    // Seekbar dragging & double-tap visual feedback
+    // Seekbar dragging, double-tap & auto-next debounce
     @State private var isScrubbing: Bool = false
     @State private var scrubValue: Double = 0
     @State private var seekFlashText: String? = nil
@@ -115,13 +123,15 @@ struct PlayerScreen: View {
     @State private var seekFlashWorkItem: DispatchWorkItem? = nil
     @State private var toastMessage: String? = nil
     @State private var toastWorkItem: DispatchWorkItem? = nil
+    @State private var lastAutoAdvanceAt: Date = .distantPast
+    @State private var channelSwitchTask: Task<Void, Never>? = nil
 
     private let autoHideDelay: TimeInterval = 3.0
 
     private let speedOptions: [(label: String, rate: Float)] = [
         ("0.5×", 0.5),
         ("0.75×", 0.75),
-        ("1×", 1.0),
+        ("1× (Chuẩn)", 1.0),
         ("1.25×", 1.25),
         ("1.5×", 1.5),
         ("2×", 2.0)
@@ -138,21 +148,38 @@ struct PlayerScreen: View {
         ZStack {
             Color.black.ignoresSafeArea()
 
-            // 1. Full-screen edge-to-edge video surface (ZERO double native controls, ZERO broken modal fullscreen)
+            // 1. Full-screen edge-to-edge video surface (Native AVPlayer or Clean &controls=0 YouTube WKWebView)
             if let ytId = controller.youtubeVideoId {
                 YoutubeEmbedWebView(
                     videoId: ytId,
                     reloadNonce: controller.youtubeReloadNonce,
+                    initialQuality: controller.selectedQuality.id == "auto" ? nil : controller.selectedQuality.id,
+                    initialStartSeconds: Int(controller.youtubeReloadStartSeconds),
+                    scaleMode: scaleMode,
                     bridge: controller.youtubeBridge,
                     onReady: {
                         controller.handleYoutubeReady()
                         scheduleAutoHide()
                     },
+                    onPlaying: {
+                        controller.handleYoutubeState(playing: true)
+                        scheduleAutoHide()
+                    },
+                    onPaused: {
+                        controller.handleYoutubeState(playing: false)
+                    },
+                    onTimeUpdate: { cur, dur, playing in
+                        controller.handleYoutubeTime(current: cur, duration: dur, playing: playing)
+                    },
                     onEnded: {
+                        controller.handleYoutubeState(playing: false)
                         controller.onEnded?()
                     },
                     onQualities: { levels, current in
                         controller.handleYoutubeQualities(levels: levels, current: current)
+                    },
+                    onCaptionsState: { enabled in
+                        controller.youtubeCaptionsEnabled = enabled
                     },
                     onUserTap: {
                         handleYoutubeSurfaceTap()
@@ -280,14 +307,21 @@ struct PlayerScreen: View {
                 .transition(.opacity)
             }
 
-            // 6. Auto-hiding Android-style HUD overlay (keep in tree via opacity so open native Menus never drop mid-selection)
+            // 6. Auto-hiding Android-style HUD overlay
             hudOverlay
-                .opacity((controlsVisible && !isLocked) ? 1 : 0)
-                .allowsHitTesting(controlsVisible && !isLocked)
+                .opacity((controlsVisible && !isLocked && activePicker == nil) ? 1 : 0)
+                .allowsHitTesting(controlsVisible && !isLocked && activePicker == nil)
                 .animation(.easeInOut(duration: 0.22), value: controlsVisible)
                 .animation(.easeInOut(duration: 0.2), value: isLocked)
+                .animation(.easeInOut(duration: 0.16), value: activePicker != nil)
 
-            // 7. Brief action toast (aspect mode, speed, audio/subtitle switch, auto-next)
+            // 7. In-Player Glass Picker Modal (Resolution, Subtitles, Audio, Speed — immune to 3s auto-hide!)
+            if let picker = activePicker {
+                pickerOverlay(for: picker)
+                    .transition(.opacity)
+            }
+
+            // 8. Brief action toast
             if let toast = toastMessage {
                 VStack {
                     Text(toast)
@@ -295,12 +329,12 @@ struct PlayerScreen: View {
                         .foregroundColor(.white)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
-                        .background(Color.black.opacity(0.75))
+                        .background(Color.black.opacity(0.78))
                         .overlay(
                             Capsule().stroke(LxbTheme.accentCyan.opacity(0.65), lineWidth: 1)
                         )
                         .clipShape(Capsule())
-                        .padding(.top, 60)
+                        .padding(.top, 58)
                     Spacer()
                 }
                 .allowsHitTesting(false)
@@ -319,16 +353,17 @@ struct PlayerScreen: View {
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
+            channelSwitchTask?.cancel()
             cancelAllTimers()
             controller.stopAndSave()
         }
         .onChange(of: controller.isPlaying) { playing in
             if playing {
-                if controlsVisible && !isScrubbing && !showDrawer {
+                if controlsVisible && !isScrubbing && !showDrawer && activePicker == nil {
                     scheduleAutoHide()
                 }
-            } else if controller.youtubeVideoId == nil && !controller.isBuffering {
-                // Keep HUD visible when user explicitly pauses (classic Android mobile behavior)
+            } else if !controller.isBuffering && activePicker == nil {
+                // Keep HUD visible when explicitly paused (classic Android mobile behavior)
                 hideWorkItem?.cancel()
                 withAnimation(.easeInOut(duration: 0.2)) {
                     controlsVisible = true
@@ -337,6 +372,13 @@ struct PlayerScreen: View {
         }
         .onChange(of: showDrawer) { open in
             if open {
+                hideWorkItem?.cancel()
+            } else {
+                scheduleAutoHide()
+            }
+        }
+        .onChange(of: activePicker) { picker in
+            if picker != nil {
                 hideWorkItem?.cancel()
             } else {
                 scheduleAutoHide()
@@ -355,16 +397,28 @@ struct PlayerScreen: View {
                     loadCurrentStream()
                 },
                 onPickChannel: { ch in
-                    currentChannel = ch
-                    episodes = []
-                    currentEpIndex = 0
-                    isFav = KeychainStore.shared.isFavorite(channel: ch)
-                    appState.recordWatched(ch, sourceId: request.sourceId)
                     showDrawer = false
-                    loadCurrentStream()
+                    switchToChannel(ch)
                 }
             )
         }
+    }
+
+    // MARK: - Stream Classification
+
+    private var isLiveStream: Bool {
+        if request.isTivi { return true }
+        if request.isSports && !currentChannel.isSportsSeekable { return true }
+        return false
+    }
+
+    private var isSeekableContent: Bool {
+        if isLiveStream { return false }
+        if controller.isYoutubeStream || controller.youtubeVideoId != nil || request.isYoutube { return true }
+        if episodes.count > 0 || request.isMovie { return true }
+        if currentChannel.isSportsSeekable { return true }
+        if controller.duration.isFinite && controller.duration > 15 { return true }
+        return false
     }
 
     // MARK: - Gesture Layer (Single tap toggle HUD, Double-tap left/right ±10s, center Play/Pause)
@@ -372,7 +426,6 @@ struct PlayerScreen: View {
     private var gestureCatcherLayer: some View {
         GeometryReader { geo in
             HStack(spacing: 0) {
-                // Left 35% — Double-tap -10s
                 Color.clear
                     .contentShape(Rectangle())
                     .frame(width: geo.size.width * 0.35, height: geo.size.height)
@@ -383,7 +436,6 @@ struct PlayerScreen: View {
                         handleSingleTapSurface()
                     }
 
-                // Center 30% — Double-tap Play/Pause
                 Color.clear
                     .contentShape(Rectangle())
                     .frame(width: geo.size.width * 0.30, height: geo.size.height)
@@ -396,7 +448,6 @@ struct PlayerScreen: View {
                         handleSingleTapSurface()
                     }
 
-                // Right 35% — Double-tap +10s
                 Color.clear
                     .contentShape(Rectangle())
                     .frame(width: geo.size.width * 0.35, height: geo.size.height)
@@ -411,12 +462,12 @@ struct PlayerScreen: View {
         .ignoresSafeArea()
     }
 
-    // MARK: - Full Android-style HUD Overlay
+    // MARK: - Redesigned Android-Parity HUD Overlay
 
     private var hudOverlay: some View {
         ZStack {
-            // Center play/pause & ±10s controls (native player only; YouTube uses its own center play/pause)
-            if controller.youtubeVideoId == nil && !controller.isBuffering && controller.errorMessage == nil {
+            // Center Controls (ALL players: Sports, Live TV, YouTube, 7 Cinemas!)
+            if !controller.isBuffering && controller.errorMessage == nil {
                 centerControlsOverlay
             }
 
@@ -428,8 +479,26 @@ struct PlayerScreen: View {
         }
     }
 
+    /// Centered Transport Controls matching Android APK player:
+    /// - Seekable (Cinemas, YouTube, Sports Highlights/Full Match): [⏮] [↺10] [▶/⏸] [10↻] [⏭]
+    /// - Live TV & Live Sports: [⏮] [▶/⏸] [⏭]
     private var centerControlsOverlay: some View {
-        HStack(spacing: 36) {
+        HStack(spacing: isSeekableContent ? 22 : 34) {
+            // Previous Episode / Channel
+            Button {
+                goPrevious()
+                showControlsAndResetTimer()
+            } label: {
+                Image(systemName: "backward.end.fill")
+                    .font(.system(size: 20, weight: .bold))
+                    .foregroundColor(canGoPrevious ? .white : .white.opacity(0.32))
+                    .frame(width: 46, height: 46)
+                    .background(Color.black.opacity(0.48))
+                    .clipShape(Circle())
+            }
+            .disabled(!canGoPrevious)
+
+            // Rewind 10s (hidden on Live TV & Live Sports)
             if isSeekableContent {
                 Button {
                     controller.seekRelative(seconds: -10)
@@ -437,39 +506,29 @@ struct PlayerScreen: View {
                     showControlsAndResetTimer()
                 } label: {
                     Image(systemName: "gobackward.10")
-                        .font(.system(size: 28, weight: .semibold))
-                        .foregroundColor(.white)
-                        .frame(width: 54, height: 54)
-                        .background(Color.black.opacity(0.45))
-                        .clipShape(Circle())
-                }
-            } else if canGoPrevious {
-                Button {
-                    goPrevious()
-                    showControlsAndResetTimer()
-                } label: {
-                    Image(systemName: "backward.end.fill")
-                        .font(.system(size: 22, weight: .bold))
+                        .font(.system(size: 24, weight: .semibold))
                         .foregroundColor(.white)
                         .frame(width: 50, height: 50)
-                        .background(Color.black.opacity(0.45))
+                        .background(Color.black.opacity(0.48))
                         .clipShape(Circle())
                 }
             }
 
+            // Primary Center Play / Pause
             Button {
                 controller.togglePlayPause()
                 showControlsAndResetTimer()
             } label: {
                 Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: 32, weight: .bold))
+                    .font(.system(size: 30, weight: .bold))
                     .foregroundColor(.white)
-                    .frame(width: 68, height: 68)
-                    .background(Color.black.opacity(0.55))
-                    .overlay(Circle().stroke(LxbTheme.accentCyan.opacity(0.65), lineWidth: 1.5))
+                    .frame(width: 66, height: 66)
+                    .background(Color.black.opacity(0.58))
+                    .overlay(Circle().stroke(LxbTheme.accentCyan.opacity(0.75), lineWidth: 1.6))
                     .clipShape(Circle())
             }
 
+            // Forward 10s (hidden on Live TV & Live Sports)
             if isSeekableContent {
                 Button {
                     controller.seekRelative(seconds: 10)
@@ -477,28 +536,32 @@ struct PlayerScreen: View {
                     showControlsAndResetTimer()
                 } label: {
                     Image(systemName: "goforward.10")
-                        .font(.system(size: 28, weight: .semibold))
-                        .foregroundColor(.white)
-                        .frame(width: 54, height: 54)
-                        .background(Color.black.opacity(0.45))
-                        .clipShape(Circle())
-                }
-            } else if canGoNext {
-                Button {
-                    goNext()
-                    showControlsAndResetTimer()
-                } label: {
-                    Image(systemName: "forward.end.fill")
-                        .font(.system(size: 22, weight: .bold))
+                        .font(.system(size: 24, weight: .semibold))
                         .foregroundColor(.white)
                         .frame(width: 50, height: 50)
-                        .background(Color.black.opacity(0.45))
+                        .background(Color.black.opacity(0.48))
                         .clipShape(Circle())
                 }
             }
+
+            // Next Episode / Channel
+            Button {
+                goNext()
+                showControlsAndResetTimer()
+            } label: {
+                Image(systemName: "forward.end.fill")
+                    .font(.system(size: 20, weight: .bold))
+                    .foregroundColor(canGoNext ? .white : .white.opacity(0.32))
+                    .frame(width: 46, height: 46)
+                    .background(Color.black.opacity(0.48))
+                    .clipShape(Circle())
+            }
+            .disabled(!canGoNext)
         }
+        .padding(.horizontal, 12)
     }
 
+    // Top bar kept 100% unchanged per user requirement
     private var topOverlayBar: some View {
         HStack(spacing: 8) {
             Button {
@@ -518,7 +581,7 @@ struct PlayerScreen: View {
                         .font(.subheadline.weight(.bold))
                         .foregroundColor(.white)
                         .lineLimit(1)
-                    if controller.youtubeVideoId == nil && !isSeekableContent && controller.isPlaying {
+                    if isLiveStream && controller.isPlaying {
                         HStack(spacing: 4) {
                             Circle().fill(Color.green).frame(width: 6, height: 6)
                             Text("TRỰC TIẾP")
@@ -540,7 +603,7 @@ struct PlayerScreen: View {
 
             Spacer(minLength: 4)
 
-            // Touch lock button (Android mobile parity)
+            // Touch lock button
             Button {
                 withAnimation(.easeInOut(duration: 0.2)) {
                     isLocked = true
@@ -563,7 +626,7 @@ struct PlayerScreen: View {
                     .lxbGlassCard(cornerRadius: 10)
             }
 
-            // Native Picture-in-Picture (when supported)
+            // Native Picture-in-Picture
             if controller.youtubeVideoId == nil && controller.pipBridge.isSupported {
                 Button {
                     controller.pipBridge.togglePiP()
@@ -614,10 +677,19 @@ struct PlayerScreen: View {
         )
     }
 
+    /// Bottom Control Bar:
+    /// - Seekbar ONLY on VOD / Cinemas / YouTube / Highlights / Full Match (NEVER on Live TV or Live Sports!)
+    /// - Bottom-Left: Reload button
+    /// - Bottom-Right exact order (left -> right):
+    ///   1. Resolution (HD 1080p / 720p / 4K / Auto)
+    ///   2. Subtitles (Phụ đề / Phụ đề VN)
+    ///   3. Audio Track (Âm thanh)
+    ///   4. Playback Speed (1×)
+    ///   5. Aspect Ratio / Fit (Vừa / Full / Đầy)
+    ///   6. Rotate / Landscape (iPhone & iPad)
     private var bottomControlBar: some View {
         VStack(spacing: 8) {
-            // Horizontal Seekbar for VOD / Movie / Highlight / Full Match
-            if controller.youtubeVideoId == nil && isSeekableContent && controller.duration > 0 {
+            if !isLiveStream && isSeekableContent && controller.duration > 0 {
                 HStack(spacing: 10) {
                     Text(Self.formatTime(isScrubbing ? scrubValue : controller.currentTime))
                         .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
@@ -654,182 +726,106 @@ struct PlayerScreen: View {
                 .padding(.horizontal, 14)
             }
 
-            // Action Controls Row (scroll-safe on narrow iPhone 8 portrait, full spread on landscape)
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 7) {
-                    if canGoPrevious {
-                        Button {
-                            goPrevious()
-                            showControlsAndResetTimer()
-                        } label: {
-                            Image(systemName: "backward.end.fill")
-                                .font(.system(size: 13, weight: .bold))
-                                .foregroundColor(.white)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 7)
-                                .lxbGlassCard(cornerRadius: 10)
-                        }
-                    }
-
-                    if controller.youtubeVideoId != nil {
-                        Button {
-                            controller.seekRelative(seconds: -10)
-                            showControlsAndResetTimer()
-                        } label: {
-                            Image(systemName: "gobackward.10")
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundColor(.white)
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 7)
-                                .lxbGlassCard(cornerRadius: 10)
-                        }
-
-                        Button {
-                            controller.seekRelative(seconds: 10)
-                            showControlsAndResetTimer()
-                        } label: {
-                            Image(systemName: "goforward.10")
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundColor(.white)
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 7)
-                                .lxbGlassCard(cornerRadius: 10)
-                        }
-                    }
-
-                    if canGoNext {
-                        Button {
-                            goNext()
-                            showControlsAndResetTimer()
-                        } label: {
-                            Image(systemName: "forward.end.fill")
-                                .font(.system(size: 13, weight: .bold))
-                                .foregroundColor(.white)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 7)
-                                .lxbGlassCard(cornerRadius: 10)
-                        }
-                    }
-
-                    // Audio Track Picker — placed BEFORE Speed (matching Android player spec!)
-                    if controller.youtubeVideoId == nil && !controller.availableAudioTracks.isEmpty {
-                        Menu {
-                            ForEach(controller.availableAudioTracks) { track in
-                                Button {
-                                    controller.selectAudioTrack(track)
-                                    showToast("Âm thanh: \(track.label)")
-                                    showControlsAndResetTimer()
-                                } label: {
-                                    if track.id == controller.selectedAudioTrackId {
-                                        Label(track.label, systemImage: "checkmark")
-                                    } else {
-                                        Text(track.label)
-                                    }
-                                }
-                            }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "speaker.wave.2.fill")
-                                    .font(.system(size: 12, weight: .bold))
-                                Text("Âm thanh")
-                                    .font(.caption.weight(.bold))
-                                    .lineLimit(1)
-                            }
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 7)
-                            .lxbGlassCard(cornerRadius: 10)
-                        }
-                    }
-
-                    // Subtitle Picker (Phụ đề VN)
-                    if controller.youtubeVideoId == nil && controller.availableSubtitleTracks.count > 1 {
-                        Menu {
-                            ForEach(controller.availableSubtitleTracks) { sub in
-                                Button {
-                                    controller.selectSubtitleTrack(sub)
-                                    showToast("Phụ đề: \(sub.label)")
-                                    showControlsAndResetTimer()
-                                } label: {
-                                    if sub.id == controller.selectedSubtitleTrackId {
-                                        Label(sub.label, systemImage: "checkmark")
-                                    } else {
-                                        Text(sub.label)
-                                    }
-                                }
-                            }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "captions.bubble")
-                                    .font(.system(size: 12, weight: .bold))
-                                Text(controller.selectedSubtitleTrackId == "off" ? "Phụ đề" : "Phụ đề VN")
-                                    .font(.caption.weight(.bold))
-                                    .lineLimit(1)
-                            }
-                            .foregroundColor(controller.selectedSubtitleTrackId == "off" ? .white : LxbTheme.accentCyan)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 7)
-                            .lxbGlassCard(active: controller.selectedSubtitleTrackId != "off", cornerRadius: 10)
-                        }
-                    }
-
-                    // Playback Speed Picker
-                    Menu {
-                        ForEach(speedOptions, id: \.rate) { item in
-                            Button {
-                                controller.setPlaybackSpeed(item.rate)
-                                showToast("Tốc độ phát: \(item.label)")
-                                showControlsAndResetTimer()
-                            } label: {
-                                if abs(controller.playbackRate - item.rate) < 0.01 {
-                                    Label(item.label, systemImage: "checkmark")
-                                } else {
-                                    Text(item.label)
-                                }
-                            }
-                        }
-                    } label: {
-                        Text(speedButtonLabel)
-                            .font(.caption.weight(.bold))
-                            .foregroundColor(abs(controller.playbackRate - 1.0) > 0.01 ? LxbTheme.accentCyan : .white)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 7)
-                            .lxbGlassCard(active: abs(controller.playbackRate - 1.0) > 0.01, cornerRadius: 10)
-                    }
-
-                    // Quality / Resolution Picker
-                    Menu {
-                        ForEach(controller.availableQualities) { opt in
-                            Button {
-                                controller.selectQuality(opt)
-                                showToast("Độ phân giải: \(opt.label)")
-                                showControlsAndResetTimer()
-                            } label: {
-                                if opt.id == controller.selectedQuality.id {
-                                    Label(qualityMenuTitle(for: opt), systemImage: "checkmark")
-                                } else {
-                                    Text(qualityMenuTitle(for: opt))
-                                }
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "slider.horizontal.3")
-                                .font(.system(size: 12, weight: .bold))
-                            Text(controller.qualityButtonLabel)
-                                .font(.caption.weight(.bold))
-                                .lineLimit(1)
-                        }
-                        .foregroundColor(controller.selectedQuality.id == "auto" ? .white : LxbTheme.accentCyan)
+            HStack(spacing: 8) {
+                // Far-left utility: Reload stream
+                Button {
+                    loadCurrentStream()
+                    showToast("Đang tải lại luồng phát...")
+                    showControlsAndResetTimer()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundColor(.white)
                         .padding(.horizontal, 9)
                         .padding(.vertical, 7)
-                        .lxbGlassCard(active: controller.selectedQuality.id != "auto", cornerRadius: 10)
-                    }
+                        .lxbGlassCard(cornerRadius: 10)
+                }
 
-                    // Fullscreen / Aspect Scale Mode toggle (Fit -> Full -> Stretch — zero modal crash!)
-                    if controller.youtubeVideoId == nil {
+                Spacer(minLength: 4)
+
+                // Bottom-right controls in exact requested order (scroll-safe on narrow iPhone 8 portrait)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 7) {
+                        // 1. Resolution Selector (FIRST on the left; displays active resolution directly!)
+                        Button {
+                            openPicker(.quality)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "slider.horizontal.3")
+                                    .font(.system(size: 12, weight: .bold))
+                                Text(controller.qualityButtonLabel)
+                                    .font(.caption.weight(.bold))
+                                    .lineLimit(1)
+                            }
+                            .foregroundColor(controller.selectedQuality.id == "auto" ? .white : LxbTheme.accentCyan)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 7)
+                            .lxbGlassCard(active: controller.selectedQuality.id != "auto", cornerRadius: 10)
+                        }
+
+                        // 2. Subtitles (Phụ đề / Phụ đề VN)
+                        if showSubtitlesButton {
+                            Button {
+                                if controller.youtubeVideoId != nil {
+                                    let next = !controller.youtubeCaptionsEnabled
+                                    controller.setYoutubeCaptions(enabled: next)
+                                    showToast(next ? "Phụ đề YouTube: Bật" : "Phụ đề YouTube: Tắt")
+                                    showControlsAndResetTimer()
+                                } else {
+                                    openPicker(.subtitles)
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "captions.bubble")
+                                        .font(.system(size: 12, weight: .bold))
+                                    Text(subtitleButtonLabel)
+                                        .font(.caption.weight(.bold))
+                                        .lineLimit(1)
+                                }
+                                .foregroundColor(isSubtitlesActive ? LxbTheme.accentCyan : .white)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 7)
+                                .lxbGlassCard(active: isSubtitlesActive, cornerRadius: 10)
+                            }
+                        }
+
+                        // 3. Audio Track (Âm thanh)
+                        if controller.youtubeVideoId == nil && !controller.availableAudioTracks.isEmpty {
+                            Button {
+                                openPicker(.audio)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "speaker.wave.2.fill")
+                                        .font(.system(size: 12, weight: .bold))
+                                    Text("Âm thanh")
+                                        .font(.caption.weight(.bold))
+                                        .lineLimit(1)
+                                }
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 7)
+                                .lxbGlassCard(cornerRadius: 10)
+                            }
+                        }
+
+                        // 4. Playback Speed (1×)
+                        Button {
+                            openPicker(.speed)
+                        } label: {
+                            Text(speedButtonLabel)
+                                .font(.caption.weight(.bold))
+                                .foregroundColor(abs(controller.playbackRate - 1.0) > 0.01 ? LxbTheme.accentCyan : .white)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 7)
+                                .lxbGlassCard(active: abs(controller.playbackRate - 1.0) > 0.01, cornerRadius: 10)
+                        }
+
+                        // 5. Aspect Ratio / Fit (Vừa / Full / Đầy)
                         Button {
                             scaleMode = scaleMode.next()
+                            if controller.youtubeVideoId != nil {
+                                controller.youtubeBridge.setScale(scaleMode.rawValue)
+                            }
                             showToast(scaleMode.toastLabel)
                             showControlsAndResetTimer()
                         } label: {
@@ -845,37 +841,25 @@ struct PlayerScreen: View {
                             .padding(.vertical, 7)
                             .lxbGlassCard(active: scaleMode != .fit, cornerRadius: 10)
                         }
-                    }
 
-                    // Orientation Rotate button (Portrait <-> Landscape)
-                    Button {
-                        OrientationHelper.toggleOrientation()
-                        showControlsAndResetTimer()
-                    } label: {
-                        Image(systemName: "rotate.right")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 7)
-                            .lxbGlassCard(cornerRadius: 10)
+                        // 6. Rotate / Landscape (iPhone & iPad)
+                        Button {
+                            OrientationHelper.toggleOrientation()
+                            showControlsAndResetTimer()
+                        } label: {
+                            Image(systemName: "rotate.right")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 7)
+                                .lxbGlassCard(cornerRadius: 10)
+                        }
                     }
-
-                    // Reload Stream button
-                    Button {
-                        loadCurrentStream()
-                        showToast("Đang tải lại luồng phát...")
-                        showControlsAndResetTimer()
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 7)
-                            .lxbGlassCard(cornerRadius: 10)
-                    }
+                    .padding(.vertical, 1)
                 }
-                .padding(.horizontal, 12)
+                .fixedSize(horizontal: false, vertical: true)
             }
+            .padding(.horizontal, 12)
         }
         .padding(.top, 16)
         .padding(.bottom, 12)
@@ -889,18 +873,165 @@ struct PlayerScreen: View {
         )
     }
 
-    // MARK: - HUD Auto-Hide & Gesture Helpers
-
-    private var isSeekableContent: Bool {
-        if controller.duration.isFinite && controller.duration > 15 { return true }
-        if episodes.count > 0 { return true }
-        if currentChannel.isSportsSeekable { return true }
-        return false
+    private var showSubtitlesButton: Bool {
+        if controller.youtubeVideoId != nil { return true }
+        return controller.availableSubtitleTracks.count > 1
     }
+
+    private var isSubtitlesActive: Bool {
+        if controller.youtubeVideoId != nil { return controller.youtubeCaptionsEnabled }
+        return controller.selectedSubtitleTrackId != "off"
+    }
+
+    private var subtitleButtonLabel: String {
+        if controller.youtubeVideoId != nil {
+            return controller.youtubeCaptionsEnabled ? "Phụ đề: Bật" : "Phụ đề"
+        }
+        return controller.selectedSubtitleTrackId == "off" ? "Phụ đề" : "Phụ đề VN"
+    }
+
+    // MARK: - In-Player Glass Picker Modal
+
+    private func openPicker(_ kind: PlayerPickerKind) {
+        hideWorkItem?.cancel()
+        withAnimation(.easeInOut(duration: 0.16)) {
+            activePicker = kind
+        }
+    }
+
+    private func closePicker() {
+        withAnimation(.easeInOut(duration: 0.16)) {
+            activePicker = nil
+        }
+        showControlsAndResetTimer()
+    }
+
+    @ViewBuilder
+    private func pickerOverlay(for kind: PlayerPickerKind) -> some View {
+        ZStack {
+            Color.black.opacity(0.55)
+                .ignoresSafeArea()
+                .onTapGesture { closePicker() }
+
+            VStack(spacing: 0) {
+                HStack {
+                    Text(pickerTitle(for: kind))
+                        .font(.subheadline.weight(.bold))
+                        .foregroundColor(.white)
+                    Spacer()
+                    Button {
+                        closePicker()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 20))
+                            .foregroundColor(LxbTheme.textSecondary)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+
+                Divider().background(Color.white.opacity(0.14))
+
+                ScrollView {
+                    VStack(spacing: 6) {
+                        switch kind {
+                        case .quality:
+                            ForEach(controller.availableQualities) { opt in
+                                let selected = (opt.id == controller.selectedQuality.id)
+                                pickerRow(title: qualityMenuTitle(for: opt), selected: selected) {
+                                    let res = controller.selectQuality(opt)
+                                    closePicker()
+                                    if let msg = res {
+                                        showToast(msg)
+                                    } else {
+                                        showToast("Độ phân giải: \(opt.label)")
+                                    }
+                                }
+                            }
+                            if controller.youtubeVideoId == nil && controller.availableQualities.count <= 1 {
+                                Text("Luồng phát này chỉ cung cấp 1 chất lượng gốc (\(controller.detectedResolutionLabel ?? "HD")).")
+                                    .font(.caption2)
+                                    .foregroundColor(LxbTheme.textSecondary)
+                                    .multilineTextAlignment(.center)
+                                    .padding(.top, 4)
+                                    .padding(.horizontal, 8)
+                            }
+
+                        case .subtitles:
+                            ForEach(controller.availableSubtitleTracks) { sub in
+                                pickerRow(title: sub.label, selected: sub.id == controller.selectedSubtitleTrackId) {
+                                    controller.selectSubtitleTrack(sub)
+                                    closePicker()
+                                    showToast("Phụ đề: \(sub.label)")
+                                }
+                            }
+
+                        case .audio:
+                            ForEach(controller.availableAudioTracks) { track in
+                                pickerRow(title: track.label, selected: track.id == controller.selectedAudioTrackId) {
+                                    controller.selectAudioTrack(track)
+                                    closePicker()
+                                    showToast("Âm thanh: \(track.label)")
+                                }
+                            }
+
+                        case .speed:
+                            ForEach(speedOptions, id: \.rate) { item in
+                                pickerRow(title: item.label, selected: abs(controller.playbackRate - item.rate) < 0.01) {
+                                    controller.setPlaybackSpeed(item.rate)
+                                    closePicker()
+                                    showToast("Tốc độ phát: \(item.label)")
+                                }
+                            }
+                        }
+                    }
+                    .padding(12)
+                }
+                .frame(maxHeight: 260)
+            }
+            .frame(maxWidth: 320)
+            .lxbGlassCard(active: true, cornerRadius: 16)
+            .padding(.horizontal, 24)
+        }
+    }
+
+    private func pickerTitle(for kind: PlayerPickerKind) -> String {
+        switch kind {
+        case .quality: return "Chọn độ phân giải"
+        case .subtitles: return "Chọn phụ đề"
+        case .audio: return "Chọn nguồn âm thanh"
+        case .speed: return "Tốc độ phát"
+        }
+    }
+
+    private func pickerRow(title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack {
+                Text(title)
+                    .font(.subheadline.weight(selected ? .bold : .medium))
+                    .foregroundColor(selected ? LxbTheme.accentCyan : .white)
+                Spacer()
+                if selected {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundColor(LxbTheme.accentCyan)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .lxbGlassCard(active: selected, cornerRadius: 10)
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - HUD Auto-Hide & Gesture Helpers
 
     private func handleSingleTapSurface() {
         if isLocked {
             flashLockPrompt()
+            return
+        }
+        if activePicker != nil {
+            closePicker()
             return
         }
         if controlsVisible {
@@ -918,7 +1049,18 @@ struct PlayerScreen: View {
             flashLockPrompt()
             return
         }
-        showControlsAndResetTimer()
+        if activePicker != nil {
+            closePicker()
+            return
+        }
+        if controlsVisible {
+            hideWorkItem?.cancel()
+            withAnimation(.easeInOut(duration: 0.22)) {
+                controlsVisible = false
+            }
+        } else {
+            showControlsAndResetTimer()
+        }
     }
 
     private func handleDoubleTapSeek(seconds: Double, isRight: Bool) {
@@ -943,13 +1085,13 @@ struct PlayerScreen: View {
 
     private func scheduleAutoHide() {
         hideWorkItem?.cancel()
-        guard !isLocked, !isScrubbing, !showDrawer, controller.errorMessage == nil else { return }
-        if controller.youtubeVideoId == nil && !controller.isPlaying && !controller.isBuffering {
+        guard !isLocked, !isScrubbing, !showDrawer, activePicker == nil, controller.errorMessage == nil else { return }
+        if !controller.isPlaying && !controller.isBuffering {
             return
         }
         let work = DispatchWorkItem {
-            if !isLocked && !isScrubbing && !showDrawer && controller.errorMessage == nil {
-                if controller.youtubeVideoId != nil || controller.isPlaying || controller.isBuffering {
+            if !isLocked && !isScrubbing && !showDrawer && activePicker == nil && controller.errorMessage == nil {
+                if controller.isPlaying || controller.isBuffering {
                     withAnimation(.easeInOut(duration: 0.25)) {
                         controlsVisible = false
                     }
@@ -1000,7 +1142,7 @@ struct PlayerScreen: View {
             }
         }
         toastWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: work)
     }
 
     private func cancelAllTimers() {
@@ -1067,45 +1209,114 @@ struct PlayerScreen: View {
     private func goPrevious() {
         if episodes.count > 1 && currentEpIndex > 0 {
             currentEpIndex -= 1
+            showToast("Đang phát: \(episodes[currentEpIndex].name)")
             loadCurrentStream()
         } else if let idx = request.siblingChannels.firstIndex(where: { $0.id == currentChannel.id }), idx > 0 {
-            currentChannel = request.siblingChannels[idx - 1]
-            isFav = KeychainStore.shared.isFavorite(channel: currentChannel)
-            appState.recordWatched(currentChannel, sourceId: request.sourceId)
-            loadCurrentStream()
+            switchToChannel(request.siblingChannels[idx - 1])
         }
     }
 
     private func goNext() {
         if episodes.count > 1 && currentEpIndex + 1 < episodes.count {
             currentEpIndex += 1
+            showToast("Đang phát: \(episodes[currentEpIndex].name)")
             loadCurrentStream()
         } else if let idx = request.siblingChannels.firstIndex(where: { $0.id == currentChannel.id }),
                   idx + 1 < request.siblingChannels.count {
-            currentChannel = request.siblingChannels[idx + 1]
-            isFav = KeychainStore.shared.isFavorite(channel: currentChannel)
-            appState.recordWatched(currentChannel, sourceId: request.sourceId)
-            loadCurrentStream()
+            switchToChannel(request.siblingChannels[idx + 1])
         }
     }
 
+    private func switchToChannel(_ ch: ChannelItem) {
+        channelSwitchTask?.cancel()
+        currentChannel = ch
+        episodes = []
+        currentEpIndex = 0
+        isFav = KeychainStore.shared.isFavorite(channel: ch)
+        appState.recordWatched(ch, sourceId: request.sourceId)
+
+        // Resolve searched cinema item or multi-episode cinema URL automatically
+        if !ch.searchProvider.isEmpty && !ch.searchSlug.isEmpty {
+            controller.isBuffering = true
+            controller.errorMessage = nil
+            channelSwitchTask = Task {
+                do {
+                    let detail = try await BackendClient.shared.prepareSearchedMovie(ch)
+                    guard !Task.isCancelled else { return }
+                    episodes = detail.episodes
+                    currentEpIndex = 0
+                    loadCurrentStream()
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    controller.isBuffering = false
+                    controller.errorMessage = "Không tải được tập phim cho \(ch.name)."
+                }
+            }
+            return
+        }
+
+        if YoutubeResolver.extractVideoId(from: ch.url) == nil,
+           let epUrl = ch.episodesUrl, !epUrl.isEmpty, !epUrl.contains("highlight-youtube.html") {
+            controller.isBuffering = true
+            controller.errorMessage = nil
+            channelSwitchTask = Task {
+                if let detail = try? await BackendClient.shared.fetchEpisodes(episodesUrl: epUrl), !detail.episodes.isEmpty {
+                    guard !Task.isCancelled else { return }
+                    episodes = detail.episodes
+                    currentEpIndex = 0
+                }
+                guard !Task.isCancelled else { return }
+                loadCurrentStream()
+            }
+            return
+        }
+
+        loadCurrentStream()
+    }
+
+    /// Auto-next upon video completion across:
+    /// - All 7 Cinemas (next episode, or next movie in queue when single movie)
+    /// - Sports (Highlights + Full Matches)
+    /// - YouTube (Highlights, Phim AI, Karaoke, and Search Results — BOTH Native HLS and WKWebView!)
     private func advanceNextIfPossible() {
+        let now = Date()
+        guard now.timeIntervalSince(lastAutoAdvanceAt) >= 1.5 else { return }
+        lastAutoAdvanceAt = now
+
         if episodes.count > 1 && currentEpIndex + 1 < episodes.count {
             let nextName = episodes[currentEpIndex + 1].name
             showToast("Tự chuyển tập: \(nextName)")
-            goNext()
-        } else if (currentChannel.isSportsSeekable || controller.youtubeVideoId != nil) && canGoNext {
-            if let idx = request.siblingChannels.firstIndex(where: { $0.id == currentChannel.id }),
-               idx + 1 < request.siblingChannels.count {
-                showToast("Tự chuyển tiếp: \(request.siblingChannels[idx + 1].name)")
-            }
-            goNext()
+            currentEpIndex += 1
+            loadCurrentStream()
+            return
+        }
+
+        let isAutoNextCategory = currentChannel.isSportsSeekable
+            || request.isYoutube
+            || controller.isYoutubeStream
+            || controller.youtubeVideoId != nil
+            || YoutubeResolver.extractVideoId(from: currentChannel.url) != nil
+            || request.isMovie
+
+        if isAutoNextCategory,
+           let idx = request.siblingChannels.firstIndex(where: { $0.id == currentChannel.id }),
+           idx + 1 < request.siblingChannels.count {
+            let nextCh = request.siblingChannels[idx + 1]
+            showToast("Tự chuyển tiếp: \(nextCh.name)")
+            switchToChannel(nextCh)
         }
     }
 
     private func loadCurrentStream() {
         let targetUrl = episodes.indices.contains(currentEpIndex) ? episodes[currentEpIndex].url : currentChannel.url
         let epName = episodes.indices.contains(currentEpIndex) ? episodes[currentEpIndex].name : nil
+
+        // If a Cinema Search item was opened from Recents/Favorites with empty url, resolve it on demand
+        if targetUrl.isEmpty && !currentChannel.searchProvider.isEmpty && !currentChannel.searchSlug.isEmpty {
+            switchToChannel(currentChannel)
+            return
+        }
+
         controller.play(
             rawUrl: targetUrl,
             title: currentChannel.name,
@@ -1115,7 +1326,8 @@ struct PlayerScreen: View {
             origin: currentChannel.origin,
             userAgent: currentChannel.userAgent,
             manifestType: currentChannel.manifestType,
-            clearKeyHex: currentChannel.clearKeyHex
+            clearKeyHex: currentChannel.clearKeyHex,
+            preferNoAutoSubtitles: request.isYoutube || YoutubeResolver.extractVideoId(from: targetUrl) != nil
         )
     }
 }
@@ -1161,8 +1373,16 @@ final class PiPBridge: NSObject, AVPictureInPictureControllerDelegate {
 final class YoutubeWebBridge {
     weak var webView: WKWebView?
 
+    func togglePlay() {
+        webView?.evaluateJavaScript("window.__lxbTogglePlay && window.__lxbTogglePlay();", completionHandler: nil)
+    }
+
     func seek(delta: Double) {
         webView?.evaluateJavaScript("window.__lxbSeek && window.__lxbSeek(\(delta));", completionHandler: nil)
+    }
+
+    func seekTo(seconds: Double) {
+        webView?.evaluateJavaScript("window.__lxbSeekTo && window.__lxbSeekTo(\(seconds));", completionHandler: nil)
     }
 
     func setQuality(_ id: String) {
@@ -1172,6 +1392,14 @@ final class YoutubeWebBridge {
 
     func setRate(_ rate: Float) {
         webView?.evaluateJavaScript("window.__lxbSetRate && window.__lxbSetRate(\(rate));", completionHandler: nil)
+    }
+
+    func setCaptions(_ enabled: Bool) {
+        webView?.evaluateJavaScript("window.__lxbSetCaptions && window.__lxbSetCaptions(\(enabled ? "true" : "false"));", completionHandler: nil)
+    }
+
+    func setScale(_ modeRaw: Int) {
+        webView?.evaluateJavaScript("window.__lxbSetScale && window.__lxbSetScale(\(modeRaw));", completionHandler: nil)
     }
 
     func loadVideo(id: String) {
@@ -1194,7 +1422,10 @@ final class NativePlayerController: ObservableObject {
     @Published var duration: Double = 0
     @Published var errorMessage: String? = nil
     @Published var youtubeVideoId: String? = nil
+    @Published var isYoutubeStream: Bool = false
     @Published var youtubeReloadNonce: Int = 0
+    @Published var youtubeReloadStartSeconds: Double = 0
+    @Published var youtubeCaptionsEnabled: Bool = false
     @Published var availableQualities: [StreamQualityOption] = [.auto]
     @Published var selectedQuality: StreamQualityOption = .auto
     @Published var detectedResolutionLabel: String? = nil
@@ -1224,6 +1455,8 @@ final class NativePlayerController: ObservableObject {
 
     private var currentSessionId: String = ""
     private var currentRawUrl: String = ""
+    private var currentResolvedUrl: String = ""
+    private var currentOriginalYoutubeId: String? = nil
     private var currentTitle: String = ""
     private var currentPoster: String = ""
     private var currentEpName: String? = nil
@@ -1234,6 +1467,8 @@ final class NativePlayerController: ObservableObject {
     private var currentClearKeyHex: String = ""
     private var currentIsDash: Bool = false
     private var currentIsHlsHint: Bool = false
+    private var currentPreferNoAutoSub: Bool = false
+    private var qualitySwitchNonce: Int = 0
     private var prepareTask: Task<Void, Never>? = nil
     private var hasRestoredResume: Bool = false
     private var pendingQualitySeekSeconds: Double? = nil
@@ -1273,12 +1508,15 @@ final class NativePlayerController: ObservableObject {
         origin: String,
         userAgent: String,
         manifestType: String = "",
-        clearKeyHex: String = ""
+        clearKeyHex: String = "",
+        preferNoAutoSubtitles: Bool = false
     ) {
         stopAndSave()
         let sid = UUID().uuidString
         currentSessionId = sid
         currentRawUrl = rawUrl
+        currentResolvedUrl = rawUrl
+        currentOriginalYoutubeId = nil
         currentTitle = title
         currentPoster = poster
         currentEpName = episodeName
@@ -1288,6 +1526,8 @@ final class NativePlayerController: ObservableObject {
         currentManifestType = manifestType
         currentClearKeyHex = clearKeyHex
         currentIsDash = false
+        currentIsHlsHint = false
+        currentPreferNoAutoSub = preferNoAutoSubtitles
         hasRestoredResume = false
         pendingQualitySeekSeconds = nil
         lastResumeSaveAt = 0
@@ -1306,15 +1546,42 @@ final class NativePlayerController: ObservableObject {
         isPlaying = false
         playbackRate = 1.0
         isBuffering = true
+        youtubeVideoId = nil
+        isYoutubeStream = false
+        youtubeCaptionsEnabled = false
+        youtubeReloadStartSeconds = 0
 
         if let ytId = YoutubeResolver.extractVideoId(from: rawUrl) {
-            availableQualities = YoutubeResolver.qualityOptions(fromYouTubeLevels: [])
-            youtubeVideoId = ytId
-            youtubeReloadNonce += 1
+            isYoutubeStream = true
+            currentOriginalYoutubeId = ytId
+            prepareTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                // Layer 1: Try verified native YouTube IOS HLS (gives full 4K/1080p/720p/480p/360p in AVPlayer!)
+                if let hlsUrl = await YoutubeResolver.shared.resolveVerifiedHlsUrl(videoId: ytId) {
+                    guard !Task.isCancelled, self.currentSessionId == sid else { return }
+                    let iosYtUA = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+                    self.currentResolvedUrl = hlsUrl.absoluteString
+                    self.currentUserAgent = iosYtUA
+                    self.currentIsDash = false
+                    self.currentIsHlsHint = true
+                    if let proxied = LocalProxyServer.shared.buildProxyURL(
+                        route: "/proxy/master.m3u8",
+                        targetUrl: hlsUrl.absoluteString,
+                        userAgent: iosYtUA,
+                        isPlaylistHint: true,
+                        sessionId: sid,
+                        qualityIndex: nil
+                    ) {
+                        self.startAVPlayer(url: proxied)
+                        return
+                    }
+                }
+                guard !Task.isCancelled, self.currentSessionId == sid else { return }
+                // Layer 2: Clean &controls=0 WKWebView embed with native Safari UA (Desktop mode on iPad!)
+                self.activateYoutubeWebViewFallback(videoId: ytId, startSeconds: 0)
+            }
             return
         }
-
-        youtubeVideoId = nil
 
         prepareTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -1334,21 +1601,46 @@ final class NativePlayerController: ObservableObject {
                 return
             }
             guard !Task.isCancelled, self.currentSessionId == sid else { return }
+            self.currentResolvedUrl = prepared.resolvedTargetUrl
             self.currentIsDash = prepared.isDash
             self.currentIsHlsHint = prepared.isPlaylistHint
             self.startAVPlayer(url: prepared.url)
         }
     }
 
+    private func activateYoutubeWebViewFallback(videoId: String, startSeconds: Double) {
+        cleanupPlayerObserversOnly()
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        errorMessage = nil
+        availableQualities = YoutubeResolver.qualityOptions(fromYouTubeLevels: [])
+        youtubeReloadStartSeconds = startSeconds
+        youtubeVideoId = videoId
+        youtubeReloadNonce += 1
+    }
+
     func handleYoutubeReady() {
         isBuffering = false
         isPlaying = true
+        youtubeBridge.setCaptions(youtubeCaptionsEnabled)
         if selectedQuality.id != "auto" {
             youtubeBridge.setQuality(selectedQuality.id)
         }
         if abs(playbackRate - 1.0) > 0.01 {
             youtubeBridge.setRate(playbackRate)
         }
+    }
+
+    func handleYoutubeState(playing: Bool) {
+        isBuffering = false
+        isPlaying = playing
+    }
+
+    func handleYoutubeTime(current: Double, duration: Double, playing: Bool) {
+        if current.isFinite && current >= 0 { self.currentTime = current }
+        if duration.isFinite && duration > 0 { self.duration = duration }
+        self.isPlaying = playing
+        if playing { self.isBuffering = false }
     }
 
     func handleYoutubeQualities(levels: [String], current: String) {
@@ -1361,7 +1653,17 @@ final class NativePlayerController: ObservableObject {
         }
     }
 
+    func setYoutubeCaptions(enabled: Bool) {
+        youtubeCaptionsEnabled = enabled
+        youtubeBridge.setCaptions(enabled)
+    }
+
     func togglePlayPause() {
+        if youtubeVideoId != nil {
+            youtubeBridge.togglePlay()
+            isPlaying.toggle()
+            return
+        }
         if isPlaying || player.timeControlStatus == .playing || player.rate > 0 {
             player.pause()
             isPlaying = false
@@ -1378,6 +1680,10 @@ final class NativePlayerController: ObservableObject {
         guard seconds.isFinite else { return }
         let clamped = max(0, duration > 0 ? min(seconds, duration) : seconds)
         currentTime = clamped
+        if youtubeVideoId != nil {
+            youtubeBridge.seekTo(seconds: clamped)
+            return
+        }
         player.seek(to: CMTime(seconds: clamped, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
     }
 
@@ -1393,43 +1699,69 @@ final class NativePlayerController: ObservableObject {
         selectedSubtitleTrackId = track.id
     }
 
-    func selectQuality(_ option: StreamQualityOption) {
-        selectedQuality = option
-
+    /// Switches video resolution reliably for HLS, DASH, Ok.ru Highlights, Film4k 4K, and YouTube.
+    /// Returns an optional user-facing toast message if no reload was needed.
+    @discardableResult
+    func selectQuality(_ option: StreamQualityOption) -> String? {
         if youtubeVideoId != nil {
-            youtubeBridge.setQuality(option.id == "auto" ? "default" : option.id)
-            return
+            selectedQuality = option
+            let target = (option.id == "auto") ? "default" : option.id
+            youtubeBridge.setQuality(target)
+            return "Độ phân giải: \(option.label)"
         }
 
-        guard !currentRawUrl.isEmpty else { return }
+        // Single-resolution progressive MP4 (e.g. Xoilac Full Match .mp4) — never break playback by reloading!
+        if availableQualities.count <= 1 {
+            selectedQuality = option
+            return "Nguồn này chỉ có 1 chất lượng gốc (\(detectedResolutionLabel ?? "HD"))"
+        }
+        if option.id == selectedQuality.id {
+            return "Đang phát ở \(option.label)"
+        }
+
+        selectedQuality = option
+        if option.id != "auto" {
+            detectedResolutionLabel = option.shortLabel
+        } else {
+            detectedResolutionLabel = nil
+        }
+
+        let streamUrl = currentResolvedUrl.isEmpty ? currentRawUrl : currentResolvedUrl
+        guard !streamUrl.isEmpty else { return nil }
 
         if let item = player.currentItem {
             let cur = player.currentTime().seconds
             let dur = item.duration.seconds
-            if cur.isFinite && dur.isFinite && dur > 30 && cur > 1 && cur < dur - 5 {
+            if cur.isFinite && dur.isFinite && dur > 20 && cur > 0.5 && cur < dur - 3 {
                 pendingQualitySeekSeconds = cur
             } else {
                 pendingQualitySeekSeconds = nil
             }
         }
 
+        qualitySwitchNonce += 1
         let qi: Int? = option.variantIndex >= 0 ? option.variantIndex : nil
-        let route = currentIsDash ? "/proxy/dash-master.m3u8" : (currentIsHlsHint ? "/proxy/master.m3u8" : nil)
+        let qh: Int? = option.minDimension > 0 ? option.minDimension : nil
+        let route = currentIsDash ? "/proxy/dash-master.m3u8" : "/proxy/master.m3u8"
+
         guard let proxyUrl = LocalProxyServer.shared.buildProxyURL(
             route: route,
-            targetUrl: currentRawUrl,
+            targetUrl: streamUrl,
             referer: currentReferer,
             userAgent: currentUserAgent,
             origin: currentOrigin,
             clearKeyHex: currentClearKeyHex,
-            isPlaylistHint: currentIsHlsHint,
+            isPlaylistHint: true,
             sessionId: currentSessionId,
-            qualityIndex: qi
-        ) else { return }
+            qualityIndex: qi,
+            targetHeight: qh,
+            nonce: qualitySwitchNonce
+        ) else { return nil }
 
         isBuffering = true
         cleanupPlayerObserversOnly()
         startAVPlayer(url: proxyUrl)
+        return "Đang chuyển sang \(option.label)..."
     }
 
     func setPlaybackSpeed(_ rate: Float) {
@@ -1447,6 +1779,8 @@ final class NativePlayerController: ObservableObject {
         let asset = AVURLAsset(url: url)
         let item = AVPlayerItem(asset: asset)
         item.preferredForwardBufferDuration = 12
+        item.preferredPeakBitRate = 0
+        item.preferredMaximumResolution = .zero
 
         statusObs = item.observe(\.status, options: [.new]) { [weak self] it, _ in
             Task { @MainActor in
@@ -1457,7 +1791,7 @@ final class NativePlayerController: ObservableObject {
                     self.errorMessage = nil
                     let dur = it.duration.seconds
                     self.duration = (dur.isFinite && dur > 0) ? dur : 0
-                    self.loadMediaTracks(for: it, autoSelectVietnameseSub: true)
+                    self.loadMediaTracks(for: it, autoSelectVietnameseSub: !self.currentPreferNoAutoSub)
                     self.updateDetectedResolution(from: it)
 
                     if let seekPos = self.pendingQualitySeekSeconds {
@@ -1488,6 +1822,11 @@ final class NativePlayerController: ObservableObject {
                         }
                     }
                 case .failed:
+                    // If a native YouTube HLS stream failed mid-load, seamlessly fall back to WKWebView embed!
+                    if let ytId = self.currentOriginalYoutubeId, self.youtubeVideoId == nil {
+                        self.activateYoutubeWebViewFallback(videoId: ytId, startSeconds: self.currentTime)
+                        return
+                    }
                     self.isBuffering = false
                     self.isPlaying = false
                     self.errorMessage = it.error?.localizedDescription ?? "Không phát được luồng này."
@@ -1583,7 +1922,7 @@ final class NativePlayerController: ObservableObject {
                     self.availableAudioTracks = list
                 }
 
-                // 2. Subtitle tracks (clean film4k.net -> Phụ đề VN)
+                // 2. Subtitle tracks (clean branding; auto-OFF on YouTube, auto-VN on Cinemas!)
                 self.legibleSelectionGroup = legible
                 if let legible, !legible.options.isEmpty {
                     var subs: [MediaTrackOption] = [
@@ -1597,7 +1936,12 @@ final class NativePlayerController: ObservableObject {
                         let rawName = opt.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
                         let lang = (opt.extendedLanguageTag ?? "").lowercased()
                         let low = rawName.lowercased()
-                        let isVn = lang.hasPrefix("vi") || low.contains("việt") || low.contains("vietnamese") || low.contains("phụ đề vn") || low.contains("film4k")
+                        let isVn = lang.hasPrefix("vi")
+                            || low.contains("việt")
+                            || low.contains("vietnamese")
+                            || low.contains("phụ đề vn")
+                            || low == "vi"
+                            || low == "vie"
                         let cleanName: String
                         if isVn {
                             cleanName = "Phụ đề VN"
@@ -1618,7 +1962,10 @@ final class NativePlayerController: ObservableObject {
                     }
 
                     self.availableSubtitleTracks = subs
-                    if autoSelectVietnameseSub, let vn = vnCandidate, let vnOpt = vn.option {
+                    if self.currentPreferNoAutoSub {
+                        item.select(nil, in: legible)
+                        self.selectedSubtitleTrackId = "off"
+                    } else if autoSelectVietnameseSub, let vn = vnCandidate, let vnOpt = vn.option {
                         item.select(vnOpt, in: legible)
                         self.selectedSubtitleTrackId = vn.id
                     } else {
@@ -1739,15 +2086,22 @@ struct AirPlayButtonView: UIViewRepresentable {
     func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
 }
 
-// MARK: - YouTube WebView with Simultaneous Tap Detection for 3s Auto-Hide HUD
+// MARK: - YouTube WebView (Zero Native Bar Collision, Real Device Safari UA, Desktop Mode on iPad)
 
 struct YoutubeEmbedWebView: UIViewRepresentable {
     let videoId: String
     let reloadNonce: Int
+    let initialQuality: String?
+    let initialStartSeconds: Int
+    let scaleMode: VideoScaleMode
     let bridge: YoutubeWebBridge
     let onReady: () -> Void
+    let onPlaying: () -> Void
+    let onPaused: () -> Void
+    let onTimeUpdate: (Double, Double, Bool) -> Void
     let onEnded: () -> Void
     let onQualities: ([String], String) -> Void
+    let onCaptionsState: (Bool) -> Void
     let onUserTap: () -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -1759,6 +2113,9 @@ struct YoutubeEmbedWebView: UIViewRepresentable {
         cfg.allowsInlineMediaPlayback = true
         cfg.allowsPictureInPictureMediaPlayback = true
         cfg.mediaTypesRequiringUserActionForPlayback = []
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            cfg.defaultWebpagePreferences.preferredContentMode = .desktop
+        }
         let ucc = WKUserContentController()
         ucc.add(context.coordinator, name: "lxbYt")
         cfg.userContentController = ucc
@@ -1768,7 +2125,7 @@ struct YoutubeEmbedWebView: UIViewRepresentable {
         web.backgroundColor = .black
         web.scrollView.isScrollEnabled = false
         web.scrollView.bounces = false
-        web.customUserAgent = YoutubeResolver.safariMobileUA
+        web.customUserAgent = YoutubeResolver.preferredWebViewUserAgent()
         web.navigationDelegate = context.coordinator
 
         let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleSurfaceTap))
@@ -1779,7 +2136,12 @@ struct YoutubeEmbedWebView: UIViewRepresentable {
         bridge.webView = web
         context.coordinator.loadedVideoId = videoId
         context.coordinator.loadedNonce = reloadNonce
-        if let url = YoutubeResolver.iosPlayerURL(videoId: videoId) {
+        if let url = YoutubeResolver.iosPlayerURL(
+            videoId: videoId,
+            hideControls: true,
+            quality: initialQuality,
+            startSeconds: initialStartSeconds
+        ) {
             web.load(URLRequest(url: url))
         }
         return web
@@ -1791,13 +2153,19 @@ struct YoutubeEmbedWebView: UIViewRepresentable {
         if context.coordinator.loadedNonce != reloadNonce {
             context.coordinator.loadedNonce = reloadNonce
             context.coordinator.loadedVideoId = videoId
-            if let url = YoutubeResolver.iosPlayerURL(videoId: videoId) {
+            if let url = YoutubeResolver.iosPlayerURL(
+                videoId: videoId,
+                hideControls: true,
+                quality: initialQuality,
+                startSeconds: initialStartSeconds
+            ) {
                 uiView.load(URLRequest(url: url))
             }
         } else if context.coordinator.loadedVideoId != videoId {
             context.coordinator.loadedVideoId = videoId
             bridge.loadVideo(id: videoId)
         }
+        bridge.setScale(scaleMode.rawValue)
     }
 
     static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
@@ -1830,8 +2198,17 @@ struct YoutubeEmbedWebView: UIViewRepresentable {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 switch type {
-                case "ready", "playing":
+                case "ready":
                     self.parent.onReady()
+                case "playing":
+                    self.parent.onPlaying()
+                case "paused":
+                    self.parent.onPaused()
+                case "time":
+                    let cur = (dict["current"] as? Double) ?? (dict["current"] as? NSNumber)?.doubleValue ?? 0
+                    let dur = (dict["duration"] as? Double) ?? (dict["duration"] as? NSNumber)?.doubleValue ?? 0
+                    let playing = (dict["playing"] as? Bool) ?? false
+                    self.parent.onTimeUpdate(cur, dur, playing)
                 case "ended":
                     self.parent.onEnded()
                 case "qualities":
@@ -1841,6 +2218,9 @@ struct YoutubeEmbedWebView: UIViewRepresentable {
                 case "qualityChanged":
                     let cur = (dict["current"] as? String) ?? "auto"
                     self.parent.onQualities([], cur)
+                case "captionsState":
+                    let en = (dict["enabled"] as? Bool) ?? false
+                    self.parent.onCaptionsState(en)
                 case "error":
                     self.parent.onReady()
                 default:

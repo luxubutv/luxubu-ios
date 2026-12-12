@@ -77,6 +77,7 @@ public struct SourceItem: Identifiable, Hashable, Codable, Sendable {
     public let isSports: Bool
     public let isTivi: Bool
     public let isYoutube: Bool
+    public let movieProvider: String
     public let searchUrl: String?
 
     public init(
@@ -88,6 +89,7 @@ public struct SourceItem: Identifiable, Hashable, Codable, Sendable {
         isSports: Bool = false,
         isTivi: Bool = false,
         isYoutube: Bool = false,
+        movieProvider: String = "",
         searchUrl: String? = nil
     ) {
         self.id = id
@@ -98,6 +100,7 @@ public struct SourceItem: Identifiable, Hashable, Codable, Sendable {
         self.isSports = isSports
         self.isTivi = isTivi
         self.isYoutube = isYoutube
+        self.movieProvider = movieProvider
         self.searchUrl = searchUrl
     }
 }
@@ -116,6 +119,9 @@ public struct ChannelItem: Identifiable, Hashable, Codable, Sendable {
     public let manifestType: String
     public let licenseType: String
     public let clearKeyHex: String
+    public let searchProvider: String
+    public let searchSlug: String
+    public let searchBadge: String
 
     public init(
         id: String,
@@ -130,7 +136,10 @@ public struct ChannelItem: Identifiable, Hashable, Codable, Sendable {
         isInfoCard: Bool = false,
         manifestType: String = "",
         licenseType: String = "",
-        clearKeyHex: String = ""
+        clearKeyHex: String = "",
+        searchProvider: String = "",
+        searchSlug: String = "",
+        searchBadge: String = ""
     ) {
         self.id = id
         self.name = name
@@ -145,10 +154,13 @@ public struct ChannelItem: Identifiable, Hashable, Codable, Sendable {
         self.manifestType = manifestType
         self.licenseType = licenseType
         self.clearKeyHex = clearKeyHex
+        self.searchProvider = searchProvider
+        self.searchSlug = searchSlug
+        self.searchBadge = searchBadge
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, name, url, logo, group, episodesUrl, referer, origin, userAgent, isInfoCard, manifestType, licenseType, clearKeyHex
+        case id, name, url, logo, group, episodesUrl, referer, origin, userAgent, isInfoCard, manifestType, licenseType, clearKeyHex, searchProvider, searchSlug, searchBadge
     }
 
     public init(from decoder: Decoder) throws {
@@ -166,6 +178,9 @@ public struct ChannelItem: Identifiable, Hashable, Codable, Sendable {
         manifestType = try c.decodeIfPresent(String.self, forKey: .manifestType) ?? ""
         licenseType = try c.decodeIfPresent(String.self, forKey: .licenseType) ?? ""
         clearKeyHex = try c.decodeIfPresent(String.self, forKey: .clearKeyHex) ?? ""
+        searchProvider = try c.decodeIfPresent(String.self, forKey: .searchProvider) ?? ""
+        searchSlug = try c.decodeIfPresent(String.self, forKey: .searchSlug) ?? ""
+        searchBadge = try c.decodeIfPresent(String.self, forKey: .searchBadge) ?? ""
     }
 
     public var isDashOrClearKey: Bool {
@@ -182,8 +197,50 @@ public struct ChannelItem: Identifiable, Hashable, Codable, Sendable {
             return true
         }
         let u = url.lowercased()
-        return u.contains("/hl?id=") || u.contains("xoilac-fullmatch") || u.contains("highlight")
+        return u.contains("/hl?id=")
+            || u.contains("xoilac-fullmatch")
+            || u.contains("highlight")
+            || u.contains("apisportpulse")
+            || u.hasSuffix(".mp4")
+            || u.contains(".mp4?")
+            || OkruHighlightResolver.extractOkruId(from: url) != nil
     }
+}
+
+public struct CinemaProviderOption: Identifiable, Hashable, Sendable {
+    public let id: String
+    public let shortLabel: String
+    public let fullLabel: String
+
+    public static let allOptions: [CinemaProviderOption] = [
+        CinemaProviderOption(id: "all", shortLabel: "Cả 7 rạp", fullLabel: "Tìm cả 7 rạp"),
+        CinemaProviderOption(id: "kk", shortLabel: "Rạp 1", fullLabel: "Rạp 1 (KKPhim)"),
+        CinemaProviderOption(id: "mam", shortLabel: "Rạp 2", fullLabel: "Rạp 2 (Mầm Phim)"),
+        CinemaProviderOption(id: "vs", shortLabel: "Rạp 3", fullLabel: "Rạp 3 (VSMOV)"),
+        CinemaProviderOption(id: "hihi", shortLabel: "Rạp 4", fullLabel: "Rạp 4 (HiHiPhim)"),
+        CinemaProviderOption(id: "np", shortLabel: "Rạp 5", fullLabel: "Rạp 5 (Nguồn Phim)"),
+        CinemaProviderOption(id: "cobe", shortLabel: "Rạp 6", fullLabel: "Rạp 6 (Cô Bé Phim)"),
+        CinemaProviderOption(id: "film4k", shortLabel: "Rạp 7", fullLabel: "Rạp 7 (Film4k)")
+    ]
+
+    public static func shortName(for provider: String) -> String {
+        switch provider.lowercased() {
+        case "kk": return "Rạp 1"
+        case "mam": return "Rạp 2"
+        case "vs", "vsmov": return "Rạp 3"
+        case "hihi": return "Rạp 4"
+        case "np", "nguonphim": return "Rạp 5"
+        case "cobe": return "Rạp 6"
+        case "film4k": return "Rạp 7"
+        default: return "Rạp phim"
+        }
+    }
+}
+
+public struct CinemaSearchResponse: Sendable {
+    public let items: [ChannelItem]
+    public let hasMore: Bool
+    public let failedProviders: [String]
 }
 
 public struct EpisodeItem: Identifiable, Hashable, Codable, Sendable {
@@ -245,6 +302,9 @@ public struct FavoriteRecord: Identifiable, Codable, Hashable, Sendable {
     public let manifestType: String
     public let licenseType: String
     public let clearKeyHex: String
+    public let searchProvider: String
+    public let searchSlug: String
+    public let searchBadge: String
 
     public init(
         key: String,
@@ -260,7 +320,10 @@ public struct FavoriteRecord: Identifiable, Codable, Hashable, Sendable {
         addedAt: TimeInterval,
         manifestType: String = "",
         licenseType: String = "",
-        clearKeyHex: String = ""
+        clearKeyHex: String = "",
+        searchProvider: String = "",
+        searchSlug: String = "",
+        searchBadge: String = ""
     ) {
         self.key = key
         self.sourceId = sourceId
@@ -276,10 +339,13 @@ public struct FavoriteRecord: Identifiable, Codable, Hashable, Sendable {
         self.manifestType = manifestType
         self.licenseType = licenseType
         self.clearKeyHex = clearKeyHex
+        self.searchProvider = searchProvider
+        self.searchSlug = searchSlug
+        self.searchBadge = searchBadge
     }
 
     enum CodingKeys: String, CodingKey {
-        case key, sourceId, name, url, logo, group, episodesUrl, referer, origin, userAgent, addedAt, manifestType, licenseType, clearKeyHex
+        case key, sourceId, name, url, logo, group, episodesUrl, referer, origin, userAgent, addedAt, manifestType, licenseType, clearKeyHex, searchProvider, searchSlug, searchBadge
     }
 
     public init(from decoder: Decoder) throws {
@@ -298,6 +364,9 @@ public struct FavoriteRecord: Identifiable, Codable, Hashable, Sendable {
         manifestType = try c.decodeIfPresent(String.self, forKey: .manifestType) ?? ""
         licenseType = try c.decodeIfPresent(String.self, forKey: .licenseType) ?? ""
         clearKeyHex = try c.decodeIfPresent(String.self, forKey: .clearKeyHex) ?? ""
+        searchProvider = try c.decodeIfPresent(String.self, forKey: .searchProvider) ?? ""
+        searchSlug = try c.decodeIfPresent(String.self, forKey: .searchSlug) ?? ""
+        searchBadge = try c.decodeIfPresent(String.self, forKey: .searchBadge) ?? ""
     }
 
     public func toChannelItem() -> ChannelItem {
@@ -314,7 +383,10 @@ public struct FavoriteRecord: Identifiable, Codable, Hashable, Sendable {
             isInfoCard: false,
             manifestType: manifestType,
             licenseType: licenseType,
-            clearKeyHex: clearKeyHex
+            clearKeyHex: clearKeyHex,
+            searchProvider: searchProvider,
+            searchSlug: searchSlug,
+            searchBadge: searchBadge
         )
     }
 }
