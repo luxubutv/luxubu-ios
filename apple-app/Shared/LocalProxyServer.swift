@@ -1226,7 +1226,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                     }
                     j += 1
                 }
-                blocks.append((blk, metrics.minDim, metrics.bw, metrics.isAvc, idx))
+                blocks.append((blk, metrics.minDim, metrics.bandwidth, metrics.isAvc, idx))
                 idx += 1
             } else {
                 preamble.append(lines[i])
@@ -1361,7 +1361,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                     }
                     j += 1
                 }
-                blocks.append((blk, m.minDim, m.bw, m.isAvc, variantIdx))
+                blocks.append((blk, m.minDim, m.bandwidth, m.isAvc, variantIdx))
                 variantIdx += 1
             } else {
                 preamble.append(lines[i])
