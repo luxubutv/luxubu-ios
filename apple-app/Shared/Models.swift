@@ -13,6 +13,8 @@ public struct AccessResponse: Decodable, Sendable {
     public let credentialType: String?
     public let activationMode: String?
     public let policyMode: String?
+    public let policyRevision: String?
+    public let catalogRevision: String?
     public let accessStatus: String?
     public let homeTitle: String?
     public let message: String?

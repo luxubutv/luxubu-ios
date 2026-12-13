@@ -43,6 +43,7 @@ struct CatalogView: View {
     @State private var parsed: ParsedM3U? = nil
     @State private var selectedGroup: String = ""
     @State private var isLoading: Bool = true
+    @State private var isRefreshingSports: Bool = false
     @State private var errorMsg: String? = nil
 
     // Android-parity 7-Cinema Search & YouTube Online Search
@@ -173,8 +174,20 @@ struct CatalogView: View {
             }
         }
         .navigationBarHidden(true)
-        .task {
-            await loadPlaylist(forceFresh: false)
+        .task(id: source.id) {
+            await loadPlaylist(forceFresh: source.isSports, silent: false)
+            guard source.isSports else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 120_000_000_000) // Silent 2-minute refresh on Sports
+                if Task.isCancelled { break }
+                guard activePlayback == nil, activeWatchDetail == nil, loadingEpisodesFor == nil else { continue }
+                await loadPlaylist(forceFresh: true, silent: true)
+            }
+        }
+        .onChange(of: authorizedCinemaOptions) { opts in
+            if !opts.contains(where: { $0.id == searchScope }) {
+                searchScope = opts.first?.id ?? "all"
+            }
         }
         .onChange(of: searchText) { newVal in
             if newVal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -237,14 +250,36 @@ struct CatalogView: View {
 
             Spacer()
 
-            Button {
-                Task { await loadPlaylist(forceFresh: true) }
-            } label: {
-                Image(systemName: "arrow.clockwise")
-                    .font(.system(size: 15, weight: .semibold))
+            if source.isSports {
+                Button {
+                    Task { await manualSportsRefresh() }
+                } label: {
+                    HStack(spacing: 5) {
+                        if isRefreshingSports {
+                            ProgressView().tint(LxbTheme.accentCyan).scaleEffect(0.75)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 14, weight: .bold))
+                        }
+                        Text("Làm mới")
+                            .font(.subheadline.weight(.bold))
+                    }
                     .foregroundColor(.white)
-                    .frame(width: 36, height: 36)
-                    .lxbGlassCard(cornerRadius: 11)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .lxbGlassCard(active: true, cornerRadius: 11)
+                }
+                .disabled(isRefreshingSports)
+            } else {
+                Button {
+                    Task { await loadPlaylist(forceFresh: true) }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(.white)
+                        .frame(width: 36, height: 36)
+                        .lxbGlassCard(cornerRadius: 11)
+                }
             }
         }
         .padding(.horizontal, 14)
@@ -305,10 +340,21 @@ struct CatalogView: View {
         .lxbGlassCard(cornerRadius: 12)
     }
 
+    private var authorizedCinemaOptions: [CinemaProviderOption] {
+        let allowed = Set(appState.sources.compactMap { $0.isMovie && !$0.movieProvider.isEmpty ? $0.movieProvider.lowercased() : nil })
+        guard !allowed.isEmpty else { return CinemaProviderOption.allOptions }
+        let matched = CinemaProviderOption.allOptions.filter { $0.id != "all" && allowed.contains($0.id) }
+        if matched.count > 1 {
+            let allLabel = matched.count == 7 ? "Cả 7 rạp" : "Tất cả (\(matched.count) rạp)"
+            return [CinemaProviderOption(id: "all", shortLabel: allLabel, fullLabel: "Tìm \(allLabel)")] + matched
+        }
+        return matched.isEmpty ? CinemaProviderOption.allOptions : matched
+    }
+
     private var cinemaScopeBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 7) {
-                ForEach(CinemaProviderOption.allOptions) { opt in
+                ForEach(authorizedCinemaOptions) { opt in
                     let active = (searchScope == opt.id)
                     Button {
                         searchScope = opt.id
@@ -513,9 +559,18 @@ struct CatalogView: View {
         }
     }
 
-    private func loadPlaylist(forceFresh: Bool) async {
-        isLoading = true
-        errorMsg = nil
+    private func manualSportsRefresh() async {
+        guard !isRefreshingSports else { return }
+        isRefreshingSports = true
+        await loadPlaylist(forceFresh: true, silent: parsed != nil)
+        isRefreshingSports = false
+    }
+
+    private func loadPlaylist(forceFresh: Bool, silent: Bool = false) async {
+        if !silent {
+            isLoading = true
+            errorMsg = nil
+        }
         do {
             let result = try await BackendClient.shared.fetchPlaylist(source: source, forceFresh: forceFresh)
             parsed = result
@@ -527,9 +582,13 @@ struct CatalogView: View {
                 }
             }
         } catch {
-            errorMsg = "Không tải được danh sách \(source.name). Vui lòng thử lại."
+            if !silent {
+                errorMsg = "Không tải được danh sách \(source.name). Vui lòng thử lại."
+            }
         }
-        isLoading = false
+        if !silent {
+            isLoading = false
+        }
     }
 
     private func runRemoteSearch(page: Int) async {
@@ -544,7 +603,7 @@ struct CatalogView: View {
             searchHasMore = res.hasMore
             remoteChannels = res.items
             hasExecutedRemoteSearch = true
-            let scopeName = CinemaProviderOption.allOptions.first(where: { $0.id == searchScope })?.shortLabel ?? "Cả 7 rạp"
+            let scopeName = authorizedCinemaOptions.first(where: { $0.id == searchScope })?.shortLabel ?? "Các rạp"
             if res.items.isEmpty {
                 searchStatusNote = "Không thấy phim \"\(q)\" trên \(scopeName)"
             } else {

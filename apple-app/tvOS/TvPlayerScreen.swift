@@ -337,6 +337,8 @@ final class TvNativePlayerController: ObservableObject {
     private var currentIsDash: Bool = false
     private var currentIsHlsHint: Bool = false
     private var currentPreferNoAutoSub: Bool = false
+    private var currentYoutubeAdaptiveKey: String? = nil
+    private var fallbackYoutubeProgressive: (url: URL, userAgent: String)? = nil
     private var qualitySwitchNonce: Int = 0
     private var prepareTask: Task<Void, Never>? = nil
     private var hasRestoredResume: Bool = false
@@ -395,6 +397,8 @@ final class TvNativePlayerController: ObservableObject {
         currentIsDash = false
         currentIsHlsHint = false
         currentPreferNoAutoSub = preferNoAutoSubtitles
+        currentYoutubeAdaptiveKey = nil
+        fallbackYoutubeProgressive = nil
         hasRestoredResume = false
         pendingQualitySeekSeconds = nil
         errorMessage = nil
@@ -406,36 +410,64 @@ final class TvNativePlayerController: ObservableObject {
 
         prepareTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            // Resolve YouTube direct stream for Apple TV native AVPlayer (IOS HLS -> ANDROID_VR MP4 fallback)
+            // Resolve YouTube stream for Apple TV native AVPlayer:
+            // Layer 1: IOS native HLS -> Layer 2: IOS HD adaptive fMP4 (HLS v7 BYTERANGE) -> Layer 3: ANDROID_VR progressive /proxy/video.mp4
             if let ytId = YoutubeResolver.extractVideoId(from: rawUrl) {
-                if let resolved = await YoutubeResolver.shared.resolveStreamUrl(videoId: ytId) {
+                if let resolved = await YoutubeResolver.shared.resolveForTv(videoId: ytId) {
                     guard !Task.isCancelled, self.currentSessionId == sid else { return }
-                    self.currentResolvedUrl = resolved.url.absoluteString
-                    self.currentUserAgent = resolved.userAgent
-                    self.currentIsHlsHint = resolved.isHls
-                    if resolved.isHls, let proxied = LocalProxyServer.shared.buildProxyURL(
-                        route: "/proxy/master.m3u8",
-                        targetUrl: resolved.url.absoluteString,
-                        userAgent: resolved.userAgent,
-                        isPlaylistHint: true,
-                        sessionId: sid,
-                        qualityIndex: nil
-                    ) {
-                        self.startAVPlayer(url: proxied)
-                    } else if let proxied = LocalProxyServer.shared.buildProxyURL(
-                        route: "/proxy/media",
-                        targetUrl: resolved.url.absoluteString,
-                        userAgent: resolved.userAgent
-                    ) {
-                        self.startAVPlayer(url: proxied)
-                    } else {
-                        self.startAVPlayer(url: resolved.url)
+                    if let progUrl = resolved.progressiveUrl {
+                        self.fallbackYoutubeProgressive = (url: progUrl, userAgent: resolved.progressiveUserAgent)
                     }
-                } else {
-                    guard self.currentSessionId == sid else { return }
-                    self.isBuffering = false
-                    self.errorMessage = "YouTube tạm giới hạn phát trực tiếp cho video này trên Apple TV. Hãy chọn video khác hoặc dùng AirPlay từ iPhone/iPad."
+                    if let hlsUrl = resolved.hlsUrl {
+                        self.currentResolvedUrl = hlsUrl.absoluteString
+                        self.currentUserAgent = resolved.hlsUserAgent
+                        self.currentIsHlsHint = true
+                        if let proxied = LocalProxyServer.shared.buildProxyURL(
+                            route: "/proxy/master.m3u8",
+                            targetUrl: hlsUrl.absoluteString,
+                            userAgent: resolved.hlsUserAgent,
+                            isPlaylistHint: true,
+                            sessionId: sid,
+                            qualityIndex: nil
+                        ) {
+                            self.startAVPlayer(url: proxied)
+                            return
+                        }
+                    }
+                    if let bundle = resolved.adaptive {
+                        let bKey = LocalProxyServer.shared.registerYoutubeAdaptive(bundle)
+                        self.currentYoutubeAdaptiveKey = bKey
+                        self.currentUserAgent = bundle.userAgent
+                        self.currentIsHlsHint = true
+                        if let proxied = LocalProxyServer.shared.buildYoutubeAdaptiveURL(
+                            bundleKey: bKey,
+                            sessionId: sid,
+                            qualityIndex: nil
+                        ) {
+                            self.startAVPlayer(url: proxied)
+                            return
+                        }
+                    }
+                    if let progUrl = resolved.progressiveUrl {
+                        self.fallbackYoutubeProgressive = nil
+                        self.currentResolvedUrl = progUrl.absoluteString
+                        self.currentUserAgent = resolved.progressiveUserAgent
+                        self.currentIsHlsHint = false
+                        if let proxied = LocalProxyServer.shared.buildProxyURL(
+                            route: "/proxy/video.mp4",
+                            targetUrl: progUrl.absoluteString,
+                            userAgent: resolved.progressiveUserAgent
+                        ) {
+                            self.startAVPlayer(url: proxied)
+                        } else {
+                            self.startAVPlayer(url: progUrl)
+                        }
+                        return
+                    }
                 }
+                guard self.currentSessionId == sid else { return }
+                self.isBuffering = false
+                self.errorMessage = "YouTube tạm giới hạn phát trực tiếp cho video này trên Apple TV. Hãy chọn video khác hoặc dùng AirPlay từ iPhone/iPad."
                 return
             }
 
@@ -495,20 +527,32 @@ final class TvNativePlayerController: ObservableObject {
         qualitySwitchNonce += 1
         let qi: Int? = option.variantIndex >= 0 ? option.variantIndex : nil
         let qh: Int? = option.minDimension > 0 ? option.minDimension : nil
-        let route = currentIsDash ? "/proxy/dash-master.m3u8" : "/proxy/master.m3u8"
-        guard let proxyUrl = LocalProxyServer.shared.buildProxyURL(
-            route: route,
-            targetUrl: streamUrl,
-            referer: currentReferer,
-            userAgent: currentUserAgent,
-            origin: currentOrigin,
-            clearKeyHex: currentClearKeyHex,
-            isPlaylistHint: true,
-            sessionId: currentSessionId,
-            qualityIndex: qi,
-            targetHeight: qh,
-            nonce: qualitySwitchNonce
-        ) else { return nil }
+        let proxyUrl: URL?
+        if let ytKey = currentYoutubeAdaptiveKey {
+            proxyUrl = LocalProxyServer.shared.buildYoutubeAdaptiveURL(
+                bundleKey: ytKey,
+                sessionId: currentSessionId,
+                qualityIndex: qi,
+                targetHeight: qh,
+                nonce: qualitySwitchNonce
+            )
+        } else {
+            let route = currentIsDash ? "/proxy/dash-master.m3u8" : "/proxy/master.m3u8"
+            proxyUrl = LocalProxyServer.shared.buildProxyURL(
+                route: route,
+                targetUrl: streamUrl,
+                referer: currentReferer,
+                userAgent: currentUserAgent,
+                origin: currentOrigin,
+                clearKeyHex: currentClearKeyHex,
+                isPlaylistHint: true,
+                sessionId: currentSessionId,
+                qualityIndex: qi,
+                targetHeight: qh,
+                nonce: qualitySwitchNonce
+            )
+        }
+        guard let proxyUrl else { return nil }
 
         isBuffering = true
         cleanupPlayerObserversOnly()
@@ -565,6 +609,27 @@ final class TvNativePlayerController: ObservableObject {
                         self.updateDetectedResolution(from: it)
                     }
                 case .failed:
+                    // Automatic seamless fallback to verified progressive MP4 if HLS/adaptive YouTube track fails
+                    if let fb = self.fallbackYoutubeProgressive {
+                        self.fallbackYoutubeProgressive = nil
+                        self.currentYoutubeAdaptiveKey = nil
+                        self.currentResolvedUrl = fb.url.absoluteString
+                        self.currentUserAgent = fb.userAgent
+                        self.currentIsHlsHint = false
+                        self.availableQualities = [.auto]
+                        self.selectedQuality = .auto
+                        self.cleanupPlayerObserversOnly()
+                        if let proxied = LocalProxyServer.shared.buildProxyURL(
+                            route: "/proxy/video.mp4",
+                            targetUrl: fb.url.absoluteString,
+                            userAgent: fb.userAgent
+                        ) {
+                            self.startAVPlayer(url: proxied)
+                        } else {
+                            self.startAVPlayer(url: fb.url)
+                        }
+                        return
+                    }
                     self.isBuffering = false
                     self.errorMessage = it.error?.localizedDescription ?? "Không phát được luồng này."
                 default:

@@ -84,44 +84,19 @@ struct SettingsView: View {
     }
 
     private var serverSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Chế độ máy chủ")
-                .font(.subheadline.weight(.bold))
-                .foregroundColor(.white)
-            Text("Mặc định tự động chuyển sang máy chủ Dự phòng nếu Chính bị lỗi hoặc bị nhà mạng chặn.")
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                    .foregroundColor(LxbTheme.accentCyan)
+                Text("Chuyển đổi máy chủ tự động")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundColor(.white)
+            }
+            Text("Luôn ưu tiên máy chủ Chính (tvluxubu) và tự động chuyển sang máy chủ Dự phòng (luxubutv) khi bị lỗi hoặc nhà mạng chặn, sau đó tự quay lại Chính khi kết nối ổn định.")
                 .font(.caption)
                 .foregroundColor(LxbTheme.textSecondary)
-
-            HStack(spacing: 10) {
-                Button {
-                    Task {
-                        await appState.switchServerMode(.auto)
-                        statusBanner = "Đã chuyển chế độ Tự động (Ưu tiên Chính)."
-                    }
-                } label: {
-                    Text("Tự động (Chính)")
-                        .font(.caption.weight(.bold))
-                        .foregroundColor(.white)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 10)
-                        .lxbGlassCard(active: appState.serverMode == .auto, cornerRadius: 10)
-                }
-
-                Button {
-                    Task {
-                        await appState.switchServerMode(.standby)
-                        statusBanner = "Đã ghim Máy chủ Dự phòng (luxubutv)."
-                    }
-                } label: {
-                    Text("Ghim Dự phòng")
-                        .font(.caption.weight(.bold))
-                        .foregroundColor(.white)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 10)
-                        .lxbGlassCard(active: appState.serverMode == .standby, cornerRadius: 10)
-                }
-            }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(14)
         .lxbGlassCard(cornerRadius: 14)
     }

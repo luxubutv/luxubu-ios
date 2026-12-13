@@ -66,44 +66,19 @@ struct TvSettingsView: View {
     }
 
     private var serverSection: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("Chế độ máy chủ")
-                .font(.headline)
-                .foregroundColor(.white)
-            Text("Mặc định tự động chuyển sang máy chủ Dự phòng nếu máy chủ Chính bị lỗi hoặc bị nhà mạng chặn.")
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                    .foregroundColor(TvTheme.accentCyan)
+                Text("Chuyển đổi máy chủ tự động")
+                    .font(.headline)
+                    .foregroundColor(.white)
+            }
+            Text("Luôn ưu tiên máy chủ Chính (tvluxubu) và tự động chuyển sang máy chủ Dự phòng (luxubutv) khi bị lỗi hoặc nhà mạng chặn, sau đó tự quay lại Chính khi ổn định.")
                 .font(.callout)
                 .foregroundColor(TvTheme.textSecondary)
-
-            HStack(spacing: 22) {
-                Button {
-                    Task {
-                        await appState.switchServerMode(.auto)
-                        statusBanner = "Đã chuyển chế độ Tự động (Ưu tiên Chính)."
-                    }
-                } label: {
-                    Text("Tự động (Ưu tiên Chính)")
-                        .font(.headline)
-                        .foregroundColor(.white)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 18)
-                }
-                .buttonStyle(TvFocusCardStyle(active: appState.serverMode == .auto, cornerRadius: 16))
-
-                Button {
-                    Task {
-                        await appState.switchServerMode(.standby)
-                        statusBanner = "Đã ghim Máy chủ Dự phòng (luxubutv)."
-                    }
-                } label: {
-                    Text("Ghim Máy chủ Dự phòng")
-                        .font(.headline)
-                        .foregroundColor(.white)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 18)
-                }
-                .buttonStyle(TvFocusCardStyle(active: appState.serverMode == .standby, cornerRadius: 16))
-            }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(26)
         .tvGlassCard(cornerRadius: 20)
     }

@@ -14,13 +14,13 @@ final class TvAppState: ObservableObject {
     @Published var announcementMessage: String? = nil
     @Published var sources: [SourceItem] = []
     @Published var activeHost: String = BackendClient.primaryHost
-    @Published var serverMode: ServerMode = KeychainStore.shared.serverMode
 
     @Published var pendingUpdate: IosUpdatePayload? = nil
     @Published var showUpdateSheet: Bool = false
     private var skippedUpdateThisSession: Bool = false
     private var heartbeatTask: Task<Void, Never>? = nil
     private var lastAccessCheckAt: Date = .distantPast
+    private var lastAccessSignature: String = ""
 
     @Published var favorites: [FavoriteRecord] = KeychainStore.shared.loadFavorites()
     @Published var recents: [FavoriteRecord] = KeychainStore.shared.loadRecent()
@@ -34,8 +34,8 @@ final class TvAppState: ObservableObject {
             let access = try await BackendClient.shared.postAccess(action: "check", skipUpdate: skippedUpdateThisSession)
             lastAccessCheckAt = Date()
             activeHost = await BackendClient.shared.currentActiveHost()
-            serverMode = await BackendClient.shared.currentServerMode()
             applyAccessResponse(access)
+            lastAccessSignature = Self.accessSignature(for: access)
             startHeartbeatLoop()
 
             if let upd = (access.tvosUpdate ?? access.iosUpdate), upd.enabled == true, upd.updateAvailable == true, !skippedUpdateThisSession {
@@ -49,6 +49,7 @@ final class TvAppState: ObservableObject {
                 sources = loaded
                 activeHost = await BackendClient.shared.currentActiveHost()
             } else {
+                sources = []
                 needsActivation = true
                 activationMessage = access.message ?? "Vui lòng nhập mã kích hoạt."
             }
@@ -64,6 +65,7 @@ final class TvAppState: ObservableObject {
             lastAccessCheckAt = Date()
             activeHost = await BackendClient.shared.currentActiveHost()
             applyAccessResponse(res)
+            lastAccessSignature = Self.accessSignature(for: res)
             if res.ok {
                 needsActivation = false
                 startHeartbeatLoop()
@@ -75,12 +77,6 @@ final class TvAppState: ObservableObject {
         } catch {
             return (false, "Lỗi kết nối máy chủ. Vui lòng thử lại.")
         }
-    }
-
-    func switchServerMode(_ mode: ServerMode) async {
-        await BackendClient.shared.setServerMode(mode)
-        serverMode = mode
-        await bootstrap()
     }
 
     func checkForUpdatesManually() async -> String {
@@ -121,15 +117,31 @@ final class TvAppState: ObservableObject {
         }
     }
 
+    private static func accessSignature(for access: AccessResponse) -> String {
+        "\(access.ok)|\(access.activationMode ?? "")|\(access.policyMode ?? "")|\(access.policyRevision ?? "")|\(access.catalogRevision ?? "")"
+    }
+
     private func performHeartbeatCheck() async {
         do {
             let access = try await BackendClient.shared.postAccess(action: "check", skipUpdate: true)
             lastAccessCheckAt = Date()
             activeHost = await BackendClient.shared.currentActiveHost()
             applyAccessResponse(access)
+            let sig = Self.accessSignature(for: access)
+            let changed = !lastAccessSignature.isEmpty && sig != lastAccessSignature
+            lastAccessSignature = sig
             if !access.ok {
+                sources = []
                 needsActivation = true
                 activationMessage = access.message ?? "Mã kích hoạt đã hết hạn hoặc bị thu hồi."
+            } else {
+                needsActivation = false
+                if changed || sources.isEmpty {
+                    if let loaded = try? await BackendClient.shared.fetchSources() {
+                        sources = loaded
+                        activeHost = await BackendClient.shared.currentActiveHost()
+                    }
+                }
             }
         } catch {
             // Transient network error during background heartbeat: keep watching uninterrupted

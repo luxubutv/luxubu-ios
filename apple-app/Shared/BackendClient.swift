@@ -30,19 +30,22 @@ public actor BackendClient {
     }
 
     private var activeHost: String
-    private var manualPinnedStandby: Bool
     private var retryPrimaryAfter: Date = .distantPast
     private var film4kOrigin: String = "https://film4k.pl"
     private var film4kGroupNames: [String: String] = [:]
+    private var authorizedMovieProviders: Set<String> = []
     private var lastFilm4kPingAt: Date = .distantPast
     private var sessionToken: String
 
     private let session: URLSession
 
     public init() {
-        let mode = KeychainStore.shared.serverMode
-        self.manualPinnedStandby = (mode == .standby)
-        self.activeHost = (mode == .standby) ? Self.standbyHost : Self.primaryHost
+        // Match Android BackendFailover.java 100%: always default to Primary (tvluxubu),
+        // ignoring any legacy manual standby setting from older installs.
+        if KeychainStore.shared.serverMode != .auto {
+            KeychainStore.shared.serverMode = .auto
+        }
+        self.activeHost = Self.primaryHost
         self.sessionToken = KeychainStore.shared.loadSessionToken()
 
         let cfg = URLSessionConfiguration.default
@@ -54,22 +57,16 @@ public actor BackendClient {
     }
 
     public func currentActiveHost() -> String { activeHost }
-    public func currentServerMode() -> ServerMode { manualPinnedStandby ? .standby : .auto }
+    public func currentServerMode() -> ServerMode { .auto }
     public func currentFilm4kOrigin() -> String { film4kOrigin }
     public func currentFilm4kGroupNames() -> [String: String] { film4kGroupNames }
     public func currentToken() -> String { sessionToken }
 
     public func setServerMode(_ mode: ServerMode) {
-        KeychainStore.shared.serverMode = mode
-        if mode == .standby {
-            manualPinnedStandby = true
-            activeHost = Self.standbyHost
-            retryPrimaryAfter = .distantFuture
-        } else {
-            manualPinnedStandby = false
-            activeHost = Self.primaryHost
-            retryPrimaryAfter = .distantPast
-        }
+        // Automatic Primary-first failover only (matches Android APK BackendFailover.java)
+        KeychainStore.shared.serverMode = .auto
+        activeHost = Self.primaryHost
+        retryPrimaryAfter = .distantPast
     }
 
     public static func isBackendHost(_ host: String?) -> Bool {
@@ -78,9 +75,6 @@ public actor BackendClient {
     }
 
     private func candidateHosts() -> [String] {
-        if manualPinnedStandby {
-            return [Self.standbyHost, Self.primaryHost]
-        }
         if activeHost == Self.standbyHost && Date() < retryPrimaryAfter {
             return [Self.standbyHost, Self.primaryHost]
         }
@@ -89,10 +83,6 @@ public actor BackendClient {
 
     private func markSuccess(_ host: String) {
         activeHost = host
-        if manualPinnedStandby {
-            if host == Self.standbyHost { retryPrimaryAfter = .distantFuture }
-            return
-        }
         if host == Self.standbyHost {
             retryPrimaryAfter = Date().addingTimeInterval(60)
         } else {
@@ -101,10 +91,8 @@ public actor BackendClient {
     }
 
     private func markPrimaryFailed() {
-        if !manualPinnedStandby {
-            activeHost = Self.standbyHost
-            retryPrimaryAfter = Date().addingTimeInterval(60)
-        }
+        activeHost = Self.standbyHost
+        retryPrimaryAfter = Date().addingTimeInterval(60)
     }
 
     private func buildAccessPayload(action: String, code: String?, token: String?, skipUpdate: Bool) -> [String: Any] {
@@ -187,8 +175,14 @@ public actor BackendClient {
             do {
                 let (data, resp) = try await session.data(for: req)
                 guard let http = resp as? HTTPURLResponse else { continue }
-                if http.statusCode >= 500 || http.statusCode == 429 || http.statusCode == 403 {
-                    if let decoded = try? JSONDecoder().decode(AccessResponse.self, from: data), decoded.message != nil {
+                if http.statusCode >= 500 || http.statusCode == 429 {
+                    if host == Self.primaryHost { markPrimaryFailed() }
+                    continue
+                }
+                if http.statusCode != 200 {
+                    if (http.statusCode == 400 || http.statusCode == 403),
+                       let decoded = try? JSONDecoder().decode(AccessResponse.self, from: data),
+                       decoded.message != nil {
                         markSuccess(host)
                         return decoded
                     }
@@ -225,7 +219,17 @@ public actor BackendClient {
                         sessionToken = refreshed
                         KeychainStore.shared.saveSessionToken(refreshed)
                         (data, http) = try await executeAuthedGet(url: url, deviceId: deviceId, token: refreshed)
+                    } else {
+                        // Genuine activation/permission denial from server: do NOT falsely fail over to Standby.
+                        markSuccess(host)
+                        authorizedMovieProviders = []
+                        throw URLError(.userAuthenticationRequired)
                     }
+                }
+                if (http.statusCode == 401 || http.statusCode == 403), isJsonError(data) {
+                    markSuccess(host)
+                    authorizedMovieProviders = []
+                    throw URLError(.userAuthenticationRequired)
                 }
                 guard http.statusCode == 200 else {
                     if host == Self.primaryHost { markPrimaryFailed() }
@@ -238,7 +242,9 @@ public actor BackendClient {
                 }
                 markSuccess(host)
                 absorbFilm4kConfig(jsonObj)
-                return parseSourcesArray(rawSources, activeHost: host)
+                let parsed = parseSourcesArray(rawSources, activeHost: host)
+                authorizedMovieProviders = Set(parsed.compactMap { $0.movieProvider.isEmpty ? nil : $0.movieProvider.lowercased() })
+                return parsed
             } catch {
                 lastError = error
                 if host == Self.primaryHost { markPrimaryFailed() }
@@ -273,8 +279,12 @@ public actor BackendClient {
             let rawUrl = (item["url"] as? String) ?? ""
             guard !rawUrl.isEmpty else { continue }
             let lowerId = id.lowercased()
-            let lowerName = name.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current).trimmingCharacters(in: .whitespacesAndNewlines)
-            let isFilm4k = lowerId == "movie-film4k-test" || rawUrl.contains("id=movie-film4k-test")
+            let lowerName = name
+                .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+                .replacingOccurrences(of: "đ", with: "d")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let lowerRawUrl = rawUrl.lowercased()
+            let isFilm4k = lowerId == "movie-film4k-test" || lowerRawUrl.contains("id=movie-film4k-test")
             let isYoutube = lowerId == "highlight-test"
                 || lowerId == "karaoke-test"
                 || lowerId == "phimai-test"
@@ -283,7 +293,7 @@ public actor BackendClient {
                 || lowerName == "karaoke"
                 || lowerName == "phim ai"
             let isMovie = !isYoutube && (lowerId.contains("movie") || lowerName.contains("rap phim") || lowerName.contains("phim"))
-            let isSports = !isYoutube && (lowerId.contains("sport") || lowerName.contains("the thao"))
+            let isSports = !isYoutube && (lowerId.contains("sport") || lowerName.contains("the thao") || lowerName.contains("bong da") || lowerRawUrl.contains("bongda"))
             let isTivi = lowerId.contains("tivi") || lowerName == "tivi"
 
             var movieProvider = ""
@@ -425,9 +435,13 @@ public actor BackendClient {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return CinemaSearchResponse(items: [], hasMore: false, failedProviders: []) }
         let p = max(1, page)
-        let targets: [String] = (scope.isEmpty || scope == "all")
-            ? ["film4k", "kk", "mam", "vs", "hihi", "np", "cobe"]
-            : [scope]
+        let allOrder = ["film4k", "kk", "mam", "vs", "hihi", "np", "cobe"]
+        let requested: [String] = (scope.isEmpty || scope == "all") ? allOrder : [scope.lowercased()]
+        // Strictly respect Admin hide/show & 3-tier key permissions from sources.php!
+        let targets: [String] = authorizedMovieProviders.isEmpty
+            ? requested
+            : requested.filter { authorizedMovieProviders.contains($0) }
+        guard !targets.isEmpty else { return CinemaSearchResponse(items: [], hasMore: false, failedProviders: []) }
 
         var perProvider = Array(repeating: (rows: [ChannelItem](), more: false, ok: false, prov: ""), count: targets.count)
 
@@ -641,6 +655,9 @@ public actor BackendClient {
         let prov = ch.searchProvider.lowercased()
         let slug = ch.searchSlug.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prov.isEmpty, !slug.isEmpty else { throw URLError(.badURL) }
+        if !authorizedMovieProviders.isEmpty && !authorizedMovieProviders.contains(prov) {
+            throw URLError(.noPermissionsToReadFile)
+        }
 
         if prov == "film4k" {
             return try await Film4kResolver.shared.getWatchDetail(origin: film4kOrigin, slug: slug, forceFresh: false)

@@ -25,6 +25,9 @@ public final class LocalProxyServer: @unchecked Sendable {
     private var serverFd: Int32 = -1
     private var boundPort: UInt16 = 0
     private var isAccepting: Bool = false
+    private var ytBundles: [String: YoutubeAdaptiveBundle] = [:]
+    private var ytBundleOrder: [String] = []
+    private var ytSidxCache: [String: [(offset: Int64, size: Int64, duration: Double)]] = [:]
 
     private let redirectDelegate = RedirectHeaderDelegate()
     private let session: URLSession
@@ -398,6 +401,49 @@ public final class LocalProxyServer: @unchecked Sendable {
         return URL(string: "http://127.0.0.1:\(p)\(pathExt)?\(qParts.joined(separator: "&"))")
     }
 
+    // MARK: - YouTube Adaptive fMP4 -> HLS v7 BYTERANGE Registry
+
+    public func registerYoutubeAdaptive(_ bundle: YoutubeAdaptiveBundle) -> String {
+        let key = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12))
+        stateLock.lock()
+        ytBundles[key] = bundle
+        ytBundleOrder.append(key)
+        while ytBundleOrder.count > 8 {
+            let evicted = ytBundleOrder.removeFirst()
+            ytBundles.removeValue(forKey: evicted)
+            let prefix = "\(evicted):"
+            for k in Array(ytSidxCache.keys) where k.hasPrefix(prefix) {
+                ytSidxCache.removeValue(forKey: k)
+            }
+        }
+        stateLock.unlock()
+        return key
+    }
+
+    private func getYoutubeBundle(_ key: String) -> YoutubeAdaptiveBundle? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return ytBundles[key]
+    }
+
+    public func buildYoutubeAdaptiveURL(
+        bundleKey: String,
+        sessionId: String? = nil,
+        qualityIndex: Int? = nil,
+        targetHeight: Int? = nil,
+        nonce: Int? = nil
+    ) -> URL? {
+        ensureRunning()
+        let p = self.port
+        guard p > 0 else { return nil }
+        var qParts: [String] = ["ytk=\(bundleKey)"]
+        if let sid = sessionId, !sid.isEmpty { qParts.append("sid=\(sid)") }
+        if let qi = qualityIndex, qi >= 0 { qParts.append("qi=\(qi)") }
+        if let qh = targetHeight, qh > 0 { qParts.append("qh=\(qh)") }
+        if let rn = nonce, rn > 0 { qParts.append("rn=\(rn)") }
+        return URL(string: "http://127.0.0.1:\(p)/proxy/yt-master.m3u8?\(qParts.joined(separator: "&"))")
+    }
+
     // MARK: - Client Socket Handling
 
     private func handleClientSocket(fd: Int32) async {
@@ -445,9 +491,128 @@ public final class LocalProxyServer: @unchecked Sendable {
         let sessionId = parsedReq.sessionId
         let qualityIndex = parsedReq.qualityIndex
         let targetHeight = parsedReq.targetHeight
+        let ytKey = parsedReq.ytKey
+        let ytItag = parsedReq.ytItag
         let rangeHeader = reqHeaders["range"]
 
         do {
+            // 0a. YouTube Adaptive fMP4 Master Playlist -> HLS v7 Master Playlist (Apple TV 1080p/720p/480p/360p)
+            if path == "/proxy/yt-master.m3u8" {
+                guard let bundle = getYoutubeBundle(ytKey) else {
+                    sendPacket(fd: fd, status: 404, statusText: "Not Found", contentType: "text/plain", body: Data("YT bundle expired".utf8))
+                    return
+                }
+                let p = self.port
+                let audioMediaUrl = "http://127.0.0.1:\(p)/proxy/yt-media.m3u8?ytk=\(ytKey)&itag=\(bundle.audioTrack.itag)"
+                var lines: [String] = [
+                    "#EXTM3U",
+                    "#EXT-X-VERSION:7",
+                    "#EXT-X-INDEPENDENT-SEGMENTS",
+                    "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"yt-audio\",NAME=\"Audio\",DEFAULT=YES,AUTOSELECT=YES,URI=\"\(audioMediaUrl)\""
+                ]
+                for v in bundle.videoTracks {
+                    let videoMediaUrl = "http://127.0.0.1:\(p)/proxy/yt-media.m3u8?ytk=\(ytKey)&itag=\(v.itag)"
+                    let bw = max(1, v.bandwidth + bundle.audioTrack.bandwidth)
+                    let resAttr = (v.width > 0 && v.height > 0) ? ",RESOLUTION=\(v.width)x\(v.height)" : ""
+                    let codecsAttr: String
+                    if !v.codecs.isEmpty && !bundle.audioTrack.codecs.isEmpty {
+                        codecsAttr = ",CODECS=\"\(v.codecs),\(bundle.audioTrack.codecs)\""
+                    } else if !v.codecs.isEmpty {
+                        codecsAttr = ",CODECS=\"\(v.codecs)\""
+                    } else {
+                        codecsAttr = ""
+                    }
+                    lines.append("#EXT-X-STREAM-INF:BANDWIDTH=\(bw)\(resAttr)\(codecsAttr),AUDIO=\"yt-audio\"")
+                    lines.append(videoMediaUrl)
+                }
+                let rawMaster = lines.joined(separator: "\n") + "\n"
+                let processed = processMasterQualities(manifest: rawMaster, sessionId: sessionId, qualityIndex: qualityIndex, targetHeight: targetHeight)
+                let body = Data(processed.utf8)
+                sendPacket(fd: fd, status: 200, statusText: "OK", contentType: "application/vnd.apple.mpegurl; charset=utf-8", body: method == "HEAD" ? Data() : body, explicitContentLength: body.count)
+                return
+            }
+
+            // 0b. YouTube Adaptive fMP4 Track Media Playlist -> HLS v7 BYTERANGE VOD Playlist (parsed from ISO BMFF sidx)
+            if path == "/proxy/yt-media.m3u8" {
+                guard let bundle = getYoutubeBundle(ytKey) else {
+                    sendPacket(fd: fd, status: 404, statusText: "Not Found", contentType: "text/plain", body: Data("YT bundle expired".utf8))
+                    return
+                }
+                let track: YoutubeAdaptiveTrack?
+                if let wanted = ytItag {
+                    if bundle.audioTrack.itag == wanted {
+                        track = bundle.audioTrack
+                    } else {
+                        track = bundle.videoTracks.first(where: { $0.itag == wanted })
+                    }
+                } else {
+                    track = bundle.videoTracks.first
+                }
+                guard let track else {
+                    sendPacket(fd: fd, status: 404, statusText: "Not Found", contentType: "text/plain", body: Data("YT track not found".utf8))
+                    return
+                }
+                let cacheKey = "\(ytKey):\(track.itag)"
+                var segments: [(offset: Int64, size: Int64, duration: Double)]? = nil
+                stateLock.lock()
+                segments = ytSidxCache[cacheKey]
+                stateLock.unlock()
+
+                if segments == nil {
+                    let sidxRange = "bytes=\(track.indexStart)-\(track.indexEnd)"
+                    let (sidxData, sidxResp) = try await fetchUpstreamWithRetry(
+                        targetUrl: track.url.absoluteString,
+                        referer: "",
+                        userAgent: bundle.userAgent,
+                        origin: "",
+                        rangeHeader: sidxRange
+                    )
+                    guard (200..<300).contains(sidxResp.statusCode) else {
+                        sendPacket(fd: fd, status: sidxResp.statusCode, statusText: "Upstream Error", contentType: "text/plain", body: Data())
+                        return
+                    }
+                    let parsedSegs = Self.parseSidxSegments(data: sidxData, indexStart: track.indexStart)
+                    if !parsedSegs.isEmpty {
+                        stateLock.lock()
+                        ytSidxCache[cacheKey] = parsedSegs
+                        stateLock.unlock()
+                        segments = parsedSegs
+                    }
+                }
+
+                guard let segs = segments, !segs.isEmpty,
+                      let mediaProxyUrl = buildProxyURL(
+                          route: "/proxy/video.mp4",
+                          targetUrl: track.url.absoluteString,
+                          userAgent: bundle.userAgent
+                      )?.absoluteString else {
+                    sendPacket(fd: fd, status: 502, statusText: "Bad Gateway", contentType: "text/plain", body: Data("Empty sidx".utf8))
+                    return
+                }
+
+                let initLen = max(1, track.initEnd - track.initStart + 1)
+                let maxDur = segs.reduce(1.0) { max($0, $1.duration) }
+                let targetDur = max(1, Int(ceil(maxDur)))
+                var lines: [String] = []
+                lines.reserveCapacity(segs.count * 3 + 10)
+                lines.append("#EXTM3U")
+                lines.append("#EXT-X-VERSION:7")
+                lines.append("#EXT-X-TARGETDURATION:\(targetDur)")
+                lines.append("#EXT-X-MEDIA-SEQUENCE:0")
+                lines.append("#EXT-X-PLAYLIST-TYPE:VOD")
+                lines.append("#EXT-X-INDEPENDENT-SEGMENTS")
+                lines.append("#EXT-X-MAP:URI=\"\(mediaProxyUrl)\",BYTERANGE=\"\(initLen)@\(track.initStart)\"")
+                for seg in segs {
+                    lines.append(String(format: "#EXTINF:%.6f,", seg.duration))
+                    lines.append("#EXT-X-BYTERANGE:\(seg.size)@\(seg.offset)")
+                    lines.append(mediaProxyUrl)
+                }
+                lines.append("#EXT-X-ENDLIST")
+                let body = Data((lines.joined(separator: "\n") + "\n").utf8)
+                sendPacket(fd: fd, status: 200, statusText: "OK", contentType: "application/vnd.apple.mpegurl; charset=utf-8", body: method == "HEAD" ? Data() : body, explicitContentLength: body.count)
+                return
+            }
+
             // 1. MPEG-DASH Master Playlist -> HLS v7 Master Playlist
             if path == "/proxy/dash-master.m3u8" {
                 let mpd = try await fetchAndParseMpd(originalUrl: targetUrl, referer: referer, userAgent: ua, origin: origin, allowCache: false)
@@ -602,9 +767,14 @@ public final class LocalProxyServer: @unchecked Sendable {
             // 7. High-speed native streaming passthrough + in-flight fake-PNG unwrapping for HLS segments & media!
             //    Cuts TTFB on 50+ MB Film4k/VSMOV segments from 15-30s down to ~0.15s and RAM from 115MB down to ~64KB,
             //    permanently eliminating AVPlayer CoreMediaErrorDomain -12889 timeouts on iPhone/iPad/Apple TV.
+            //    Also translates HEAD -> GET Range: bytes=0-0 for /proxy/video.mp4 (googlevideo.com rejects HEAD with 403!).
             let isSegmentRoute = (path == "/proxy/seg.m4s" || path == "/proxy/seg.mp4" || path == "/proxy/seg.ts")
-            if (isSegmentRoute && rangeHeader == nil && method == "GET")
-                || (path == "/proxy/media" && !targetUrl.lowercased().contains(".m3u8")) {
+            let isDirectVideoRoute = (path == "/proxy/video.mp4" || (path == "/proxy/media" && !targetUrl.lowercased().contains(".m3u8")))
+            if isDirectVideoRoute && method == "HEAD" {
+                try await handleDirectVideoHead(fd: fd, targetUrl: targetUrl, referer: referer, userAgent: ua, origin: origin)
+                return
+            }
+            if (isSegmentRoute && rangeHeader == nil && method == "GET") || isDirectVideoRoute {
                 if try await streamSegmentWithOptionalPngUnwrap(
                     fd: fd,
                     method: method,
@@ -615,6 +785,11 @@ public final class LocalProxyServer: @unchecked Sendable {
                     origin: origin,
                     rangeHeader: rangeHeader
                 ) {
+                    return
+                }
+                // Never fall through to full-file RAM buffering for un-ranged /proxy/video.mp4 (prevents 300MB+ OOM/timeout!)
+                if path == "/proxy/video.mp4" && rangeHeader == nil {
+                    sendPacket(fd: fd, status: 502, statusText: "Bad Gateway", contentType: "text/plain", body: Data("Stream error".utf8))
                     return
                 }
             }
@@ -773,6 +948,121 @@ public final class LocalProxyServer: @unchecked Sendable {
         throw URLError(.cannotParseResponse)
     }
 
+    // MARK: - Direct Video HEAD -> GET Range:0-0 & ISO BMFF sidx Parser
+
+    /// Translates AVPlayer's HEAD probe on progressive MP4 / googlevideo.com into a lightweight
+    /// GET Range: bytes=0-0 probe (because googlevideo.com returns HTTP 403 to HEAD requests).
+    private func handleDirectVideoHead(
+        fd: Int32,
+        targetUrl: String,
+        referer: String,
+        userAgent: String,
+        origin: String
+    ) async throws {
+        let (_, httpResp) = try await fetchUpstreamWithRetry(
+            targetUrl: targetUrl,
+            referer: referer,
+            userAgent: userAgent,
+            origin: origin,
+            rangeHeader: "bytes=0-0"
+        )
+        guard (200..<300).contains(httpResp.statusCode) else {
+            sendPacket(fd: fd, status: httpResp.statusCode, statusText: "Upstream Error", contentType: "text/plain", body: Data())
+            return
+        }
+        var totalLen: Int64 = -1
+        if let cr = httpResp.value(forHTTPHeaderField: "Content-Range"),
+           let slash = cr.lastIndex(of: "/") {
+            let totalStr = cr[cr.index(after: slash)...].trimmingCharacters(in: .whitespaces)
+            if let parsed = Int64(totalStr), parsed > 0 {
+                totalLen = parsed
+            }
+        }
+        if totalLen <= 0,
+           let cl = httpResp.value(forHTTPHeaderField: "Content-Length"),
+           let parsed = Int64(cl.trimmingCharacters(in: .whitespaces)), parsed > 0, httpResp.statusCode == 200 {
+            totalLen = parsed
+        }
+        let ct = httpResp.value(forHTTPHeaderField: "Content-Type") ?? "video/mp4"
+        var header = "HTTP/1.1 200 OK\r\n"
+        header += "Content-Type: \(ct)\r\n"
+        if totalLen > 0 {
+            header += "Content-Length: \(totalLen)\r\n"
+        }
+        header += "Accept-Ranges: bytes\r\n"
+        header += "Cache-Control: no-store\r\n"
+        header += "Connection: close\r\n\r\n"
+        _ = writeAll(fd: fd, data: Data(header.utf8))
+    }
+
+    private static func readUInt16BE(_ bytes: [UInt8], _ offset: Int) -> UInt16 {
+        (UInt16(bytes[offset]) << 8) | UInt16(bytes[offset + 1])
+    }
+
+    private static func readUInt32BE(_ bytes: [UInt8], _ offset: Int) -> UInt32 {
+        (UInt32(bytes[offset]) << 24)
+            | (UInt32(bytes[offset + 1]) << 16)
+            | (UInt32(bytes[offset + 2]) << 8)
+            | UInt32(bytes[offset + 3])
+    }
+
+    private static func readUInt64BE(_ bytes: [UInt8], _ offset: Int) -> UInt64 {
+        (UInt64(readUInt32BE(bytes, offset)) << 32) | UInt64(readUInt32BE(bytes, offset + 4))
+    }
+
+    /// Parses an ISO BMFF `sidx` (Segment Index) box (v0 or v1) into byte-range media subsegments.
+    private static func parseSidxSegments(data: Data, indexStart: Int64) -> [(offset: Int64, size: Int64, duration: Double)] {
+        let bytes = data.withUnsafeBytes { Array($0) }
+        let n = bytes.count
+        var pos = 0
+        while pos + 20 <= n {
+            let boxSize = Int(readUInt32BE(bytes, pos))
+            guard boxSize >= 20, pos + boxSize <= n else { break }
+            // "sidx" = 0x73, 0x69, 0x64, 0x78
+            if bytes[pos + 4] == 0x73 && bytes[pos + 5] == 0x69 && bytes[pos + 6] == 0x64 && bytes[pos + 7] == 0x78 {
+                let version = bytes[pos + 8]
+                let timescale = readUInt32BE(bytes, pos + 16)
+                guard timescale > 0 else { return [] }
+                var cursor = pos + 20
+                let firstOffset: Int64
+                if version == 0 {
+                    guard cursor + 12 <= pos + boxSize else { return [] }
+                    cursor += 4 // earliest_presentation_time
+                    firstOffset = Int64(readUInt32BE(bytes, cursor))
+                    cursor += 4
+                } else {
+                    guard cursor + 20 <= pos + boxSize else { return [] }
+                    cursor += 8 // earliest_presentation_time
+                    firstOffset = Int64(readUInt64BE(bytes, cursor))
+                    cursor += 8
+                }
+                cursor += 2 // reserved
+                let refCount = Int(readUInt16BE(bytes, cursor))
+                cursor += 2
+
+                var curOffset = indexStart + Int64(pos) + Int64(boxSize) + firstOffset
+                var out: [(offset: Int64, size: Int64, duration: Double)] = []
+                out.reserveCapacity(refCount)
+                for _ in 0..<refCount {
+                    guard cursor + 12 <= pos + boxSize else { break }
+                    let w0 = readUInt32BE(bytes, cursor)
+                    let w1 = readUInt32BE(bytes, cursor + 4)
+                    let refType = (w0 >> 31) & 1
+                    let refSize = Int64(w0 & 0x7FFF_FFFF)
+                    let subDur = Double(w1) / Double(timescale)
+                    cursor += 12
+                    if refType == 0 && refSize > 0 && subDur > 0 {
+                        out.append((offset: curOffset, size: refSize, duration: subDur))
+                    }
+                    curOffset += refSize
+                }
+                return out
+            }
+            pos += boxSize
+        }
+        return []
+    }
+
     // MARK: - High-Speed Streaming Passthrough with In-Flight Fake-PNG Unwrapping (URLSessionDataDelegate)
 
     private static func minimalEmptyMediaStub(forPath path: String) -> Data {
@@ -812,7 +1102,13 @@ public final class LocalProxyServer: @unchecked Sendable {
             req.setValue(userAgent.isEmpty ? Film4kResolver.browserUA : userAgent, forHTTPHeaderField: "User-Agent")
             if let rangeHeader, !rangeHeader.isEmpty { req.setValue(rangeHeader, forHTTPHeaderField: "Range") }
 
-            let outcome = await runSingleStreamAttempt(fd: fd, method: method, path: path, request: req)
+            let outcome = await runSingleStreamAttempt(
+                fd: fd,
+                method: method,
+                path: path,
+                hasRange: (rangeHeader != nil && !(rangeHeader?.isEmpty ?? true)),
+                request: req
+            )
             switch outcome {
             case .streamed:
                 return true
@@ -829,12 +1125,13 @@ public final class LocalProxyServer: @unchecked Sendable {
         return false
     }
 
-    private func runSingleStreamAttempt(fd: Int32, method: String, path: String, request: URLRequest) async -> StreamOutcome {
+    private func runSingleStreamAttempt(fd: Int32, method: String, path: String, hasRange: Bool, request: URLRequest) async -> StreamOutcome {
         await withCheckedContinuation { cont in
             let delegate = StreamingSegmentDelegate(
                 fd: fd,
                 method: method,
                 path: path,
+                hasRange: hasRange,
                 writeFn: { [weak self] data in
                     self?.writeAll(fd: fd, data: data) ?? false
                 },
@@ -860,6 +1157,8 @@ public final class LocalProxyServer: @unchecked Sendable {
         private let fd: Int32
         private let method: String
         private let path: String
+        private let hasRange: Bool
+        private var isDirectVideo: Bool { path == "/proxy/video.mp4" }
         private let writeFn: (Data) -> Bool
         private var completion: ((StreamOutcome) -> Void)?
         private var owningSession: URLSession?
@@ -873,10 +1172,11 @@ public final class LocalProxyServer: @unchecked Sendable {
         private var abortedOutcome: StreamOutcome? = nil
         private var finished: Bool = false
 
-        init(fd: Int32, method: String, path: String, writeFn: @escaping (Data) -> Bool, completion: @escaping (StreamOutcome) -> Void) {
+        init(fd: Int32, method: String, path: String, hasRange: Bool, writeFn: @escaping (Data) -> Bool, completion: @escaping (StreamOutcome) -> Void) {
             self.fd = fd
             self.method = method
             self.path = path
+            self.hasRange = hasRange
             self.writeFn = writeFn
             self.completion = completion
         }
@@ -963,16 +1263,23 @@ public final class LocalProxyServer: @unchecked Sendable {
             }
 
             headBuf.append(data)
+            // Direct MP4 / YouTube fMP4 byte-ranges are never fake-PNG: flush on the very first byte
+            // (handles AVPlayer's 2-byte Range: bytes=0-1 probe immediately without waiting for 16 bytes!).
+            if isDirectVideo {
+                flushPrefixAndHeaders(dataTask: dataTask, isCompleteFile: false)
+                return
+            }
+
             let startsWithPng = headBuf.count >= 8
                 && headBuf[0] == 0x89 && headBuf[1] == 0x50 && headBuf[2] == 0x4E && headBuf[3] == 0x47
                 && headBuf[4] == 0x0D && headBuf[5] == 0x0A && headBuf[6] == 0x1A && headBuf[7] == 0x0A
 
-            // For non-PNG media: flush immediately after the very first chunk (>= 16B)!
+            // For non-PNG media: flush immediately after the very first chunk (>= 16B, or any byte when Range probe)!
             // For fake-PNG disguised media: buffer up to 8 KB (only ~0.1s) so PNG header + sync offset are completely visible.
             if startsWithPng && headBuf.count < 8192 {
                 return
             }
-            if !startsWithPng && headBuf.count < 16 {
+            if !startsWithPng && !hasRange && headBuf.count < 16 {
                 return
             }
 
@@ -1009,7 +1316,7 @@ public final class LocalProxyServer: @unchecked Sendable {
 
         private func flushPrefixAndHeaders(dataTask: URLSessionDataTask?, isCompleteFile: Bool) {
             // Check if this unexpectedly turned out to be an unmarked #EXTM3U or <MPD>
-            if headBuf.count >= 6 {
+            if !isDirectVideo && headBuf.count >= 6 {
                 let lead = String(data: headBuf.prefix(32), encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 if lead.hasPrefix("#EXTM3U") || lead.contains("<MPD") {
                     abortedOutcome = .fallbackToBuffered
@@ -1018,30 +1325,43 @@ public final class LocalProxyServer: @unchecked Sendable {
                 }
             }
 
-            let analysis = PngUnwrapper.analyzeStreamingPrefix(headBuf, isCompleteFile: isCompleteFile)
-            if analysis.isEmptyPngStub {
-                abortedOutcome = .emptyPngStub
-                dataTask?.cancel()
-                return
-            }
-
-            let offset = analysis.mediaOffset
+            let offset: Int
+            let wasUnwrapped: Bool
             let effectiveMime: String
-            if let det = analysis.detectedMime {
-                effectiveMime = det
-            } else if path == "/proxy/seg.m4s" || path == "/proxy/seg.mp4" {
-                effectiveMime = "video/mp4"
-            } else if path == "/proxy/seg.ts" {
-                effectiveMime = "video/mp2t"
+            if isDirectVideo {
+                offset = 0
+                wasUnwrapped = false
+                effectiveMime = upstreamContentType.lowercased().contains("octet-stream") ? "video/mp4" : upstreamContentType
             } else {
-                effectiveMime = upstreamContentType
+                let analysis = PngUnwrapper.analyzeStreamingPrefix(headBuf, isCompleteFile: isCompleteFile)
+                if analysis.isEmptyPngStub {
+                    abortedOutcome = .emptyPngStub
+                    dataTask?.cancel()
+                    return
+                }
+                offset = analysis.mediaOffset
+                wasUnwrapped = analysis.wasUnwrapped
+                if let det = analysis.detectedMime {
+                    effectiveMime = det
+                } else if path == "/proxy/seg.m4s" || path == "/proxy/seg.mp4" {
+                    effectiveMime = "video/mp4"
+                } else if path == "/proxy/seg.ts" {
+                    effectiveMime = "video/mp2t"
+                } else {
+                    effectiveMime = upstreamContentType
+                }
             }
 
-            let finalStatus = (statusCode == 206 && !analysis.wasUnwrapped) ? 206 : 200
+            let finalStatus = (statusCode == 206 && !wasUnwrapped) ? 206 : 200
             let statusText = finalStatus == 206 ? "Partial Content" : "OK"
             var header = "HTTP/1.1 \(finalStatus) \(statusText)\r\n"
             header += "Content-Type: \(effectiveMime)\r\n"
-            if isCompleteFile {
+            if method == "HEAD" {
+                if upstreamContentLength >= 0 {
+                    let adjusted = max(0, upstreamContentLength - Int64(offset))
+                    header += "Content-Length: \(adjusted)\r\n"
+                }
+            } else if isCompleteFile {
                 let exactLen = max(0, headBuf.count - offset)
                 header += "Content-Length: \(exactLen)\r\n"
             } else if upstreamContentLength >= 0 {
@@ -1531,6 +1851,8 @@ public final class LocalProxyServer: @unchecked Sendable {
         let sessionId: String?
         let qualityIndex: Int?
         let targetHeight: Int?
+        let ytKey: String
+        let ytItag: Int?
     }
 
     private func parseProxyQuery(rawTarget: String) -> ParsedProxyRequest? {
@@ -1552,11 +1874,17 @@ public final class LocalProxyServer: @unchecked Sendable {
             params[String(kv[0])] = String(kv[1])
         }
 
+        let ytKey = params["ytk"] ?? ""
+        let ytItag = params["itag"].flatMap { Int($0) }
+        let isYtRoute = (path == "/proxy/yt-master.m3u8" || path == "/proxy/yt-media.m3u8")
+
         let targetUrl: String
         if let uB64 = params["u"], let decoded = Self.b64uDecode(uB64), !decoded.isEmpty {
             targetUrl = decoded
         } else if let rawU = params["url"]?.removingPercentEncoding, !rawU.isEmpty {
             targetUrl = rawU
+        } else if isYtRoute && !ytKey.isEmpty {
+            targetUrl = ""
         } else {
             return nil
         }
@@ -1582,7 +1910,9 @@ public final class LocalProxyServer: @unchecked Sendable {
             trackKey: tk,
             sessionId: sid,
             qualityIndex: qi,
-            targetHeight: qh
+            targetHeight: qh,
+            ytKey: ytKey,
+            ytItag: ytItag
         )
     }
 
