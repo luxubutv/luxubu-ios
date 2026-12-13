@@ -1,0 +1,86 @@
+name: Build LG webOS TV IPK
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'webos-app/**'
+      - '.github/workflows/build-ipk.yml'
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: 'Version name (e.g. 1.0.0)'
+        required: false
+        default: '1.0.0'
+      build_number:
+        description: 'Numeric build code (e.g. 1)'
+        required: false
+        default: '1'
+
+jobs:
+  build-ipk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install esbuild and official LG webOS CLI (@webos-tools/cli)
+        run: |
+          npm install --no-save esbuild
+          npm install -g @webos-tools/cli
+          ares-package --version
+
+      - name: Build and package LuXuBu TV webOS .ipk
+        env:
+          WEBOS_VER: ${{ github.event.inputs.version_name || '1.0.0' }}
+          WEBOS_BUILD: ${{ github.event.inputs.build_number || '1' }}
+        run: |
+          node webos-app/build-ipk.mjs
+          ls -lh webos-app/dist/
+          cat webos-app/dist/LuXuBuTV.ipk.sha256
+
+      - name: Verify .ipk archive structure and appinfo.json
+        run: |
+          python3 - <<'PY'
+          import pathlib, json, subprocess, tarfile, io
+
+          ipk = pathlib.Path('webos-app/dist/LuXuBuTV.ipk')
+          raw = ipk.read_bytes()
+          assert raw[:8] == b'!<arch>\n', f'Bad ar magic: {raw[:8]!r}'
+          listing = subprocess.check_output(['ar', 't', str(ipk)], text=True).splitlines()
+          print('AR entries:', listing)
+          assert 'debian-binary' in listing and 'control.tar.gz' in listing and 'data.tar.gz' in listing
+
+          data_tgz = subprocess.check_output(['ar', 'p', str(ipk), 'data.tar.gz'])
+          with tarfile.open(fileobj=io.BytesIO(data_tgz), mode='r:gz') as tf:
+              names = tf.getnames()
+              print('data.tar.gz entries:', names)
+              appinfo_member = next((n for n in names if n.endswith('/appinfo.json')), None)
+              assert appinfo_member, 'Missing appinfo.json inside data.tar.gz'
+              appinfo = json.loads(tf.extractfile(appinfo_member).read().decode('utf-8'))
+              assert appinfo['id'] == 'com.luxubu.tv', appinfo
+              assert appinfo['vendor'] == 'LUXUBU', appinfo
+              assert appinfo['type'] == 'web', appinfo
+              assert appinfo['main'] == 'index.html', appinfo
+              assert appinfo['title'] == 'LUXUBU TV', appinfo
+              assert appinfo['icon'] == 'icon.png', appinfo
+              assert appinfo['largeIcon'] == 'largeIcon.png', appinfo
+              assert appinfo['resolution'] == '1920x1080', appinfo
+              assert appinfo['disableBackHistoryAPI'] is True, appinfo
+              print('VERIFIED appinfo.json:', appinfo)
+          PY
+
+      - name: Upload LG webOS IPK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LuXuBuTV-webOS-${{ github.event.inputs.version_name || '1.0.0' }}
+          path: |
+            webos-app/dist/com.luxubu.tv_*.ipk
+            webos-app/dist/LuXuBuTV.ipk
+            webos-app/dist/*.sha256
+          if-no-files-found: error

@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=1920, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>LuXuBu TV · LG webOS</title>
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <div id="app">
+    <!-- SPLASH / LOADING -->
+    <div id="screen-splash" class="screen active">
+      <div class="splash-box">
+        <img src="largeIcon.png" alt="LuXuBu TV" class="splash-icon">
+        <h1 class="splash-title">LuXuBu <span>TV</span></h1>
+        <div class="spinner"></div>
+        <p id="splash-msg" class="muted">Đang kết nối máy chủ LuXuBu TV...</p>
+      </div>
+    </div>
+
+    <!-- HOME SCREEN -->
+    <div id="screen-home" class="screen">
+      <header class="home-header">
+        <div class="brand-lockup">
+          <img src="icon.png" alt="" class="brand-icon">
+          <div>
+            <div class="brand-name">LUXUBU <span class="brand-tv">TV</span></div>
+            <div id="home-subtitle" class="brand-sub">LG Smart TV (webOS)</div>
+          </div>
+        </div>
+        <div class="home-right">
+          <div class="status-pill">
+            <span id="server-dot" class="dot"></span>
+            <span id="tier-label">Miễn phí</span>
+          </div>
+          <div id="clock-box" class="clock-box"></div>
+          <button id="btn-home-refresh" class="icon-btn focusable" data-zone="home-top" title="Tải lại">↻</button>
+          <button id="btn-home-settings" class="icon-btn focusable" data-zone="home-top" title="Cài đặt">⚙</button>
+        </div>
+      </header>
+      <div id="home-announcement" class="announcement hidden"></div>
+      <div id="home-grid" class="home-grid"></div>
+    </div>
+
+    <!-- CATALOG SCREEN -->
+    <div id="screen-catalog" class="screen">
+      <header class="cat-header">
+        <div class="cat-left-actions">
+          <button id="btn-cat-home" class="pill-btn focusable" data-zone="cat-top">← Trang chủ</button>
+          <button id="btn-cat-sports-refresh" class="pill-btn ctrl-primary focusable hidden" data-zone="cat-top">↻ Làm mới</button>
+        </div>
+        <div class="cat-title-wrap">
+          <img src="icon.png" alt="" class="cat-logo">
+          <h2 id="cat-title">RẠP PHIM</h2>
+        </div>
+        <div class="cat-actions">
+          <button id="btn-cat-search" class="pill-btn focusable" data-zone="cat-top">🔍 Tìm kiếm</button>
+          <button id="btn-cat-refresh" class="pill-btn focusable" data-zone="cat-top">↻ Làm mới</button>
+        </div>
+      </header>
+      <div class="cat-body">
+        <aside id="cat-sidebar" class="cat-sidebar"></aside>
+        <main class="cat-main">
+          <div id="cat-loading" class="center-msg hidden">
+            <div class="spinner"></div>
+            <p id="cat-loading-text">Đang tải danh sách...</p>
+          </div>
+          <div id="cat-grid" class="cat-grid"></div>
+        </main>
+      </div>
+    </div>
+
+    <!-- PLAYER SCREEN -->
+    <div id="screen-player" class="screen player-screen">
+      <video id="video-el" class="scale-fit" playsinline></video>
+      <iframe id="yt-iframe" class="yt-iframe scale-fit hidden" tabindex="-1" frameborder="0" allow="autoplay; encrypted-media; fullscreen" allowfullscreen></iframe>
+      <div id="player-tap-layer" class="player-tap-layer"></div>
+
+      <div id="player-seek-flash" class="seek-flash hidden"></div>
+
+      <div id="player-buffering" class="player-center hidden">
+        <div class="spinner"></div>
+        <p id="player-status-text">Đang kết nối luồng phát...</p>
+      </div>
+
+      <div id="player-error" class="player-error hidden">
+        <p id="player-error-text">Không phát được luồng này.</p>
+        <div class="dialog-actions">
+          <button id="btn-player-retry" class="pill-btn focusable" data-zone="player-err">↻ Thử lại</button>
+          <button id="btn-player-switch-eng" class="pill-btn focusable" data-zone="player-err">Đổi trình phát (LG Native/HLS)</button>
+          <button id="btn-player-err-back" class="pill-btn focusable" data-zone="player-err">← Quay lại</button>
+        </div>
+      </div>
+
+      <div id="player-osd" class="player-osd">
+        <div class="osd-top">
+          <button id="btn-p-back" class="icon-btn focusable" data-zone="osd-top">←</button>
+          <div class="osd-meta">
+            <div class="osd-title-row">
+              <div id="p-title" class="osd-title">Tiêu đề</div>
+              <span id="p-live-badge" class="live-badge hidden">● TRỰC TIẾP</span>
+            </div>
+            <div id="p-sub" class="osd-sub">Danh mục</div>
+          </div>
+          <div class="osd-top-right">
+            <span id="p-engine-badge" class="engine-badge">HLS</span>
+            <button id="btn-p-reload" class="icon-btn focusable" data-zone="osd-top" title="Tải lại">↻</button>
+            <button id="btn-p-fav" class="pill-btn focusable" data-zone="osd-top">☆ Yêu thích</button>
+            <button id="btn-p-list" class="pill-btn focusable" data-zone="osd-top">☰ Danh sách</button>
+          </div>
+        </div>
+
+        <div id="p-center-controls" class="osd-center">
+          <div class="osd-center-row">
+            <button id="btn-p-prev" class="center-btn focusable" data-zone="osd-center" title="Trước"><span class="cb-ico">⏮</span><span class="cb-lbl">Trước</span></button>
+            <button id="btn-p-rw" class="center-btn focusable" data-zone="osd-center" title="Tua lùi 10 giây"><span class="cb-ico">↺</span><span class="cb-lbl">10s</span></button>
+            <button id="btn-p-play" class="center-btn center-btn-play focusable" data-zone="osd-center" title="Phát / Tạm dừng"><span class="cb-ico">⏸</span></button>
+            <button id="btn-p-ff" class="center-btn focusable" data-zone="osd-center" title="Tua tới 10 giây"><span class="cb-ico">↻</span><span class="cb-lbl">10s</span></button>
+            <button id="btn-p-next" class="center-btn focusable" data-zone="osd-center" title="Sau"><span class="cb-ico">⏭</span><span class="cb-lbl">Sau</span></button>
+          </div>
+        </div>
+
+        <div class="osd-bottom">
+          <div id="p-seek-row" class="seek-row">
+            <span id="p-time-cur" class="time-lbl">00:00</span>
+            <div id="p-seek-track" class="seek-track focusable" data-zone="osd-seek" tabindex="0">
+              <div id="p-seek-fill" class="seek-fill"></div>
+            </div>
+            <span id="p-time-dur" class="time-lbl">00:00</span>
+          </div>
+          <div class="osd-controls">
+            <button id="btn-p-quality" class="ctrl-btn focusable" data-zone="osd-ctrl">HD Auto</button>
+            <button id="btn-p-sub" class="ctrl-btn focusable" data-zone="osd-ctrl">CC Phụ đề</button>
+            <button id="btn-p-audio" class="ctrl-btn focusable" data-zone="osd-ctrl">🔊 Âm thanh</button>
+            <button id="btn-p-speed" class="ctrl-btn focusable" data-zone="osd-ctrl">⏱ 1×</button>
+            <button id="btn-p-aspect" class="ctrl-btn focusable" data-zone="osd-ctrl">⛶ Vừa</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- MODAL OVERLAY -->
+    <div id="modal-backdrop" class="modal-backdrop hidden">
+      <div id="modal-box" class="modal-box"></div>
+    </div>
+
+    <!-- TOAST -->
+    <div id="toast" class="toast hidden"></div>
+  </div>
+
+  <script>
+    // LG webOS 3.0+ (Chromium 38/53+) runtime polyfills required before hls.js & app.js
+    (function(){
+      if(typeof globalThis==='undefined'){window.globalThis=window;}
+      if(!String.prototype.padStart){String.prototype.padStart=function(len,pad){var s=String(this);pad=String(pad||' ');while(s.length<len)s=pad+s;return s.slice(-Math.max(len,String(this).length));};}
+      if(!String.prototype.padEnd){String.prototype.padEnd=function(len,pad){var s=String(this);pad=String(pad||' ');while(s.length<len)s+=pad;return s.slice(0,Math.max(len,String(this).length));};}
+      if(!Object.values){Object.values=function(o){return Object.keys(o).map(function(k){return o[k];});};}
+      if(!Object.entries){Object.entries=function(o){return Object.keys(o).map(function(k){return[k,o[k]];});};}
+      if(!Array.prototype.includes){Array.prototype.includes=function(x){return this.indexOf(x)>=0;};}
+      if(!Array.prototype.find){Array.prototype.find=function(fn,thisArg){for(var i=0;i<this.length;i++){if(fn.call(thisArg,this[i],i,this))return this[i];}return undefined;};}
+      if(!Array.prototype.findIndex){Array.prototype.findIndex=function(fn,thisArg){for(var i=0;i<this.length;i++){if(fn.call(thisArg,this[i],i,this))return i;}return -1;};}
+      if(typeof Promise!=='undefined'&&!Promise.prototype.finally){Promise.prototype.finally=function(cb){var P=this.constructor;return this.then(function(v){return P.resolve(cb()).then(function(){return v;});},function(r){return P.resolve(cb()).then(function(){throw r;});});};}
+    })();
+  </script>
+  <script src="vendor/hls.min.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,15 @@
+{
+  "id": "com.luxubu.tv",
+  "version": "1.0.0",
+  "vendor": "LUXUBU",
+  "type": "web",
+  "main": "index.html",
+  "title": "LUXUBU TV",
+  "icon": "icon.png",
+  "largeIcon": "largeIcon.png",
+  "resolution": "1920x1080",
+  "disableBackHistoryAPI": true,
+  "handlesRelaunch": true,
+  "bgColor": "#0b141c",
+  "iconColor": "#101b24"
+}
