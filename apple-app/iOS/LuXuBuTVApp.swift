@@ -66,9 +66,10 @@ struct RootContainerView: View {
         }
         .sheet(isPresented: $appState.showUpdateSheet) {
             if let upd = appState.pendingUpdate {
-                UpdateSheetView(update: upd) {
+                UpdateSheetView(update: upd, isRequired: appState.updateRequired) {
                     appState.dismissUpdateForSession()
                 }
+                .interactiveDismissDisabled(appState.updateRequired)
             }
         }
     }

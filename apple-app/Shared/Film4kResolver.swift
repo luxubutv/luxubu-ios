@@ -9,7 +9,9 @@ public actor Film4kResolver {
     public static let browserUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
 
     private let pagesPerGroup = 4
-    private let maxItemsPerGroup = 96
+    private let maxItemsPerGroup = 100
+    private let maxCustomItemsPerGroup = 300
+    private let maxPagesPerGroup = 13
     private let playlistTtlSec: TimeInterval = 900
     private let watchTtlSec: TimeInterval = 1800
 
@@ -36,6 +38,49 @@ public actor Film4kResolver {
     private var watchCache: [String: WatchCacheEntry] = [:]
 
     private let session: URLSession
+    private let probeSession: URLSession
+
+    // Precompiled static regexes (avoid per-line NSRegularExpression allocations)
+    private static let resAttrRe = try! NSRegularExpression(pattern: #"RESOLUTION=(\d+)x(\d+)"#, options: .caseInsensitive)
+    private static let bwAttrRe = try! NSRegularExpression(pattern: #"(?:^|,)BANDWIDTH=(\d+)"#, options: .caseInsensitive)
+    private static let nameAttrRe = try! NSRegularExpression(pattern: #"NAME="([^"]*)""#)
+    private static let brandFilm4kRe = try! NSRegularExpression(
+        pattern: #"(?:\s*[\-–—|·/:•]\s*|\s*[\[\(]\s*)?(?:https?://)?(?:www\.)?film4k\.[a-z0-9.-]+(?:\s*[\]\)])?"#,
+        options: .caseInsensitive
+    )
+    private static let uriAttrRe = try! NSRegularExpression(pattern: #"URI="([^"]+)""#)
+    private static let groupIdAttrRe = try! NSRegularExpression(pattern: #"GROUP-ID="([^"]+)""#, options: .caseInsensitive)
+    private static let defaultAttrRe = try! NSRegularExpression(pattern: #"\bDEFAULT=(?:YES|NO)\b"#, options: .caseInsensitive)
+    private static let autoselectAttrRe = try! NSRegularExpression(pattern: #"\bAUTOSELECT=(?:YES|NO)\b"#, options: .caseInsensitive)
+    private static let extinfDurRe = try! NSRegularExpression(pattern: #"^#EXTINF:\s*([0-9]+(?:\.[0-9]+)?)"#, options: .caseInsensitive)
+
+    private static let seg0HealthyMinBytes: Int64 = 256
+    private static let maxVideoGapSkipMs: Int64 = 90_000
+    private static let brokenStubRatioThreshold: Double = 0.15
+    private static let brokenStubsInWindowThreshold: Int = 2
+    private static let brokenSourceWindowMs: Int64 = 5 * 60 * 1000
+
+    private final class VideoSegmentTimeline {
+        let playlistUrl: String
+        let startMs: [Int64]
+        let endMs: [Int64]
+        let urlToIndex: [String: Int]
+        var dead: [Bool]
+        var deadCount: Int = 0
+        var stubEventTimesMs: [Int64] = []
+
+        init(playlistUrl: String, startMs: [Int64], endMs: [Int64], urlToIndex: [String: Int]) {
+            self.playlistUrl = playlistUrl
+            self.startMs = startMs
+            self.endMs = endMs
+            self.urlToIndex = urlToIndex
+            self.dead = Array(repeating: false, count: startMs.count)
+        }
+    }
+
+    private static let timelineLock = NSLock()
+    private static var activeVideoTimeline: VideoSegmentTimeline? = nil
+    private static var recentStubUrls: [String: Int64] = [:]
 
     private init() {
         let cfg = URLSessionConfiguration.default
@@ -43,6 +88,205 @@ public actor Film4kResolver {
         cfg.timeoutIntervalForResource = 28
         cfg.httpMaximumConnectionsPerHost = 6
         self.session = URLSession(configuration: cfg)
+
+        let pCfg = URLSessionConfiguration.ephemeral
+        pCfg.timeoutIntervalForRequest = 0.9
+        pCfg.timeoutIntervalForResource = 1.6
+        pCfg.httpMaximumConnectionsPerHost = 8
+        pCfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        self.probeSession = URLSession(configuration: pCfg)
+    }
+
+    public func invalidatePlaylistCache() {
+        cachedM3u = nil
+        cachedOrigin = ""
+        cachedGroupSig = ""
+        cachedM3uAt = .distantPast
+        watchCache.removeAll(keepingCapacity: false)
+    }
+
+    // MARK: - VideoSegmentTimeline & 67B Stub Tracking (Android v1.0.15 Parity)
+
+    public static func extractFallbackSearchQuery(_ rawTitle: String) -> String {
+        SubtitleSanitizer.extractFallbackSearchQuery(rawTitle)
+    }
+
+    public static func clearVideoTimeline() {
+        timelineLock.lock()
+        activeVideoTimeline = nil
+        timelineLock.unlock()
+    }
+
+    private static func normalizeSegmentKey(_ raw: String) -> String {
+        guard let u = URL(string: raw), let host = u.host?.lowercased() else { return "" }
+        let path = u.path
+        guard !path.isEmpty else { return "" }
+        return "\(host)\(path)"
+    }
+
+    private static func lookupSegmentIndexLocked(_ tl: VideoSegmentTimeline, url: String) -> Int? {
+        if let idx = tl.urlToIndex[url] { return idx }
+        let norm = normalizeSegmentKey(url)
+        if !norm.isEmpty, let idx = tl.urlToIndex[norm] { return idx }
+        return nil
+    }
+
+    /// Registers an active Film4k video segment playlist so confirmed 67B PNG stubs map to exact timestamps.
+    public static func registerVideoTimeline(playlistUrl: String, manifestText: String) {
+        let lowerUrl = playlistUrl.lowercased()
+        // Skip audio-only playlists (e.g. a0.m3u8, /audio/)
+        if lowerUrl.contains("/audio") || lowerUrl.contains("/a0.") || lowerUrl.contains("/a1.") || lowerUrl.contains("type=audio") {
+            return
+        }
+        guard manifestText.contains("#EXTINF:"), !manifestText.contains("#EXT-X-STREAM-INF:"),
+              let base = URL(string: playlistUrl) else { return }
+
+        let lines = manifestText.replacingOccurrences(of: "\r\n", with: "\n")
+            .split(separator: "\n", omittingEmptySubsequences: false)
+        var starts: [Int64] = []
+        var ends: [Int64] = []
+        var urlMap: [String: Int] = [:]
+        var cumSec: Double = 0
+        var pendingDur: Double = -1
+
+        for rawLine in lines {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty { continue }
+            if line.hasPrefix("#") {
+                if line.uppercased().hasPrefix("#EXTINF:") {
+                    let ns = line as NSString
+                    if let m = extinfDurRe.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)),
+                       m.numberOfRanges >= 2,
+                       let d = Double(ns.substring(with: m.range(at: 1))), d > 0 {
+                        pendingDur = d
+                    }
+                }
+                continue
+            }
+            if pendingDur > 0 {
+                let abs = URL(string: line, relativeTo: base)?.absoluteString ?? line
+                let idx = starts.count
+                let sMs = Int64((cumSec * 1000.0).rounded())
+                cumSec += pendingDur
+                let eMs = Int64((cumSec * 1000.0).rounded())
+                starts.append(sMs)
+                ends.append(eMs)
+                urlMap[abs] = idx
+                let norm = normalizeSegmentKey(abs)
+                if !norm.isEmpty && urlMap[norm] == nil {
+                    urlMap[norm] = idx
+                }
+                pendingDur = -1
+            }
+        }
+        guard !starts.isEmpty else { return }
+
+        let tl = VideoSegmentTimeline(playlistUrl: playlistUrl, startMs: starts, endMs: ends, urlToIndex: urlMap)
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+        let cutoff = nowMs - 60_000
+        timelineLock.lock()
+        for (u, ts) in recentStubUrls where ts >= cutoff {
+            if let idx = lookupSegmentIndexLocked(tl, url: u), idx >= 0 && idx < tl.dead.count {
+                if !tl.dead[idx] {
+                    tl.dead[idx] = true
+                    tl.deadCount += 1
+                    tl.stubEventTimesMs.append(ts)
+                }
+            }
+        }
+        tl.stubEventTimesMs.sort()
+        activeVideoTimeline = tl
+        timelineLock.unlock()
+    }
+
+    public static func recordPngStubSegment(url: String, stubBytes: Int) {
+        let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+        timelineLock.lock()
+        defer { timelineLock.unlock() }
+        if recentStubUrls.count > 256 {
+            let cutoff = nowMs - 120_000
+            recentStubUrls = recentStubUrls.filter { $0.value >= cutoff }
+        }
+        recentStubUrls[trimmed] = nowMs
+        let norm = normalizeSegmentKey(trimmed)
+        if !norm.isEmpty { recentStubUrls[norm] = nowMs }
+        if let tl = activeVideoTimeline,
+           let idx = lookupSegmentIndexLocked(tl, url: trimmed),
+           idx >= 0 && idx < tl.dead.count,
+           !tl.dead[idx] {
+            tl.dead[idx] = true
+            tl.deadCount += 1
+            tl.stubEventTimesMs.append(nowMs)
+        }
+    }
+
+    public static func findSkipTargetForVideoGap(posMs: Int64, durationMs: Int64) -> (targetMs: Int64, gapMs: Int64, segCount: Int)? {
+        guard posMs >= 0 else { return nil }
+        timelineLock.lock()
+        defer { timelineLock.unlock() }
+        guard let tl = activeVideoTimeline, !tl.startMs.isEmpty else { return nil }
+        let n = tl.startMs.count
+        var hit = -1
+        for i in 0..<n {
+            guard tl.dead[i] else { continue }
+            let s = tl.startMs[i]
+            let e = tl.endMs[i]
+            let lead = (i == 0) ? 0 : max(0, s - 400)
+            if posMs >= lead && posMs < e - 1_200 {
+                hit = i
+                break
+            }
+        }
+        guard hit >= 0 else { return nil }
+        var endIdx = hit
+        let baseStart = tl.startMs[hit]
+        while endIdx + 1 < n && tl.dead[endIdx + 1] && (tl.endMs[endIdx + 1] - baseStart) <= maxVideoGapSkipMs {
+            endIdx += 1
+        }
+        let targetMs = tl.endMs[endIdx] + 180
+        if durationMs > 0 && targetMs >= durationMs - 1_000 { return nil }
+        let totalGapMs = max(1_000, tl.endMs[endIdx] - baseStart)
+        return (targetMs, totalGapMs, endIdx - hit + 1)
+    }
+
+    public static func findNextSegmentBoundaryMs(posMs: Int64, durationMs: Int64) -> Int64 {
+        guard posMs >= 0 else { return -1 }
+        timelineLock.lock()
+        defer { timelineLock.unlock() }
+        guard let tl = activeVideoTimeline, !tl.startMs.isEmpty else { return -1 }
+        for i in 0..<tl.startMs.count {
+            if posMs >= tl.startMs[i] && posMs < tl.endMs[i] {
+                let nextMs = tl.endMs[i] + 180
+                if nextMs - posMs > 25_000 { return -1 }
+                if durationMs > 0 && nextMs >= durationMs - 1_500 { return -1 }
+                return nextMs
+            }
+        }
+        return -1
+    }
+
+    public static func isActiveFilm4kStream() -> Bool {
+        timelineLock.lock()
+        defer { timelineLock.unlock() }
+        return activeVideoTimeline != nil
+    }
+
+    /// True when confirmed 67B stub ratio > 15% of total segments OR > 2 stubs occurred within 5 minutes.
+    public static func isActiveSourceSeverelyBroken() -> Bool {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+        timelineLock.lock()
+        defer { timelineLock.unlock() }
+        guard let tl = activeVideoTimeline, !tl.dead.isEmpty else { return false }
+        let cutoff = nowMs - brokenSourceWindowMs
+        var recent = 0
+        for ts in tl.stubEventTimesMs.reversed() {
+            if ts >= cutoff { recent += 1 } else { break }
+        }
+        if recent > brokenStubsInWindowThreshold { return true }
+        let ratio = Double(tl.deadCount) / Double(tl.dead.count)
+        return ratio > brokenStubRatioThreshold
     }
 
     public static func normalizeOrigin(_ raw: String) -> String {
@@ -54,6 +298,7 @@ public actor Film4kResolver {
     public func buildFullPlaylistM3u(
         origin: String,
         customGroupNames: [String: String],
+        customDisplayLimits: [String: Int] = [:],
         backendHost: String,
         forceFresh: Bool
     ) async throws -> String {
@@ -64,7 +309,13 @@ public actor Film4kResolver {
             }
             return g.defaultLabel
         }
-        let sig = labels.joined(separator: "|")
+        let caps = groups.map { g -> Int in
+            if let lim = customDisplayLimits[g.key], lim >= 1 {
+                return min(lim, maxCustomItemsPerGroup)
+            }
+            return maxItemsPerGroup
+        }
+        let sig = zip(labels, caps).map { "\($0)=\($1)" }.joined(separator: "|")
 
         if !forceFresh,
            let cached = cachedM3u,
@@ -81,8 +332,9 @@ public actor Film4kResolver {
             for idx in 0..<groups.count {
                 let apiPath = groups[idx].apiPath
                 let label = labels[idx]
+                let cap = caps[idx]
                 group.addTask {
-                    let chunk = (try? await self.fetchGroupM3u(baseOrigin: baseOrigin, label: label, apiPath: apiPath, backendHost: host)) ?? ""
+                    let chunk = (try? await self.fetchGroupM3u(baseOrigin: baseOrigin, label: label, apiPath: apiPath, backendHost: host, maxItems: cap)) ?? ""
                     return (idx, chunk)
                 }
             }
@@ -113,12 +365,14 @@ public actor Film4kResolver {
         return m3u
     }
 
-    private func fetchGroupM3u(baseOrigin: String, label: String, apiPath: String, backendHost: String) async throws -> String {
+    private func fetchGroupM3u(baseOrigin: String, label: String, apiPath: String, backendHost: String, maxItems: Int) async throws -> String {
+        let cap = maxItems >= 1 ? min(maxItems, maxCustomItemsPerGroup) : maxItemsPerGroup
+        let pagesNeeded = max(1, min(maxPagesPerGroup, (cap + 23) / 24))
         let sep = apiPath.contains("?") ? "&page=" : "?page="
-        var bodies = Array<String?>(repeating: nil, count: pagesPerGroup)
+        var bodies = Array<String?>(repeating: nil, count: pagesNeeded)
 
         await withTaskGroup(of: (Int, String?).self) { group in
-            for p in 0..<pagesPerGroup {
+            for p in 0..<pagesNeeded {
                 let urlStr = "\(baseOrigin)\(apiPath)\(sep)\(p + 1)"
                 group.addTask {
                     let text = try? await self.fetchText(urlString: urlStr, baseOrigin: baseOrigin)
@@ -132,7 +386,7 @@ public actor Film4kResolver {
 
         var out = ""
         var seen = Set<String>()
-        for p in 0..<pagesPerGroup {
+        for p in 0..<pagesNeeded where seen.count < cap {
             guard let body = bodies[p],
                   let data = body.data(using: .utf8),
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -140,7 +394,7 @@ public actor Film4kResolver {
                 break
             }
             var added = 0
-            for item in list where seen.count < maxItemsPerGroup {
+            for item in list where seen.count < cap {
                 let slug = ((item["slug"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !slug.isEmpty, Self.isValidSlug(slug), seen.insert(slug).inserted else { continue }
                 let title = Self.cleanAttr(Self.extractTitle(item, fallback: slug))
@@ -159,7 +413,7 @@ public actor Film4kResolver {
                 added += 1
             }
             let hasMore = (obj["more"] as? Bool) ?? false
-            if added == 0 || !hasMore || seen.count >= maxItemsPerGroup { break }
+            if added == 0 || !hasMore || seen.count >= cap { break }
         }
         return out
     }
@@ -325,7 +579,242 @@ public actor Film4kResolver {
         }
         let finalUrl = resp.url?.absoluteString ?? rawUrl
         let filtered = Self.filterMasterM3u8(body, baseUrl: finalUrl)
-        return (filtered, finalUrl)
+        let audioSafe = await sanitizeMasterAudioByMapHealth(filtered, refererOrigin: baseOrigin)
+        let healthy = await reorderMasterBySeg0Health(audioSafe, refererOrigin: baseOrigin)
+        return (healthy, finalUrl)
+    }
+
+    // MARK: - Master Audio Map & Variant Seg#0 Health Pre-Probes (Android v1.0.15 Parity)
+
+    private func probePlaylistMapOrSeg0Size(playlistUrl: String, refererOrigin: String) async -> Int64 {
+        guard let url = URL(string: playlistUrl) else { return -1 }
+        var req = URLRequest(url: url)
+        req.setValue(Self.browserUA, forHTTPHeaderField: "User-Agent")
+        req.setValue("\(refererOrigin)/", forHTTPHeaderField: "Referer")
+        req.setValue(refererOrigin, forHTTPHeaderField: "Origin")
+        req.timeoutInterval = 0.85
+
+        guard let (data, resp) = try? await probeSession.data(for: req),
+              let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              let text = String(data: data, encoding: .utf8),
+              let base = resp.url ?? URL(string: playlistUrl) else {
+            return -1
+        }
+        if let mapUrl = Self.extractMapUrl(from: text, base: base) {
+            let mapLen = await headContentLength(urlString: mapUrl, refererOrigin: refererOrigin)
+            if mapLen >= 0 && mapLen <= Self.seg0HealthyMinBytes {
+                return mapLen
+            }
+        }
+        guard let seg0Url = Self.extractFirstSegmentUrl(from: text, base: base) else { return -1 }
+        return await headContentLength(urlString: seg0Url, refererOrigin: refererOrigin)
+    }
+
+    private func headContentLength(urlString: String, refererOrigin: String) async -> Int64 {
+        guard let url = URL(string: urlString) else { return -1 }
+        var req = URLRequest(url: url)
+        req.httpMethod = "HEAD"
+        req.setValue(Self.browserUA, forHTTPHeaderField: "User-Agent")
+        req.setValue("\(refererOrigin)/", forHTTPHeaderField: "Referer")
+        req.setValue(refererOrigin, forHTTPHeaderField: "Origin")
+        req.timeoutInterval = 0.45
+
+        guard let (_, resp) = try? await probeSession.data(for: req),
+              let http = resp as? HTTPURLResponse else {
+            return -1
+        }
+        if !(200..<300).contains(http.statusCode) { return -1 }
+        if let cl = http.value(forHTTPHeaderField: "Content-Length"),
+           let parsed = Int64(cl.trimmingCharacters(in: .whitespaces)) {
+            return parsed
+        }
+        return http.expectedContentLength >= 0 ? http.expectedContentLength : -1
+    }
+
+    private static func extractMapUrl(from playlist: String, base: URL) -> String? {
+        for raw in playlist.replacingOccurrences(of: "\r\n", with: "\n").split(separator: "\n") {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.uppercased().hasPrefix("#EXT-X-MAP:") {
+                let ns = line as NSString
+                if let m = uriAttrRe.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)),
+                   m.numberOfRanges >= 2 {
+                    let uri = ns.substring(with: m.range(at: 1))
+                    return URL(string: uri, relativeTo: base)?.absoluteString ?? uri
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func extractFirstSegmentUrl(from playlist: String, base: URL) -> String? {
+        var sawExtinf = false
+        for raw in playlist.replacingOccurrences(of: "\r\n", with: "\n").split(separator: "\n") {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty { continue }
+            if line.hasPrefix("#") {
+                if line.uppercased().hasPrefix("#EXTINF:") { sawExtinf = true }
+                continue
+            }
+            if sawExtinf {
+                return URL(string: line, relativeTo: base)?.absoluteString ?? line
+            }
+        }
+        return nil
+    }
+
+    /// Drops dead `#EXT-X-MAP` (67B PNG stub) audio tracks when a healthy sibling track exists in the same GROUP-ID.
+    private func sanitizeMasterAudioByMapHealth(_ filteredMaster: String, refererOrigin: String) async -> String {
+        guard filteredMaster.contains("TYPE=AUDIO") else { return filteredMaster }
+        let lines = filteredMaster.replacingOccurrences(of: "\r\n", with: "\n")
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map { String($0) }
+
+        var groupOrder: [String] = []
+        var groupIndices: [String: [Int]] = [:]
+        for (i, line) in lines.enumerated() {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            guard Self.isAudioMedia(t) else { continue }
+            let ns = t as NSString
+            let fullRange = NSRange(location: 0, length: ns.length)
+            guard let gm = Self.groupIdAttrRe.firstMatch(in: t, range: fullRange), gm.numberOfRanges >= 2,
+                  Self.uriAttrRe.firstMatch(in: t, range: fullRange) != nil else { continue }
+            let gid = ns.substring(with: gm.range(at: 1))
+            if groupIndices[gid] == nil { groupOrder.append(gid) }
+            groupIndices[gid, default: []].append(i)
+        }
+
+        var dropLines = Set<Int>()
+        var promoteLines = Set<Int>()
+
+        for gid in groupOrder {
+            guard let idxs = groupIndices[gid], idxs.count >= 2 else { continue }
+            var defPos = 0
+            for (k, lineIdx) in idxs.enumerated() {
+                if lines[lineIdx].uppercased().contains("DEFAULT=YES") {
+                    defPos = k
+                    break
+                }
+            }
+            let defLineIdx = idxs[defPos]
+            let defLine = lines[defLineIdx]
+            let defNs = defLine as NSString
+            guard let um0 = Self.uriAttrRe.firstMatch(in: defLine, range: NSRange(location: 0, length: defNs.length)),
+                  um0.numberOfRanges >= 2 else { continue }
+            let defUri = defNs.substring(with: um0.range(at: 1))
+            let defSize = await probePlaylistMapOrSeg0Size(playlistUrl: defUri, refererOrigin: refererOrigin)
+            if defSize < 0 || defSize > Self.seg0HealthyMinBytes {
+                continue
+            }
+
+            var healthyLineIdx: Int? = nil
+            var deadInGroup: [Int] = [defLineIdx]
+            for (k, lineIdx) in idxs.enumerated() where k != defPos {
+                let ln = lines[lineIdx]
+                let ns = ln as NSString
+                guard let um = Self.uriAttrRe.firstMatch(in: ln, range: NSRange(location: 0, length: ns.length)),
+                      um.numberOfRanges >= 2 else { continue }
+                let uri = ns.substring(with: um.range(at: 1))
+                let sz = await probePlaylistMapOrSeg0Size(playlistUrl: uri, refererOrigin: refererOrigin)
+                if sz > Self.seg0HealthyMinBytes {
+                    if healthyLineIdx == nil { healthyLineIdx = lineIdx }
+                } else if sz >= 0 {
+                    deadInGroup.append(lineIdx)
+                }
+            }
+            if let healthy = healthyLineIdx {
+                for d in deadInGroup { dropLines.insert(d) }
+                promoteLines.insert(healthy)
+            }
+        }
+
+        guard !dropLines.isEmpty || !promoteLines.isEmpty else { return filteredMaster }
+        var out: [String] = []
+        out.reserveCapacity(lines.count)
+        for (i, origLine) in lines.enumerated() {
+            if dropLines.contains(i) { continue }
+            var ln = origLine
+            if promoteLines.contains(i) {
+                ln = Self.setHlsBoolAttr(ln, key: "DEFAULT", value: "YES")
+                ln = Self.setHlsBoolAttr(ln, key: "AUTOSELECT", value: "YES")
+            }
+            out.append(ln)
+        }
+        return out.joined(separator: "\n") + "\n"
+    }
+
+    /// Parallel fast HEAD pre-probe (~350-450ms) on #EXT-X-MAP + seg#0 of each resolution variant,
+    /// placing verified healthy variants (>256B) ahead of dead 67B stub variants.
+    private func reorderMasterBySeg0Health(_ filteredMaster: String, refererOrigin: String) async -> String {
+        guard filteredMaster.contains("#EXT-X-STREAM-INF:") else { return filteredMaster }
+        let lines = filteredMaster.replacingOccurrences(of: "\r\n", with: "\n")
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map { String($0) }
+
+        var headerLines: [String] = []
+        var trailingLines: [String] = []
+        var variants: [(origIndex: Int, block: [String], uri: String, seg0Bytes: Int64)] = []
+        var seenVariant = false
+        var i = 0
+        while i < lines.count {
+            let trimmed = lines[i].trimmingCharacters(in: .whitespaces)
+            if trimmed.uppercased().hasPrefix("#EXT-X-STREAM-INF:") {
+                seenVariant = true
+                var block: [String] = [lines[i]]
+                i += 1
+                var uri = ""
+                while i < lines.count {
+                    let t2 = lines[i].trimmingCharacters(in: .whitespaces)
+                    block.append(lines[i])
+                    i += 1
+                    if !t2.isEmpty && !t2.hasPrefix("#") {
+                        uri = t2
+                        break
+                    }
+                }
+                variants.append((variants.count, block, uri, -1))
+            } else {
+                if !seenVariant { headerLines.append(lines[i]) }
+                else { trailingLines.append(lines[i]) }
+                i += 1
+            }
+        }
+        guard variants.count >= 2 else { return filteredMaster }
+
+        let probeCount = min(variants.count, 6)
+        await withTaskGroup(of: (Int, Int64).self) { group in
+            for idx in 0..<probeCount {
+                let uri = variants[idx].uri
+                group.addTask {
+                    guard !uri.isEmpty else { return (idx, -1) }
+                    let sz = await self.probePlaylistMapOrSeg0Size(playlistUrl: uri, refererOrigin: refererOrigin)
+                    return (idx, sz)
+                }
+            }
+            for await (idx, sz) in group {
+                variants[idx].seg0Bytes = sz
+            }
+        }
+
+        func tier(_ bytes: Int64) -> Int {
+            if bytes > Self.seg0HealthyMinBytes { return 0 } // confirmed healthy
+            if bytes < 0 { return 1 } // unknown / timed out
+            return 2 // confirmed <= 256B dead stub
+        }
+
+        let firstTier = tier(variants[0].seg0Bytes)
+        let anyDiffer = variants.dropFirst().contains { tier($0.seg0Bytes) != firstTier }
+        guard anyDiffer else { return filteredMaster }
+
+        variants.sort { a, b in
+            let ta = tier(a.seg0Bytes), tb = tier(b.seg0Bytes)
+            if ta != tb { return ta < tb }
+            return a.origIndex < b.origIndex
+        }
+
+        var out = headerLines
+        for v in variants { out.append(contentsOf: v.block) }
+        out.append(contentsOf: trailingLines)
+        return out.joined(separator: "\n") + "\n"
     }
 
     public static func filterMasterM3u8(_ text: String, baseUrl: String) -> String {
@@ -372,18 +861,16 @@ public actor Film4kResolver {
                     let isDolby = lowInf.contains("ec-3") || lowInf.contains("ac-3") || lowInf.contains("aud-ec3") || lowInf.contains("aud-ac3")
                     let isAvc = lowInf.contains("avc1")
                     var minDim = 0
-                    if let resRange = infLine.range(of: #"RESOLUTION=(\d+)x(\d+)"#, options: [.regularExpression, .caseInsensitive]) {
-                        let digits = String(infLine[resRange]).replacingOccurrences(of: "RESOLUTION=", with: "", options: .caseInsensitive)
-                        let parts = digits.split(separator: "x")
-                        if parts.count == 2, let w = Int(parts[0]), let h = Int(parts[1]) {
-                            minDim = min(w, h)
-                        }
+                    let infNs = infLine as NSString
+                    let infRange = NSRange(location: 0, length: infNs.length)
+                    if let m = resAttrRe.firstMatch(in: infLine, range: infRange), m.numberOfRanges >= 3,
+                       let w = Int(infNs.substring(with: m.range(at: 1))),
+                       let h = Int(infNs.substring(with: m.range(at: 2))) {
+                        minDim = min(w, h)
                     }
                     var bw = 0
-                    if let bwRange = infLine.range(of: #"(?:^|,)BANDWIDTH=(\d+)"#, options: [.regularExpression, .caseInsensitive]) {
-                        let bwStr = String(infLine[bwRange]).replacingOccurrences(of: ",", with: "")
-                            .replacingOccurrences(of: "BANDWIDTH=", with: "", options: .caseInsensitive)
-                        bw = Int(bwStr) ?? 0
+                    if let m = bwAttrRe.firstMatch(in: infLine, range: infRange), m.numberOfRanges >= 2 {
+                        bw = Int(infNs.substring(with: m.range(at: 1))) ?? 0
                     }
                     variants.append((infLine, uriLine, isAvc, minDim, bw, isDolby))
                 }
@@ -460,17 +947,16 @@ public actor Film4kResolver {
     }
 
     public static func cleanBrandFromMediaName(_ line: String) -> String {
-        let pattern = #"NAME="([^"]*)""#
-        guard let re = try? NSRegularExpression(pattern: pattern) else { return line }
         let ns = line as NSString
-        guard let m = re.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)) else { return line }
+        guard let m = nameAttrRe.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)) else { return line }
         let origName = ns.substring(with: m.range(at: 1))
         let isSub = isSubtitleMedia(line)
 
-        var cleaned = origName
-        if let brandRe = try? NSRegularExpression(pattern: #"(?:\s*[-–—|·/:•]\s*|\s*[\[\(]\s*)?(?:https?://)?(?:www\.)?film4k\.[a-z0-9.-]+(?:\s*[\]\)])?"#, options: .caseInsensitive) {
-            cleaned = brandRe.stringByReplacingMatches(in: cleaned, range: NSRange(location: 0, length: (cleaned as NSString).length), withTemplate: "")
-        }
+        var cleaned = brandFilm4kRe.stringByReplacingMatches(
+            in: origName,
+            range: NSRange(location: 0, length: (origName as NSString).length),
+            withTemplate: ""
+        )
         cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "-–—|·/:•")))
 
         if isSub && isVietnameseSubtitle(line) {
@@ -479,7 +965,7 @@ public actor Film4kResolver {
             cleaned = isSub ? "Phụ đề" : origName
         }
 
-        let range = Range(m.range(at: 0), in: line)!
+        guard let range = Range(m.range(at: 0), in: line) else { return line }
         var result = line
         result.replaceSubrange(range, with: "NAME=\"\(cleaned)\"")
         return result
@@ -523,8 +1009,12 @@ public actor Film4kResolver {
     }
 
     private static func setHlsBoolAttr(_ line: String, key: String, value: String) -> String {
-        let pattern = #"\b"# + key + #"=(?:YES|NO)\b"#
-        if let re = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) {
+        let upper = key.uppercased()
+        let re: NSRegularExpression?
+        if upper == "DEFAULT" { re = defaultAttrRe }
+        else if upper == "AUTOSELECT" { re = autoselectAttrRe }
+        else { re = try? NSRegularExpression(pattern: #"\b"# + key + #"=(?:YES|NO)\b"#, options: .caseInsensitive) }
+        if let re {
             let ns = line as NSString
             if re.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)) != nil {
                 return re.stringByReplacingMatches(in: line, range: NSRange(location: 0, length: ns.length), withTemplate: "\(key)=\(value)")
@@ -534,10 +1024,8 @@ public actor Film4kResolver {
     }
 
     private static func resolveUriAttributes(in line: String, base: URL) -> String {
-        let pattern = #"URI="([^"]+)""#
-        guard let re = try? NSRegularExpression(pattern: pattern) else { return line }
         let ns = line as NSString
-        let matches = re.matches(in: line, range: NSRange(location: 0, length: ns.length))
+        let matches = uriAttrRe.matches(in: line, range: NSRange(location: 0, length: ns.length))
         guard !matches.isEmpty else { return line }
         var result = line
         for m in matches.reversed() {

@@ -78,20 +78,25 @@ public actor YoutubeResolver {
         #endif
     }
 
+    private static let ytBaseIdRegexes: [NSRegularExpression] = [
+        try! NSRegularExpression(pattern: #"(?:youtube\.com/embed/|youtu\.be/|youtube\.com/shorts/|youtube\.com/live/)([A-Za-z0-9_-]{11})"#, options: .caseInsensitive),
+        try! NSRegularExpression(pattern: #"[?&]v=([A-Za-z0-9_-]{11})"#, options: .caseInsensitive),
+        try! NSRegularExpression(pattern: #"[?&]yt=([A-Za-z0-9_-]{11})"#, options: .caseInsensitive)
+    ]
+    private static let ytEventIdRegex = try! NSRegularExpression(pattern: #"[?&]event=([A-Za-z0-9_-]{11})"#, options: .caseInsensitive)
+    private static let codecsRegex = try! NSRegularExpression(pattern: #"codecs="([^"]+)""#, options: .caseInsensitive)
+    private static let visitorDataRegex = try! NSRegularExpression(pattern: #""(Cg[A-Za-z0-9_%-]{16,})""#)
+
     public static func extractVideoId(from rawUrl: String) -> String? {
-        var patterns = [
-            #"(?:youtube\.com/embed/|youtu\.be/|youtube\.com/shorts/|youtube\.com/live/)([A-Za-z0-9_-]{11})"#,
-            #"[?&]v=([A-Za-z0-9_-]{11})"#,
-            #"[?&]yt=([A-Za-z0-9_-]{11})"#
-        ]
-        if rawUrl.contains("highlight-youtube.html") || rawUrl.contains("provider=yt") {
-            patterns.append(#"[?&]event=([A-Za-z0-9_-]{11})"#)
-        }
         let ns = rawUrl as NSString
-        for pat in patterns {
-            if let re = try? NSRegularExpression(pattern: pat, options: .caseInsensitive),
-               let m = re.firstMatch(in: rawUrl, range: NSRange(location: 0, length: ns.length)),
-               m.numberOfRanges >= 2 {
+        let fullRange = NSRange(location: 0, length: ns.length)
+        for re in ytBaseIdRegexes {
+            if let m = re.firstMatch(in: rawUrl, range: fullRange), m.numberOfRanges >= 2 {
+                return ns.substring(with: m.range(at: 1))
+            }
+        }
+        if rawUrl.contains("highlight-youtube.html") || rawUrl.contains("provider=yt") {
+            if let m = ytEventIdRegex.firstMatch(in: rawUrl, range: fullRange), m.numberOfRanges >= 2 {
                 return ns.substring(with: m.range(at: 1))
             }
         }
@@ -118,15 +123,15 @@ public actor YoutubeResolver {
 
     public static func qualityOptions(fromYouTubeLevels levels: [String]) -> [StreamQualityOption] {
         let map: [String: (String, String, Int)] = [
-            "highres": ("4K+ (Gốc)", "4K+", 2160),
-            "hd2160": ("4K (2160p)", "4K", 2160),
-            "hd1440": ("2K (1440p)", "2K", 1440),
-            "hd1080": ("1080p Full HD", "1080p", 1080),
-            "hd720": ("720p HD", "720p", 720),
-            "large": ("480p SD", "480p", 480),
-            "medium": ("360p", "360p", 360),
-            "small": ("240p", "240p", 240),
-            "tiny": ("144p", "144p", 144)
+            "highres": ("UHD 4K", "UHD 4K", 2160),
+            "hd2160": ("UHD 4K", "UHD 4K", 2160),
+            "hd1440": ("QHD 2K", "QHD 2K", 1440),
+            "hd1080": ("FHD 1080p", "FHD 1080p", 1080),
+            "hd720": ("HD 720p", "HD 720p", 720),
+            "large": ("SD 480p", "SD 480p", 480),
+            "medium": ("SD 360p", "SD 360p", 360),
+            "small": ("SD 240p", "SD 240p", 240),
+            "tiny": ("SD 144p", "SD 144p", 144)
         ]
         var out: [StreamQualityOption] = [.auto]
         var seen = Set<String>()
@@ -147,11 +152,11 @@ public actor YoutubeResolver {
         }
         if out.count <= 2 {
             let defaults: [(String, String, String, Int)] = [
-                ("hd1080", "1080p Full HD", "1080p", 1080),
-                ("hd720", "720p HD", "720p", 720),
-                ("large", "480p SD", "480p", 480),
-                ("medium", "360p", "360p", 360),
-                ("small", "240p", "240p", 240)
+                ("hd1080", "FHD 1080p", "FHD 1080p", 1080),
+                ("hd720", "HD 720p", "HD 720p", 720),
+                ("large", "SD 480p", "SD 480p", 480),
+                ("medium", "SD 360p", "SD 360p", 360),
+                ("small", "SD 240p", "SD 240p", 240)
             ]
             for d in defaults where !seen.contains(d.0) {
                 seen.insert(d.0)
@@ -324,11 +329,8 @@ public actor YoutubeResolver {
     }
 
     private func extractCodecs(from mime: String) -> String {
-        guard let re = try? NSRegularExpression(pattern: #"codecs="([^"]+)""#, options: .caseInsensitive) else {
-            return ""
-        }
         let ns = mime as NSString
-        guard let m = re.firstMatch(in: mime, range: NSRange(location: 0, length: ns.length)), m.numberOfRanges >= 2 else {
+        guard let m = Self.codecsRegex.firstMatch(in: mime, range: NSRange(location: 0, length: ns.length)), m.numberOfRanges >= 2 else {
             return ""
         }
         return ns.substring(with: m.range(at: 1))
@@ -421,8 +423,7 @@ public actor YoutubeResolver {
         if let (data, resp) = try? await session.data(for: req),
            let http = resp as? HTTPURLResponse, http.statusCode == 200,
            let text = String(data: data, encoding: .utf8),
-           let re = try? NSRegularExpression(pattern: #""(Cg[A-Za-z0-9_%-]{16,})""#),
-           let m = re.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length)),
+           let m = Self.visitorDataRegex.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length)),
            m.numberOfRanges >= 2 {
             let vd = (text as NSString).substring(with: m.range(at: 1))
             if !vd.isEmpty {

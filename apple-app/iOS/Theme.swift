@@ -7,6 +7,12 @@ enum LxbTheme {
     static let cardFillActive = Color(red: 21/255, green: 56/255, blue: 84/255).opacity(0.95)
     static let borderSubtle = Color(red: 96/255, green: 130/255, blue: 158/255).opacity(0.32)
     static let accentCyan = Color(red: 79/255, green: 195/255, blue: 247/255)
+    static let skyBlue = Color(red: 108/255, green: 171/255, blue: 221/255) // #6CABDD Man City Sky Blue
+    static let pickerBg = Color(red: 13/255, green: 17/255, blue: 25/255) // #0D1119 Cinema 8 dark navy
+    static let pickerAccent = Color(red: 58/255, green: 155/255, blue: 202/255) // #3A9BCA
+    static let pickerCardNormal = Color(red: 24/255, green: 30/255, blue: 43/255) // #181E2B
+    static let pickerCardWatched = Color(red: 26/255, green: 42/255, blue: 58/255) // #1A2A3A
+    static let pickerResumeBg = Color(red: 31/255, green: 75/255, blue: 102/255) // #1F4B66
     static let textPrimary = Color.white
     static let textSecondary = Color.white.opacity(0.72)
 

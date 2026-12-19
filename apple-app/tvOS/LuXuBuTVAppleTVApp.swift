@@ -65,9 +65,10 @@ struct TvRootView: View {
         }
         .sheet(isPresented: $appState.showUpdateSheet) {
             if let upd = appState.pendingUpdate {
-                TvUpdateSheetView(update: upd) {
+                TvUpdateSheetView(update: upd, isRequired: appState.updateRequired) {
                     appState.dismissUpdateForSession()
                 }
+                .interactiveDismissDisabled(appState.updateRequired)
             }
         }
     }

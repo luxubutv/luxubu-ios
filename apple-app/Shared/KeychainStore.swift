@@ -21,7 +21,18 @@ public final class KeychainStore: @unchecked Sendable {
     private let kServerMode = "lxb_server_mode"
     private let kFavorites = "lxb_favorites_v1"
     private let kResumes = "lxb_resumes_v1"
+    private let kSeriesResumes = "lxb_series_resumes_v1"
     private let kRecent = "lxb_recent_v1"
+    private let kCatalogRevision = "lxb_sources_catalog_rev"
+    private let kFilm4kOrigin = "lxb_film4k_origin"
+    private let kFilm4kGroupNames = "lxb_film4k_group_names"
+    private let kFilm4kDisplayLimits = "lxb_film4k_display_limits"
+    private let kHh3dSites = "lxb_hh3d_sites_v1"
+    private let kHh3dTicketUrl = "lxb_hh3d_ticket_url"
+    private let kNguoncOrigin = "lxb_nguonc_origin"
+    private let kNguoncTicketUrl = "lxb_nguonc_ticket_url"
+    private let kAuthorizedSourceIds = "lxb_authorized_source_ids"
+    private let kAuthorizedMovieProviders = "lxb_authorized_movie_providers"
     private let kMaxResumeEntries = 200
     private let kMaxRecentEntries = 80
 
@@ -242,6 +253,266 @@ public final class KeychainStore: @unchecked Sendable {
             return 0
         }
         return rec.positionSeconds
+    }
+
+    // MARK: - Series-Level Resume Storage (Cinema 1-8 & HH 3D Parity)
+
+    public func saveSeriesResume(
+        movieKey: String,
+        episodeIndex: Int,
+        episodeUrl: String,
+        episodeName: String,
+        positionSec: Double,
+        durationSec: Double
+    ) {
+        let cleanKey = movieKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanKey.isEmpty, episodeIndex >= 0 else { return }
+        let safePos: Double
+        if durationSec >= 60 && positionSec >= durationSec * 0.96 {
+            safePos = 0
+        } else {
+            safePos = (positionSec.isFinite && positionSec >= 0) ? positionSec : 0
+        }
+        let safeDur = (durationSec.isFinite && durationSec >= 0) ? durationSec : 0
+
+        lock.lock()
+        defer { lock.unlock() }
+        var dict = (defaults.data(forKey: kSeriesResumes).flatMap { try? JSONDecoder().decode([String: SeriesResumeRecord].self, from: $0) }) ?? [:]
+        dict[cleanKey] = SeriesResumeRecord(
+            movieKey: cleanKey,
+            episodeIndex: episodeIndex,
+            episodeUrl: episodeUrl,
+            episodeName: episodeName,
+            positionSeconds: safePos,
+            durationSeconds: safeDur,
+            updatedAt: Date().timeIntervalSince1970
+        )
+        if dict.count > kMaxResumeEntries {
+            let keep = Set(dict.values.sorted { $0.updatedAt > $1.updatedAt }.prefix(kMaxResumeEntries).map { $0.movieKey })
+            dict = dict.filter { keep.contains($0.key) }
+        }
+        if let encoded = try? JSONEncoder().encode(dict) {
+            defaults.set(encoded, forKey: kSeriesResumes)
+        }
+    }
+
+    public func loadSeriesResume(movieKey: String) -> SeriesResumeRecord? {
+        let cleanKey = movieKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanKey.isEmpty else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        guard let data = defaults.data(forKey: kSeriesResumes),
+              let dict = try? JSONDecoder().decode([String: SeriesResumeRecord].self, from: data) else {
+            return nil
+        }
+        return dict[cleanKey]
+    }
+
+    // MARK: - Per-Cinema Bucketed Favorites & Recents Isolation
+
+    public func cinemaBucket(for sourceId: String, channel: ChannelItem? = nil) -> String {
+        if let ch = channel {
+            let prov = ch.searchProvider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !prov.isEmpty {
+                switch prov {
+                case "vsmov": return "vs"
+                case "nguonphim": return "np"
+                default: return prov
+                }
+            }
+            let ep = (ch.episodesUrl ?? "").lowercased()
+            let u = ch.url.lowercased()
+            if ep.contains("nguonc.luxubu.local") || ep.contains("/getlink/nguonc-watch") || u.contains("nguonc.luxubu.local") {
+                return "nguonc"
+            }
+            if ep.contains("hh3d.luxubu.local") || ep.contains("/getlink/hh3d-watch") || u.contains("hh3d.luxubu.local") {
+                return "hh3d"
+            }
+            if ep.contains("provider=film4k") || u.contains("provider=film4k") || u.contains("id=movie-film4k-test") {
+                return "film4k"
+            }
+            if ep.contains("provider=hihi") || u.contains("provider=hihi") { return "hihi" }
+            if ep.contains("provider=np") || u.contains("provider=np") { return "np" }
+            if ep.contains("provider=cobe") || u.contains("provider=cobe") { return "cobe" }
+            if ep.contains("vsmov") || u.contains("vsmov") { return "vs" }
+        }
+
+        let lid = sourceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lid.contains("hh3d") { return "hh3d" }
+        if lid.contains("nguonc") { return "nguonc" }
+        if lid.contains("film4k") { return "film4k" }
+        if lid.contains("vsmov") { return "vs" }
+        if lid.contains("kk") { return "kk" }
+        if lid.contains("mam") { return "mam" }
+        if lid.contains("hihi") { return "hihi" }
+        if lid.contains("nguonphim") || lid == "movie-np-test" || lid.contains("-np-") { return "np" }
+        if lid.contains("cobe") { return "cobe" }
+        return lid
+    }
+
+    public func cinemaBucket(for record: FavoriteRecord) -> String {
+        cinemaBucket(for: record.sourceId, channel: record.toChannelItem())
+    }
+
+    public func favorites(forSource source: SourceItem) -> [FavoriteRecord] {
+        let targetBucket = cinemaBucket(for: source.id, channel: nil)
+        return loadFavorites().filter { cinemaBucket(for: $0) == targetBucket }
+    }
+
+    public func recents(forSource source: SourceItem) -> [FavoriteRecord] {
+        let targetBucket = cinemaBucket(for: source.id, channel: nil)
+        return loadRecent().filter { cinemaBucket(for: $0) == targetBucket }
+    }
+
+    // MARK: - Dynamic Admin Configs & Source Allowances Persistence
+
+    public var catalogRevision: String {
+        get {
+            lock.lock(); defer { lock.unlock() }
+            return defaults.string(forKey: kCatalogRevision) ?? ""
+        }
+        set {
+            lock.lock(); defer { lock.unlock() }
+            defaults.set(newValue, forKey: kCatalogRevision)
+        }
+    }
+
+    public var persistedFilm4kOrigin: String {
+        get {
+            lock.lock(); defer { lock.unlock() }
+            return defaults.string(forKey: kFilm4kOrigin) ?? "https://film4k.pl"
+        }
+        set {
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            guard trimmed.hasPrefix("https://") || trimmed.hasPrefix("http://") else { return }
+            lock.lock(); defer { lock.unlock() }
+            defaults.set(trimmed, forKey: kFilm4kOrigin)
+        }
+    }
+
+    public var persistedFilm4kGroupNames: [String: String] {
+        get {
+            lock.lock(); defer { lock.unlock() }
+            guard let data = defaults.data(forKey: kFilm4kGroupNames),
+                  let dict = try? JSONDecoder().decode([String: String].self, from: data) else {
+                return [:]
+            }
+            return dict
+        }
+        set {
+            lock.lock(); defer { lock.unlock() }
+            if let encoded = try? JSONEncoder().encode(newValue) {
+                defaults.set(encoded, forKey: kFilm4kGroupNames)
+            }
+        }
+    }
+
+    public var persistedFilm4kDisplayLimits: [String: Int] {
+        get {
+            lock.lock(); defer { lock.unlock() }
+            guard let data = defaults.data(forKey: kFilm4kDisplayLimits),
+                  let dict = try? JSONDecoder().decode([String: Int].self, from: data) else {
+                return [:]
+            }
+            return dict
+        }
+        set {
+            lock.lock(); defer { lock.unlock() }
+            if let encoded = try? JSONEncoder().encode(newValue) {
+                defaults.set(encoded, forKey: kFilm4kDisplayLimits)
+            }
+        }
+    }
+
+    public var persistedHh3dSites: [Hh3dSiteInfo]? {
+        get {
+            lock.lock(); defer { lock.unlock() }
+            guard let data = defaults.data(forKey: kHh3dSites),
+                  let list = try? JSONDecoder().decode([Hh3dSiteInfo].self, from: data),
+                  !list.isEmpty else {
+                return nil
+            }
+            return list
+        }
+        set {
+            lock.lock(); defer { lock.unlock() }
+            if let val = newValue, let encoded = try? JSONEncoder().encode(val) {
+                defaults.set(encoded, forKey: kHh3dSites)
+            } else {
+                defaults.removeObject(forKey: kHh3dSites)
+            }
+        }
+    }
+
+    public var persistedHh3dTicketUrl: String {
+        get {
+            lock.lock(); defer { lock.unlock() }
+            return defaults.string(forKey: kHh3dTicketUrl) ?? ""
+        }
+        set {
+            lock.lock(); defer { lock.unlock() }
+            defaults.set(newValue, forKey: kHh3dTicketUrl)
+        }
+    }
+
+    public var persistedNguoncOrigin: String {
+        get {
+            lock.lock(); defer { lock.unlock() }
+            return defaults.string(forKey: kNguoncOrigin) ?? "https://phim.nguonc.com"
+        }
+        set {
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            guard trimmed.hasPrefix("https://") || trimmed.hasPrefix("http://") else { return }
+            lock.lock(); defer { lock.unlock() }
+            defaults.set(trimmed, forKey: kNguoncOrigin)
+        }
+    }
+
+    public var persistedNguoncTicketUrl: String {
+        get {
+            lock.lock(); defer { lock.unlock() }
+            return defaults.string(forKey: kNguoncTicketUrl) ?? ""
+        }
+        set {
+            lock.lock(); defer { lock.unlock() }
+            defaults.set(newValue, forKey: kNguoncTicketUrl)
+        }
+    }
+
+    public func saveSourceAllowance(sourceIds: Set<String>, movieProviders: Set<String>) {
+        lock.lock(); defer { lock.unlock() }
+        if let sData = try? JSONEncoder().encode(Array(sourceIds)) {
+            defaults.set(sData, forKey: kAuthorizedSourceIds)
+        }
+        if let pData = try? JSONEncoder().encode(Array(movieProviders)) {
+            defaults.set(pData, forKey: kAuthorizedMovieProviders)
+        }
+    }
+
+    public func loadAuthorizedSourceIds() -> Set<String>? {
+        lock.lock(); defer { lock.unlock() }
+        guard let data = defaults.data(forKey: kAuthorizedSourceIds),
+              let arr = try? JSONDecoder().decode([String].self, from: data) else {
+            return nil
+        }
+        return Set(arr)
+    }
+
+    public func loadAuthorizedMovieProviders() -> Set<String>? {
+        lock.lock(); defer { lock.unlock() }
+        guard let data = defaults.data(forKey: kAuthorizedMovieProviders),
+              let arr = try? JSONDecoder().decode([String].self, from: data) else {
+            return nil
+        }
+        return Set(arr)
+    }
+
+    public func clearAllowance() {
+        lock.lock(); defer { lock.unlock() }
+        defaults.removeObject(forKey: kAuthorizedSourceIds)
+        defaults.removeObject(forKey: kAuthorizedMovieProviders)
+        defaults.removeObject(forKey: kHh3dTicketUrl)
+        defaults.removeObject(forKey: kNguoncTicketUrl)
     }
 
     public func channelKey(_ ch: ChannelItem) -> String {

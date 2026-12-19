@@ -11,6 +11,7 @@ struct TvPlaybackRequest: Identifiable {
     let isSports: Bool
     let isMovie: Bool
     let isYoutube: Bool
+    let movieKey: String
 
     init(
         channel: ChannelItem,
@@ -21,7 +22,8 @@ struct TvPlaybackRequest: Identifiable {
         isTivi: Bool = false,
         isSports: Bool = false,
         isMovie: Bool = false,
-        isYoutube: Bool = false
+        isYoutube: Bool = false,
+        movieKey: String = ""
     ) {
         self.channel = channel
         self.sourceId = sourceId
@@ -32,13 +34,22 @@ struct TvPlaybackRequest: Identifiable {
         self.isSports = isSports
         self.isMovie = isMovie
         self.isYoutube = isYoutube
+        self.movieKey = movieKey.isEmpty ? KeychainStore.shared.channelKey(channel) : movieKey
     }
+}
+
+struct TvActiveWatchDetailItem: Identifiable {
+    let id = UUID()
+    let channel: ChannelItem
+    let detail: WatchFilmDetail
+    let movieKey: String
 }
 
 struct TvCatalogView: View {
     let source: SourceItem
     @EnvironmentObject var appState: TvAppState
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var parsed: ParsedM3U? = nil
     @State private var selectedGroup: String = ""
@@ -46,9 +57,11 @@ struct TvCatalogView: View {
     @State private var isRefreshingSports: Bool = false
     @State private var errorMsg: String? = nil
 
-    // Android-parity 7-Cinema Search & YouTube Online Search
+    // Android-parity 8-Cinema Search, Dedicated HH 3D Search & YouTube Online Search
     @State private var searchText: String = ""
+    @FocusState private var isSearchFocused: Bool
     @State private var searchScope: String = "all"
+    @State private var hh3dSiteScope: String = "all"
     @State private var searchPage: Int = 1
     @State private var searchHasMore: Bool = false
     @State private var remoteChannels: [ChannelItem] = []
@@ -58,7 +71,8 @@ struct TvCatalogView: View {
 
     @State private var loadingEpisodesFor: ChannelItem? = nil
     @State private var episodeErrorBanner: String? = nil
-    @State private var activeWatchDetail: (channel: ChannelItem, detail: WatchFilmDetail)? = nil
+    @State private var favToastMessage: String? = nil
+    @State private var activeWatchDetail: TvActiveWatchDetailItem? = nil
     @State private var activePlayback: TvPlaybackRequest? = nil
 
     private let specialWatched = "PHIM ĐÃ XEM"
@@ -69,7 +83,11 @@ struct TvCatalogView: View {
     ]
 
     private var supportsOnlineSearch: Bool {
-        source.isMovie || source.isYoutube
+        source.isMovie || source.isYoutube || source.isHh3d
+    }
+
+    private var hh3dSites: [Hh3dSiteInfo] {
+        Hh3dResolver.shared.configuredSites()
     }
 
     var body: some View {
@@ -78,9 +96,14 @@ struct TvCatalogView: View {
 
             VStack(spacing: 18) {
                 topBar
+                    .focusSection()
 
-                if source.isMovie {
+                if source.isHh3d {
+                    hh3dScopeBar
+                        .focusSection()
+                } else if source.isMovie {
                     cinemaScopeBar
+                        .focusSection()
                 }
 
                 if let banner = episodeErrorBanner {
@@ -135,9 +158,9 @@ struct TvCatalogView: View {
                         HStack {
                             Text(note)
                                 .font(.callout.weight(.semibold))
-                                .foregroundColor(TvTheme.accentCyan)
+                                .foregroundColor(TvTheme.skyBlue)
                             Spacer()
-                            if source.isMovie && hasExecutedRemoteSearch {
+                            if source.isMovie && !source.isHh3d && hasExecutedRemoteSearch {
                                 Text("Trang \(searchPage)")
                                     .font(.callout.weight(.bold))
                                     .foregroundColor(TvTheme.textSecondary)
@@ -150,8 +173,10 @@ struct TvCatalogView: View {
                         if searchText.trimmingCharacters(in: .whitespaces).isEmpty {
                             categorySidebar
                                 .frame(width: 340)
+                                .focusSection()
                         }
                         contentGrid
+                            .focusSection()
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
@@ -171,15 +196,45 @@ struct TvCatalogView: View {
                 .padding(36)
                 .tvGlassCard(cornerRadius: 20)
             }
+
+            if let toast = favToastMessage {
+                VStack {
+                    Spacer()
+                    Text(toast)
+                        .font(.headline.weight(.bold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 30)
+                        .padding(.vertical, 14)
+                        .background(Color.black.opacity(0.84))
+                        .overlay(Capsule().stroke(TvTheme.skyBlue, lineWidth: 2))
+                        .clipShape(Capsule())
+                        .padding(.bottom, 48)
+                }
+                .allowsHitTesting(false)
+            }
         }
         .task(id: source.id) {
             await loadPlaylist(forceFresh: source.isSports, silent: false)
             guard source.isSports else { return }
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 120_000_000_000) // Silent 2-minute refresh on Sports
+                try? await Task.sleep(nanoseconds: 120_000_000_000)
                 if Task.isCancelled { break }
-                guard activePlayback == nil, activeWatchDetail == nil, loadingEpisodesFor == nil else { continue }
+                guard scenePhase == .active, activePlayback == nil, activeWatchDetail == nil, loadingEpisodesFor == nil else { continue }
                 await loadPlaylist(forceFresh: true, silent: true)
+            }
+        }
+        .onChange(of: appState.sources) { latest in
+            if !latest.contains(where: { $0.id == source.id }) {
+                activePlayback = nil
+                activeWatchDetail = nil
+                dismiss()
+            }
+        }
+        .onChange(of: appState.needsActivation) { revoked in
+            if revoked {
+                activePlayback = nil
+                activeWatchDetail = nil
+                dismiss()
             }
         }
         .onChange(of: authorizedCinemaOptions) { opts in
@@ -196,29 +251,39 @@ struct TvCatalogView: View {
                 searchHasMore = false
             }
         }
-        .sheet(isPresented: Binding(
-            get: { activeWatchDetail != nil },
-            set: { if !$0 { activeWatchDetail = nil } }
-        )) {
-            if let pair = activeWatchDetail {
-                TvEpisodesSheetView(
-                    channel: pair.channel,
-                    sourceId: source.id,
-                    detail: pair.detail,
-                    onSelectEpisode: { idx in
-                        let eps = pair.detail.episodes
-                        activeWatchDetail = nil
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                            appState.recordWatched(pair.channel, sourceId: source.id)
-                            activePlayback = makePlaybackRequest(
-                                channel: pair.channel,
-                                episodes: eps,
-                                currentEpisodeIndex: idx
+        .fullScreenCover(item: $activeWatchDetail) { item in
+            TvEpisodesSheetView(
+                channel: item.channel,
+                sourceId: source.id,
+                detail: item.detail,
+                movieKey: item.movieKey,
+                activeEpisodeIndex: nil,
+                onSelectEpisode: { idx in
+                    let eps = item.detail.episodes
+                    let ch = item.channel
+                    let mKey = item.movieKey
+                    activeWatchDetail = nil
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                        appState.recordWatched(ch, sourceId: source.id)
+                        if eps.indices.contains(idx) {
+                            KeychainStore.shared.saveSeriesResume(
+                                movieKey: mKey,
+                                episodeIndex: idx,
+                                episodeUrl: eps[idx].url,
+                                episodeName: eps[idx].name,
+                                positionSec: KeychainStore.shared.loadResumePosition(url: eps[idx].url),
+                                durationSec: 0
                             )
                         }
+                        activePlayback = makePlaybackRequest(
+                            channel: ch,
+                            episodes: eps,
+                            currentEpisodeIndex: idx,
+                            movieKey: mKey
+                        )
                     }
-                )
-            }
+                }
+            )
         }
         .fullScreenCover(item: $activePlayback) { req in
             TvPlayerScreen(request: req)
@@ -226,7 +291,8 @@ struct TvCatalogView: View {
     }
 
     private var searchPlaceholder: String {
-        if source.isMovie { return "Tìm phim trên cả 7 rạp..." }
+        if source.isHh3d { return "Tìm phim Hoạt Hình 3D..." }
+        if source.isMovie { return "Tìm phim trên cả 8 rạp..." }
         if source.isYoutube { return "Tìm YouTube (\(source.name))..." }
         return "Lọc danh sách..."
     }
@@ -277,9 +343,14 @@ struct TvCatalogView: View {
 
             HStack(spacing: 12) {
                 Image(systemName: "magnifyingglass")
-                    .foregroundColor(TvTheme.textSecondary)
+                    .foregroundColor(isSearchFocused ? TvTheme.skyBlue : TvTheme.textSecondary)
                 TextField(searchPlaceholder, text: $searchText)
+                    .focused($isSearchFocused)
                     .frame(width: 380)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(isSearchFocused ? TvTheme.skyBlue : Color.clear, lineWidth: 3)
+                    )
                     .onSubmit {
                         if supportsOnlineSearch {
                             Task { await runRemoteSearch(page: 1) }
@@ -296,7 +367,7 @@ struct TvCatalogView: View {
                     } label: {
                         Text("Xóa")
                             .font(.callout.weight(.bold))
-                            .foregroundColor(TvTheme.accentCyan)
+                            .foregroundColor(TvTheme.skyBlue)
                             .padding(.horizontal, 14)
                             .padding(.vertical, 8)
                     }
@@ -341,7 +412,7 @@ struct TvCatalogView: View {
         guard !allowed.isEmpty else { return CinemaProviderOption.allOptions }
         let matched = CinemaProviderOption.allOptions.filter { $0.id != "all" && allowed.contains($0.id) }
         if matched.count > 1 {
-            let allLabel = matched.count == 7 ? "Cả 7 rạp" : "Tất cả (\(matched.count) rạp)"
+            let allLabel = matched.count >= 8 ? "Cả 8 rạp" : "Tất cả (\(matched.count) rạp)"
             return [CinemaProviderOption(id: "all", shortLabel: allLabel, fullLabel: "Tìm \(allLabel)")] + matched
         }
         return matched.isEmpty ? CinemaProviderOption.allOptions : matched
@@ -372,9 +443,54 @@ struct TvCatalogView: View {
         }
     }
 
+    private var hh3dScopeBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 14) {
+                let allActive = (hh3dSiteScope == "all")
+                Button {
+                    hh3dSiteScope = "all"
+                    if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Task { await runRemoteSearch(page: 1) }
+                    }
+                } label: {
+                    Text("TẤT CẢ")
+                        .font(.callout.weight(.bold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 10)
+                }
+                .buttonStyle(TvFocusCardStyle(active: allActive, cornerRadius: 14, focusScale: 1.04))
+
+                ForEach(hh3dSites) { site in
+                    let active = (hh3dSiteScope == site.id)
+                    Button {
+                        hh3dSiteScope = site.id
+                        if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Task { await runRemoteSearch(page: 1) }
+                        }
+                    } label: {
+                        Text(site.name)
+                            .font(.callout.weight(.bold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 20)
+                            .padding(.vertical, 10)
+                    }
+                    .buttonStyle(TvFocusCardStyle(active: active, cornerRadius: 14, focusScale: 1.04))
+                }
+            }
+            .padding(.vertical, 6)
+            .padding(.horizontal, 6)
+        }
+    }
+
     private var allCategories: [String] {
         var list = parsed?.groups ?? []
-        if source.isMovie {
+        if source.isHh3d {
+            // Put PHIM YÊU THÍCH FIRST in HH 3D (Android v1.0.15 parity)
+            list.removeAll { $0 == specialFav || $0 == specialWatched }
+            list.insert(specialFav, at: 0)
+            list.append(specialWatched)
+        } else if source.isMovie {
             if !list.contains(specialWatched) { list.append(specialWatched) }
             if !list.contains(specialFav) { list.append(specialFav) }
         }
@@ -417,7 +533,7 @@ struct TvCatalogView: View {
     private var currentVisibleChannels: [ChannelItem] {
         let q = Self.normalizeSearch(searchText)
         if !q.isEmpty {
-            if hasExecutedRemoteSearch && !remoteChannels.isEmpty {
+            if hasExecutedRemoteSearch {
                 return remoteChannels
             }
             return (parsed?.channels ?? []).filter {
@@ -425,11 +541,12 @@ struct TvCatalogView: View {
             }
         }
 
+        // Strictly isolated per-cinema bucketed Recents & Favorites!
         if selectedGroup == specialWatched {
-            return appState.recents.filter { $0.sourceId == source.id || source.isMovie }.map { $0.toChannelItem() }
+            return appState.recents(forSource: source).map { $0.toChannelItem() }
         }
         if selectedGroup == specialFav {
-            return appState.favorites.filter { $0.sourceId == source.id || source.isMovie }.map { $0.toChannelItem() }
+            return appState.favorites(forSource: source).map { $0.toChannelItem() }
         }
         return parsed?.byGroup[selectedGroup] ?? []
     }
@@ -440,7 +557,7 @@ struct TvCatalogView: View {
             if isSearchingRemote && items.isEmpty {
                 VStack(spacing: 18) {
                     ProgressView().scaleEffect(1.4)
-                    Text(source.isMovie ? "Đang tìm kiếm trên các rạp phim..." : "Đang tìm kiếm YouTube...")
+                    Text(source.isHh3d ? "Đang tìm trên các kho Hoạt Hình 3D..." : (source.isMovie ? "Đang tìm kiếm trên các rạp phim..." : "Đang tìm kiếm YouTube..."))
                         .font(.title3)
                         .foregroundColor(TvTheme.textSecondary)
                 }
@@ -460,6 +577,8 @@ struct TvCatalogView: View {
             } else {
                 LazyVGrid(columns: gridColumns, spacing: 28) {
                     ForEach(items) { ch in
+                        let cleanBadge = SubtitleSanitizer.sanitizeCastSubtitle(ch.searchBadge)
+                        let favNow = KeychainStore.shared.isFavorite(channel: ch)
                         Button {
                             handleChannelTap(ch)
                         } label: {
@@ -470,8 +589,8 @@ struct TvCatalogView: View {
                                         .aspectRatio(16/9, contentMode: .fit)
                                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 
-                                    if !ch.searchBadge.isEmpty {
-                                        Text(ch.searchBadge)
+                                    if !cleanBadge.isEmpty {
+                                        Text(cleanBadge)
                                             .font(.caption2.weight(.bold))
                                             .foregroundColor(.white)
                                             .lineLimit(1)
@@ -485,7 +604,7 @@ struct TvCatalogView: View {
                                 .padding(.top, 12)
                                 .padding(.horizontal, 12)
 
-                                Text(ch.name)
+                                Text(SubtitleSanitizer.cleanMovieTitle(ch.name))
                                     .font(.callout.weight(.semibold))
                                     .foregroundColor(.white.opacity(0.96))
                                     .multilineTextAlignment(.center)
@@ -496,12 +615,25 @@ struct TvCatalogView: View {
                             }
                         }
                         .buttonStyle(TvFocusCardStyle(cornerRadius: 18))
+                        .contextMenu {
+                            if !ch.isInfoCard {
+                                Button {
+                                    let added = appState.toggleFavorite(ch, sourceId: source.id)
+                                    flashFavToast(added ? "Đã thêm vào PHIM YÊU THÍCH" : "Đã bỏ khỏi PHIM YÊU THÍCH")
+                                } label: {
+                                    Label(
+                                        favNow ? "Bỏ khỏi PHIM YÊU THÍCH" : "Thêm vào PHIM YÊU THÍCH",
+                                        systemImage: favNow ? "star.slash.fill" : "star.fill"
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
                 .padding(.vertical, 16)
                 .padding(.horizontal, 14)
 
-                if source.isMovie && hasExecutedRemoteSearch && (searchPage > 1 || searchHasMore) {
+                if source.isMovie && !source.isHh3d && hasExecutedRemoteSearch && (searchPage > 1 || searchHasMore) {
                     HStack(spacing: 24) {
                         Button {
                             Task { await runRemoteSearch(page: max(1, searchPage - 1)) }
@@ -517,7 +649,7 @@ struct TvCatalogView: View {
 
                         Text("Trang \(searchPage)")
                             .font(.headline)
-                            .foregroundColor(TvTheme.accentCyan)
+                            .foregroundColor(TvTheme.skyBlue)
 
                         Button {
                             Task { await runRemoteSearch(page: searchPage + 1) }
@@ -537,6 +669,13 @@ struct TvCatalogView: View {
         }
     }
 
+    private func flashFavToast(_ text: String) {
+        favToastMessage = text
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) {
+            if favToastMessage == text { favToastMessage = nil }
+        }
+    }
+
     private func manualSportsRefresh() async {
         guard !isRefreshingSports else { return }
         isRefreshingSports = true
@@ -553,10 +692,10 @@ struct TvCatalogView: View {
             let result = try await BackendClient.shared.fetchPlaylist(source: source, forceFresh: forceFresh)
             parsed = result
             if selectedGroup.isEmpty || !allCategories.contains(selectedGroup) {
-                if let firstContent = result.groups.first(where: { !$0.uppercased().contains("LUXUBU TV") }) {
+                if let firstContent = result.groups.first(where: { !$0.uppercased().contains("LUXUBU TV") && $0 != specialFav && $0 != specialWatched }) {
                     selectedGroup = firstContent
                 } else {
-                    selectedGroup = result.groups.first ?? ""
+                    selectedGroup = result.groups.first ?? allCategories.first ?? ""
                 }
             }
         } catch {
@@ -575,7 +714,18 @@ struct TvCatalogView: View {
         isSearchingRemote = true
         episodeErrorBanner = nil
 
-        if source.isMovie {
+        if source.isHh3d {
+            let res = await Hh3dResolver.shared.searchHh3dMovies(query: q, siteFilter: hh3dSiteScope)
+            remoteChannels = res.hits.map { $0.toChannelItem() }
+            hasExecutedRemoteSearch = true
+            searchHasMore = false
+            let scopeName = hh3dSiteScope == "all"
+                ? "tất cả kho 3D"
+                : (hh3dSites.first(where: { $0.id == hh3dSiteScope })?.name ?? "kho 3D")
+            searchStatusNote = res.hits.isEmpty
+                ? "Không thấy phim 3D \"\(q)\" trên \(scopeName)"
+                : "Tìm thấy \(res.hits.count) phim 3D (\(scopeName))"
+        } else if source.isMovie {
             let res = await BackendClient.shared.searchAllCinemas(query: q, scope: searchScope, page: page)
             searchPage = page
             searchHasMore = res.hasMore
@@ -604,7 +754,12 @@ struct TvCatalogView: View {
         isSearchingRemote = false
     }
 
-    private func makePlaybackRequest(channel: ChannelItem, episodes: [EpisodeItem], currentEpisodeIndex: Int) -> TvPlaybackRequest {
+    private func makePlaybackRequest(
+        channel: ChannelItem,
+        episodes: [EpisodeItem],
+        currentEpisodeIndex: Int,
+        movieKey: String = ""
+    ) -> TvPlaybackRequest {
         TvPlaybackRequest(
             channel: channel,
             sourceId: source.id,
@@ -614,13 +769,21 @@ struct TvCatalogView: View {
             isTivi: source.isTivi,
             isSports: source.isSports,
             isMovie: source.isMovie,
-            isYoutube: source.isYoutube
+            isYoutube: source.isYoutube,
+            movieKey: movieKey.isEmpty ? KeychainStore.shared.channelKey(channel) : movieKey
         )
     }
 
     private func handleChannelTap(_ ch: ChannelItem) {
         if ch.isInfoCard { return }
         episodeErrorBanner = nil
+
+        if !appState.isSourceAllowed(sourceId: source.id, movieProvider: ch.searchProvider) {
+            episodeErrorBanner = "Nguồn phát này hiện không khả dụng cho gói hiện tại của bạn."
+            return
+        }
+
+        let mKey = KeychainStore.shared.channelKey(ch)
 
         if !ch.searchProvider.isEmpty && !ch.searchSlug.isEmpty {
             loadingEpisodesFor = ch
@@ -629,18 +792,20 @@ struct TvCatalogView: View {
                     let detail = try await BackendClient.shared.prepareSearchedMovie(ch)
                     loadingEpisodesFor = nil
                     if detail.episodes.count > 1 {
-                        activeWatchDetail = (ch, detail)
+                        activeWatchDetail = TvActiveWatchDetailItem(channel: ch, detail: detail, movieKey: mKey)
                     } else {
+                        // Direct Play for 1-episode movies!
                         appState.recordWatched(ch, sourceId: source.id)
                         activePlayback = makePlaybackRequest(
                             channel: ch,
                             episodes: detail.episodes,
-                            currentEpisodeIndex: 0
+                            currentEpisodeIndex: 0,
+                            movieKey: mKey
                         )
                     }
                 } catch {
                     loadingEpisodesFor = nil
-                    episodeErrorBanner = "Không lấy được link phát cho \"\(ch.name)\". Vui lòng chọn rạp hoặc phim khác."
+                    episodeErrorBanner = "Không lấy được link phát cho \"\(SubtitleSanitizer.cleanMovieTitle(ch.name))\". Vui lòng chọn rạp hoặc phim khác."
                 }
             }
             return
@@ -653,13 +818,15 @@ struct TvCatalogView: View {
                     let detail = try await BackendClient.shared.fetchEpisodes(episodesUrl: epUrl)
                     loadingEpisodesFor = nil
                     if detail.episodes.count > 1 {
-                        activeWatchDetail = (ch, detail)
+                        activeWatchDetail = TvActiveWatchDetailItem(channel: ch, detail: detail, movieKey: mKey)
                     } else {
+                        // Direct Play for 1-episode movies!
                         appState.recordWatched(ch, sourceId: source.id)
                         activePlayback = makePlaybackRequest(
                             channel: ch,
                             episodes: detail.episodes,
-                            currentEpisodeIndex: 0
+                            currentEpisodeIndex: 0,
+                            movieKey: mKey
                         )
                     }
                 } catch {
@@ -668,7 +835,8 @@ struct TvCatalogView: View {
                     activePlayback = makePlaybackRequest(
                         channel: ch,
                         episodes: [],
-                        currentEpisodeIndex: 0
+                        currentEpisodeIndex: 0,
+                        movieKey: mKey
                     )
                 }
             }
@@ -679,7 +847,8 @@ struct TvCatalogView: View {
         activePlayback = makePlaybackRequest(
             channel: ch,
             episodes: [],
-            currentEpisodeIndex: 0
+            currentEpisodeIndex: 0,
+            movieKey: mKey
         )
     }
 }

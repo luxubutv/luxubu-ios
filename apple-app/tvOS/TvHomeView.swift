@@ -5,6 +5,7 @@ struct TvHomeView: View {
     @State private var showSettings = false
     @State private var selectedSource: SourceItem? = nil
     @State private var quickPlaySession: TvPlaybackRequest? = nil
+    @State private var allowanceWarning: String? = nil
 
     private let sourceColumns = [
         GridItem(.adaptive(minimum: 270, maximum: 340), spacing: 30)
@@ -26,7 +27,21 @@ struct TvHomeView: View {
                         errorBanner(err)
                     }
 
-                    if !appState.recents.isEmpty {
+                    if let warn = allowanceWarning ?? appState.accessRevokedBanner {
+                        HStack(spacing: 14) {
+                            Image(systemName: "lock.shield.fill")
+                                .font(.title3)
+                                .foregroundColor(.orange)
+                            Text(warn)
+                                .font(.callout.weight(.semibold))
+                                .foregroundColor(.white)
+                            Spacer()
+                        }
+                        .padding(20)
+                        .tvGlassCard(cornerRadius: 16)
+                    }
+
+                    if !authorizedRecents.isEmpty {
                         recentStrip
                     }
 
@@ -45,6 +60,22 @@ struct TvHomeView: View {
         }
         .fullScreenCover(item: $quickPlaySession) { req in
             TvPlayerScreen(request: req)
+        }
+        .onChange(of: appState.sources) { latest in
+            if let active = selectedSource, !latest.contains(where: { $0.id == active.id }) {
+                selectedSource = nil
+                appState.accessRevokedBanner = "Nguồn \"\(active.name)\" hiện không còn khả dụng cho gói của bạn."
+            }
+            if let qp = quickPlaySession, !appState.isSourceAllowed(sourceId: qp.sourceId, movieProvider: qp.channel.searchProvider) {
+                quickPlaySession = nil
+                appState.accessRevokedBanner = "Nguồn đang xem đã bị thu hồi hoặc tạm ẩn."
+            }
+        }
+        .onChange(of: appState.needsActivation) { revoked in
+            if revoked {
+                selectedSource = nil
+                quickPlaySession = nil
+            }
         }
     }
 
@@ -140,6 +171,12 @@ struct TvHomeView: View {
         .tvGlassCard(cornerRadius: 18)
     }
 
+    private var authorizedRecents: [FavoriteRecord] {
+        appState.recents.filter { rec in
+            appState.isSourceAllowed(sourceId: rec.sourceId, movieProvider: rec.searchProvider)
+        }
+    }
+
     private var recentStrip: some View {
         VStack(alignment: .leading, spacing: 18) {
             Text("Xem gần đây")
@@ -148,8 +185,13 @@ struct TvHomeView: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 24) {
-                    ForEach(appState.recents.prefix(12)) { rec in
+                    ForEach(authorizedRecents.prefix(12)) { rec in
                         Button {
+                            guard appState.isSourceAllowed(sourceId: rec.sourceId, movieProvider: rec.searchProvider) else {
+                                allowanceWarning = "Nguồn phát này hiện không khả dụng với gói hiện tại."
+                                return
+                            }
+                            allowanceWarning = nil
                             let ch = rec.toChannelItem()
                             let lid = rec.sourceId.lowercased()
                             let isYt = lid == "highlight-test" || lid == "karaoke-test" || lid == "phimai-test" || lid.contains("youtube") || YoutubeResolver.extractVideoId(from: ch.url) != nil
@@ -165,14 +207,15 @@ struct TvHomeView: View {
                                 isTivi: isTv,
                                 isSports: isSp,
                                 isMovie: isMv,
-                                isYoutube: isYt
+                                isYoutube: isYt,
+                                movieKey: KeychainStore.shared.channelKey(ch)
                             )
                         } label: {
                             VStack(spacing: 12) {
                                 TvPosterImage(urlString: rec.logo, contentMode: .fit)
                                     .frame(width: 240, height: 136)
                                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                Text(rec.name)
+                                Text(SubtitleSanitizer.cleanMovieTitle(rec.name))
                                     .font(.callout.weight(.semibold))
                                     .foregroundColor(.white)
                                     .lineLimit(2)

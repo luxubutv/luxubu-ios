@@ -5,6 +5,7 @@ struct HomeView: View {
     @State private var showSettings = false
     @State private var selectedSource: SourceItem? = nil
     @State private var quickPlaySession: PlaybackRequest? = nil
+    @State private var allowanceWarning: String? = nil
 
     private let columns = [
         GridItem(.adaptive(minimum: 150, maximum: 220), spacing: 14)
@@ -27,7 +28,28 @@ struct HomeView: View {
                             errorBanner(err)
                         }
 
-                        if !appState.recents.isEmpty {
+                        if let warn = allowanceWarning ?? appState.accessRevokedBanner {
+                            HStack(spacing: 8) {
+                                Image(systemName: "lock.shield.fill")
+                                    .foregroundColor(.orange)
+                                Text(warn)
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundColor(.white)
+                                Spacer()
+                                Button {
+                                    allowanceWarning = nil
+                                    appState.accessRevokedBanner = nil
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.caption.weight(.bold))
+                                        .foregroundColor(LxbTheme.textSecondary)
+                                }
+                            }
+                            .padding(12)
+                            .lxbGlassCard(cornerRadius: 12)
+                        }
+
+                        if !authorizedRecents.isEmpty {
                             recentStrip
                         }
 
@@ -62,6 +84,22 @@ struct HomeView: View {
             }
             .fullScreenCover(item: $quickPlaySession) { req in
                 PlayerScreen(request: req)
+            }
+            .onChange(of: appState.sources) { latest in
+                if let active = selectedSource, !latest.contains(where: { $0.id == active.id }) {
+                    selectedSource = nil
+                    appState.accessRevokedBanner = "Nguồn \"\(active.name)\" hiện không còn khả dụng cho gói của bạn."
+                }
+                if let qp = quickPlaySession, !appState.isSourceAllowed(sourceId: qp.sourceId, movieProvider: qp.channel.searchProvider) {
+                    quickPlaySession = nil
+                    appState.accessRevokedBanner = "Nguồn đang xem đã bị thu hồi hoặc tạm ẩn."
+                }
+            }
+            .onChange(of: appState.needsActivation) { revoked in
+                if revoked {
+                    selectedSource = nil
+                    quickPlaySession = nil
+                }
             }
         }
         .navigationViewStyle(.stack)
@@ -135,6 +173,12 @@ struct HomeView: View {
         .lxbGlassCard(cornerRadius: 12)
     }
 
+    private var authorizedRecents: [FavoriteRecord] {
+        appState.recents.filter { rec in
+            appState.isSourceAllowed(sourceId: rec.sourceId, movieProvider: rec.searchProvider)
+        }
+    }
+
     private var recentStrip: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Xem gần đây")
@@ -142,8 +186,13 @@ struct HomeView: View {
                 .foregroundColor(.white)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 10) {
-                    ForEach(appState.recents.prefix(12)) { rec in
+                    ForEach(authorizedRecents.prefix(12)) { rec in
                         Button {
+                            guard appState.isSourceAllowed(sourceId: rec.sourceId, movieProvider: rec.searchProvider) else {
+                                allowanceWarning = "Nguồn phát này hiện không khả dụng với gói hiện tại."
+                                return
+                            }
+                            allowanceWarning = nil
                             let ch = rec.toChannelItem()
                             let lid = rec.sourceId.lowercased()
                             let isYt = lid == "highlight-test" || lid == "karaoke-test" || lid == "phimai-test" || lid.contains("youtube") || YoutubeResolver.extractVideoId(from: ch.url) != nil
@@ -159,14 +208,15 @@ struct HomeView: View {
                                 isTivi: isTv,
                                 isSports: isSp,
                                 isMovie: isMv,
-                                isYoutube: isYt
+                                isYoutube: isYt,
+                                movieKey: KeychainStore.shared.channelKey(ch)
                             )
                         } label: {
                             VStack(spacing: 6) {
                                 RemotePosterImage(urlString: rec.logo, contentMode: .fit)
                                     .frame(width: 116, height: 68)
                                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                                Text(rec.name)
+                                Text(SubtitleSanitizer.cleanMovieTitle(rec.name))
                                     .font(.caption.weight(.medium))
                                     .foregroundColor(.white)
                                     .lineLimit(2)

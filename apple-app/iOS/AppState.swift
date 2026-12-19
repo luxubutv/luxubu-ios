@@ -17,6 +17,9 @@ final class AppState: ObservableObject {
 
     @Published var pendingUpdate: IosUpdatePayload? = nil
     @Published var showUpdateSheet: Bool = false
+    @Published var updateRequired: Bool = false
+    @Published var accessRevokedBanner: String? = nil
+
     private var skippedUpdateThisSession: Bool = false
     private var heartbeatTask: Task<Void, Never>? = nil
     private var lastAccessCheckAt: Date = .distantPast
@@ -28,6 +31,7 @@ final class AppState: ObservableObject {
     func bootstrap() async {
         isLoading = true
         errorMessage = nil
+        accessRevokedBanner = nil
         LocalProxyServer.shared.startIfNeeded()
 
         do {
@@ -38,9 +42,15 @@ final class AppState: ObservableObject {
             lastAccessSignature = Self.accessSignature(for: access)
             startHeartbeatLoop()
 
-            if let upd = access.iosUpdate, upd.enabled == true, upd.updateAvailable == true, !skippedUpdateThisSession {
+            let isMandatory = (access.updateRequired == true)
+            if let upd = access.iosUpdate, upd.enabled == true,
+               (upd.updateAvailable == true || isMandatory),
+               (isMandatory || !skippedUpdateThisSession) {
                 pendingUpdate = upd
+                updateRequired = isMandatory
                 showUpdateSheet = true
+            } else if !isMandatory {
+                updateRequired = false
             }
 
             if access.ok {
@@ -50,6 +60,7 @@ final class AppState: ObservableObject {
                 activeHost = await BackendClient.shared.currentActiveHost()
             } else {
                 sources = []
+                await BackendClient.shared.clearAllowance()
                 needsActivation = true
                 activationMessage = access.message ?? "Vui lòng nhập mã kích hoạt."
             }
@@ -68,6 +79,9 @@ final class AppState: ObservableObject {
             lastAccessSignature = Self.accessSignature(for: res)
             if res.ok {
                 needsActivation = false
+                accessRevokedBanner = nil
+                // Clear stale playlist & allowance caches on re-activation so new VIP tier applies immediately
+                await BackendClient.shared.invalidateAllCaches()
                 startHeartbeatLoop()
                 let loaded = try await BackendClient.shared.fetchSources()
                 sources = loaded
@@ -92,6 +106,7 @@ final class AppState: ObservableObject {
     }
 
     func dismissUpdateForSession() {
+        guard !updateRequired else { return }
         skippedUpdateThisSession = true
         showUpdateSheet = false
     }
@@ -130,8 +145,16 @@ final class AppState: ObservableObject {
             let sig = Self.accessSignature(for: access)
             let changed = !lastAccessSignature.isEmpty && sig != lastAccessSignature
             lastAccessSignature = sig
+
+            if access.updateRequired == true, let upd = access.iosUpdate, upd.enabled == true {
+                pendingUpdate = upd
+                updateRequired = true
+                showUpdateSheet = true
+            }
+
             if !access.ok {
                 sources = []
+                await BackendClient.shared.clearAllowance()
                 needsActivation = true
                 activationMessage = access.message ?? "Mã kích hoạt đã hết hạn hoặc bị thu hồi."
             } else {
@@ -148,9 +171,36 @@ final class AppState: ObservableObject {
         }
     }
 
+    func isSourceAllowed(sourceId: String, movieProvider: String = "") -> Bool {
+        if needsActivation { return false }
+        guard !sources.isEmpty else { return false }
+        let lid = sourceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !lid.isEmpty && sources.contains(where: { $0.id.lowercased() == lid }) {
+            return true
+        }
+        let prov = movieProvider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !prov.isEmpty {
+            if prov == "hh3d" {
+                return sources.contains(where: { $0.isHh3d })
+            }
+            return sources.contains(where: { $0.movieProvider.lowercased() == prov })
+        }
+        return false
+    }
+
     func refreshLocalLists() {
         favorites = KeychainStore.shared.loadFavorites()
         recents = KeychainStore.shared.loadRecent()
+    }
+
+    func favorites(forSource source: SourceItem) -> [FavoriteRecord] {
+        let bucket = KeychainStore.shared.cinemaBucket(for: source.id, channel: nil)
+        return favorites.filter { KeychainStore.shared.cinemaBucket(for: $0) == bucket }
+    }
+
+    func recents(forSource source: SourceItem) -> [FavoriteRecord] {
+        let bucket = KeychainStore.shared.cinemaBucket(for: source.id, channel: nil)
+        return recents.filter { KeychainStore.shared.cinemaBucket(for: $0) == bucket }
     }
 
     func toggleFavorite(_ channel: ChannelItem, sourceId: String) -> Bool {

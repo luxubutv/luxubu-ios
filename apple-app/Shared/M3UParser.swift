@@ -255,12 +255,12 @@ public enum M3UParser {
         return nil
     }
 
+    private static let attrRegex = try! NSRegularExpression(pattern: #"([a-zA-Z0-9_-]+)="([^"]*)""#)
+
     private static func extractAttributes(_ text: String) -> [String: String] {
         var out: [String: String] = [:]
-        let pattern = #"([a-zA-Z0-9_-]+)="([^"]*)""#
-        guard let re = try? NSRegularExpression(pattern: pattern) else { return out }
         let ns = text as NSString
-        let matches = re.matches(in: text, range: NSRange(location: 0, length: ns.length))
+        let matches = attrRegex.matches(in: text, range: NSRange(location: 0, length: ns.length))
         for m in matches where m.numberOfRanges >= 3 {
             let k = ns.substring(with: m.range(at: 1)).lowercased()
             let v = ns.substring(with: m.range(at: 2))

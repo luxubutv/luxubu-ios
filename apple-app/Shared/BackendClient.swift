@@ -31,11 +31,26 @@ public actor BackendClient {
 
     private var activeHost: String
     private var retryPrimaryAfter: Date = .distantPast
-    private var film4kOrigin: String = "https://film4k.pl"
-    private var film4kGroupNames: [String: String] = [:]
+    private var film4kOrigin: String
+    private var film4kGroupNames: [String: String]
+    private var film4kDisplayLimits: [String: Int]
+    private var catalogRevision: String
+    private var hasFetchedSources: Bool = false
+    private var authorizedSourceIds: Set<String> = []
     private var authorizedMovieProviders: Set<String> = []
     private var lastFilm4kPingAt: Date = .distantPast
+    private var hh3dTicketUrl: String = ""
+    private var lastHh3dPingAt: Date = .distantPast
+    private var nguoncTicketUrl: String = ""
+    private var lastNguoncPingAt: Date = .distantPast
     private var sessionToken: String
+
+    private static let mamDataRe = try! NSRegularExpression(pattern: #"const\s+data\s*=\s*(\{[\s\S]*?\});"#)
+    private static let mamSeasonRe = try! NSRegularExpression(pattern: #"jw-season-label[^>]*data-number="(\d+)""#)
+    private static let mamNumRe = try! NSRegularExpression(pattern: #"(\d+)(?:[^0-9]*)$"#)
+
+    private static let diskSwrFreshTtlSec: TimeInterval = 300 // 5m before background revalidation
+    private static let diskSwrMaxAgeSec: TimeInterval = 1800 // 30m max stale serve
 
     private let session: URLSession
 
@@ -47,6 +62,18 @@ public actor BackendClient {
         }
         self.activeHost = Self.primaryHost
         self.sessionToken = KeychainStore.shared.loadSessionToken()
+        self.film4kOrigin = KeychainStore.shared.persistedFilm4kOrigin
+        self.film4kGroupNames = KeychainStore.shared.persistedFilm4kGroupNames
+        self.film4kDisplayLimits = KeychainStore.shared.persistedFilm4kDisplayLimits
+        self.catalogRevision = KeychainStore.shared.catalogRevision
+        self.hh3dTicketUrl = KeychainStore.shared.persistedHh3dTicketUrl
+        self.nguoncTicketUrl = KeychainStore.shared.persistedNguoncTicketUrl
+        if let savedIds = KeychainStore.shared.loadAuthorizedSourceIds(),
+           let savedProvs = KeychainStore.shared.loadAuthorizedMovieProviders() {
+            self.authorizedSourceIds = savedIds
+            self.authorizedMovieProviders = savedProvs
+            self.hasFetchedSources = true
+        }
 
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 15
@@ -60,7 +87,45 @@ public actor BackendClient {
     public func currentServerMode() -> ServerMode { .auto }
     public func currentFilm4kOrigin() -> String { film4kOrigin }
     public func currentFilm4kGroupNames() -> [String: String] { film4kGroupNames }
+    public func currentFilm4kDisplayLimits() -> [String: Int] { film4kDisplayLimits }
     public func currentToken() -> String { sessionToken }
+
+    public func clearAllowance() {
+        hasFetchedSources = false
+        authorizedSourceIds = []
+        authorizedMovieProviders = []
+        hh3dTicketUrl = ""
+        nguoncTicketUrl = ""
+        Hh3dResolver.shared.updateTicketUrl("")
+        Hh3dResolver.shared.updateNguoncTicketUrl("")
+        KeychainStore.shared.clearAllowance()
+    }
+
+    public func invalidateAllCaches() async {
+        Self.clearFilm4kDiskCache()
+        await Film4kResolver.shared.invalidatePlaylistCache()
+    }
+
+    public func updateCatalogRevision(_ rev: String?) async {
+        let next = (rev ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !next.isEmpty, next != catalogRevision else { return }
+        catalogRevision = next
+        KeychainStore.shared.catalogRevision = next
+        await invalidateAllCaches()
+    }
+
+    public func isSourceAllowed(sourceId: String, movieProvider: String = "") -> Bool {
+        guard hasFetchedSources else { return true }
+        let lid = sourceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !lid.isEmpty && authorizedSourceIds.contains(lid) {
+            return true
+        }
+        let prov = movieProvider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !prov.isEmpty && authorizedMovieProviders.contains(prov) {
+            return true
+        }
+        return false
+    }
 
     public func setServerMode(_ mode: ServerMode) {
         // Automatic Primary-first failover only (matches Android APK BackendFailover.java)
@@ -195,6 +260,9 @@ public actor BackendClient {
                     sessionToken = tok
                     KeychainStore.shared.saveSessionToken(tok)
                 }
+                if let rev = decoded.catalogRevision, !rev.isEmpty {
+                    await updateCatalogRevision(rev)
+                }
                 return decoded
             } catch {
                 lastError = error
@@ -210,8 +278,11 @@ public actor BackendClient {
         let deviceId = KeychainStore.shared.getOrCreateDeviceId()
         var lastError: Error?
 
+        // Pass &embed3d=1 on BOTH iOS and tvOS (Android APK v1.0.15 parity)
+        let sourcesQuery = "sportsBackend=1&movieFull=1&youtube=1&embed3d=1"
+
         for host in candidateHosts() {
-            guard let url = URL(string: "https://\(host)/getlink/sources.php?sportsBackend=1&movieFull=1&youtube=1") else { continue }
+            guard let url = URL(string: "https://\(host)/getlink/sources.php?\(sourcesQuery)") else { continue }
             do {
                 var (data, http) = try await executeAuthedGet(url: url, deviceId: deviceId, token: sessionToken)
                 if (http.statusCode == 401 || http.statusCode == 403), isJsonError(data) {
@@ -222,13 +293,19 @@ public actor BackendClient {
                     } else {
                         // Genuine activation/permission denial from server: do NOT falsely fail over to Standby.
                         markSuccess(host)
+                        hasFetchedSources = true
+                        authorizedSourceIds = []
                         authorizedMovieProviders = []
+                        KeychainStore.shared.clearAllowance()
                         throw URLError(.userAuthenticationRequired)
                     }
                 }
                 if (http.statusCode == 401 || http.statusCode == 403), isJsonError(data) {
                     markSuccess(host)
+                    hasFetchedSources = true
+                    authorizedSourceIds = []
                     authorizedMovieProviders = []
+                    KeychainStore.shared.clearAllowance()
                     throw URLError(.userAuthenticationRequired)
                 }
                 guard http.statusCode == 200 else {
@@ -241,9 +318,16 @@ public actor BackendClient {
                     continue
                 }
                 markSuccess(host)
-                absorbFilm4kConfig(jsonObj)
+                await absorbFilm4kConfig(jsonObj)
                 let parsed = parseSourcesArray(rawSources, activeHost: host)
+                hasFetchedSources = true
+                authorizedSourceIds = Set(parsed.map { $0.id.lowercased() })
                 authorizedMovieProviders = Set(parsed.compactMap { $0.movieProvider.isEmpty ? nil : $0.movieProvider.lowercased() })
+                KeychainStore.shared.saveSourceAllowance(sourceIds: authorizedSourceIds, movieProviders: authorizedMovieProviders)
+                hh3dTicketUrl = parsed.first(where: { $0.id.lowercased() == "movie-hh3d-test" })?.url ?? ""
+                Hh3dResolver.shared.updateTicketUrl(hh3dTicketUrl)
+                nguoncTicketUrl = parsed.first(where: { $0.id.lowercased() == "movie-nguonc-test" })?.url ?? ""
+                Hh3dResolver.shared.updateNguoncTicketUrl(nguoncTicketUrl)
                 return parsed
             } catch {
                 lastError = error
@@ -253,12 +337,25 @@ public actor BackendClient {
         throw lastError ?? URLError(.cannotLoadFromNetwork)
     }
 
-    private func absorbFilm4kConfig(_ obj: [String: Any]) {
+    private func absorbFilm4kConfig(_ obj: [String: Any]) async {
+        if let rev = obj["catalogRevision"] as? String, !rev.isEmpty {
+            await updateCatalogRevision(rev)
+        }
         if let ori = obj["film4kOrigin"] as? String {
             let trimmed = ori.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             if trimmed.hasPrefix("https://") || trimmed.hasPrefix("http://") {
-                film4kOrigin = trimmed
+                if trimmed != film4kOrigin {
+                    film4kOrigin = trimmed
+                    KeychainStore.shared.persistedFilm4kOrigin = trimmed
+                    await invalidateAllCaches()
+                }
             }
+        }
+        if let hh3dCfg = obj["hh3dConfig"] as? [String: Any] {
+            Hh3dResolver.shared.updateConfig(hh3dCfg)
+        }
+        if let nguoncCfg = obj["nguoncConfig"] as? [String: Any] {
+            Hh3dResolver.shared.updateNguoncConfig(nguoncCfg)
         }
         if let map = obj["film4kGroupNames"] as? [String: Any] {
             var next: [String: String] = [:]
@@ -267,7 +364,22 @@ public actor BackendClient {
                     next[k] = s.trimmingCharacters(in: .whitespaces)
                 }
             }
-            if !next.isEmpty { film4kGroupNames = next }
+            if !next.isEmpty {
+                film4kGroupNames = next
+                KeychainStore.shared.persistedFilm4kGroupNames = next
+            }
+        }
+        if let limMap = obj["film4kDisplayLimits"] as? [String: Any] {
+            var nextLim: [String: Int] = [:]
+            for (k, v) in limMap {
+                if let n = v as? Int, n >= 1 {
+                    nextLim[k] = n
+                } else if let n = v as? NSNumber, n.intValue >= 1 {
+                    nextLim[k] = n.intValue
+                }
+            }
+            film4kDisplayLimits = nextLim
+            KeychainStore.shared.persistedFilm4kDisplayLimits = nextLim
         }
     }
 
@@ -304,6 +416,7 @@ public actor BackendClient {
             else if lowerId.contains("hihi") { movieProvider = "hihi" }
             else if lowerId.contains("nguonphim") || lowerId.contains("np") { movieProvider = "np" }
             else if lowerId.contains("cobe") { movieProvider = "cobe" }
+            else if lowerId.contains("nguonc") { movieProvider = "nguonc" }
 
             var searchUrl: String? = nil
             if let s = item["searchUrl"] as? String, !s.isEmpty {
@@ -330,29 +443,111 @@ public actor BackendClient {
         return out
     }
 
+    // MARK: - Film4k Disk SWR Cache & Off-Actor M3U Parsing
+
+    private struct Film4kDiskMeta: Codable {
+        let catalogRevision: String
+        let origin: String
+        let savedAt: TimeInterval
+    }
+
+    private static func film4kDiskCacheUrls() -> (m3u: URL, meta: URL)? {
+        guard let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
+        return (
+            dir.appendingPathComponent("film4k_playlist_v2.m3u"),
+            dir.appendingPathComponent("film4k_playlist_v2.meta")
+        )
+    }
+
+    private static func readFilm4kDiskCache(expectedRev: String, expectedOrigin: String) -> (m3u: String, age: TimeInterval)? {
+        guard let urls = film4kDiskCacheUrls(),
+              let metaData = try? Data(contentsOf: urls.meta),
+              let meta = try? JSONDecoder().decode(Film4kDiskMeta.self, from: metaData) else {
+            return nil
+        }
+        if !expectedRev.isEmpty && meta.catalogRevision != expectedRev {
+            clearFilm4kDiskCache()
+            return nil
+        }
+        if !expectedOrigin.isEmpty && meta.origin != expectedOrigin {
+            return nil
+        }
+        let age = Date().timeIntervalSince1970 - meta.savedAt
+        guard age >= 0 && age <= diskSwrMaxAgeSec,
+              let m3u = try? String(contentsOf: urls.m3u, encoding: .utf8),
+              m3u.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("#EXTM3U") else {
+            return nil
+        }
+        return (m3u, age)
+    }
+
+    private static func writeFilm4kDiskCache(_ m3u: String, rev: String, origin: String) {
+        guard let urls = film4kDiskCacheUrls(),
+              m3u.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("#EXTM3U") else { return }
+        let meta = Film4kDiskMeta(catalogRevision: rev, origin: origin, savedAt: Date().timeIntervalSince1970)
+        try? m3u.write(to: urls.m3u, atomically: true, encoding: .utf8)
+        if let metaData = try? JSONEncoder().encode(meta) {
+            try? metaData.write(to: urls.meta, options: .atomic)
+        }
+    }
+
+    private static func clearFilm4kDiskCache() {
+        guard let urls = film4kDiskCacheUrls() else { return }
+        try? FileManager.default.removeItem(at: urls.m3u)
+        try? FileManager.default.removeItem(at: urls.meta)
+    }
+
+    private func fetchFilm4kPlaylistFreshText(source: SourceItem, forceFresh: Bool) async throws -> String {
+        let isR2Endpoint = source.url.lowercased().contains("/getlink/film4k-playlist.php")
+        if isR2Endpoint {
+            if let data = try? await fetchBackendOrExternal(rawUrl: source.url, expectM3U: true),
+               let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1),
+               text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("#EXTM3U") {
+                Self.writeFilm4kDiskCache(text, rev: catalogRevision, origin: film4kOrigin)
+                return text
+            }
+            // Automatic fallback to on-device Film4kResolver when R2 playlist endpoint fails!
+        }
+
+        let m3u = try await Film4kResolver.shared.buildFullPlaylistM3u(
+            origin: film4kOrigin,
+            customGroupNames: film4kGroupNames,
+            customDisplayLimits: film4kDisplayLimits,
+            backendHost: activeHost,
+            forceFresh: forceFresh
+        )
+        Self.writeFilm4kDiskCache(m3u, rev: catalogRevision, origin: film4kOrigin)
+        let byteCount = m3u.utf8.count
+        let signedUrl = source.url
+        Task(priority: .utility) {
+            await self.sendFilm4kStatsPing(sourceUrl: signedUrl, bytes: byteCount)
+        }
+        return m3u
+    }
+
     // MARK: - Playlist Loading
 
     public func fetchPlaylist(source: SourceItem, forceFresh: Bool = false) async throws -> ParsedM3U {
         if source.isFilm4k {
-            let m3u = try await Film4kResolver.shared.buildFullPlaylistM3u(
-                origin: film4kOrigin,
-                customGroupNames: film4kGroupNames,
-                backendHost: activeHost,
-                forceFresh: forceFresh
-            )
-            let byteCount = m3u.utf8.count
-            let signedUrl = source.url
-            Task(priority: .utility) {
-                await self.sendFilm4kStatsPing(sourceUrl: signedUrl, bytes: byteCount)
+            if !forceFresh, let cached = Self.readFilm4kDiskCache(expectedRev: catalogRevision, expectedOrigin: film4kOrigin) {
+                if cached.age >= Self.diskSwrFreshTtlSec {
+                    let srcCopy = source
+                    Task(priority: .utility) {
+                        _ = try? await self.fetchFilm4kPlaylistFreshText(source: srcCopy, forceFresh: true)
+                    }
+                }
+                let text = cached.m3u
+                return await Task.detached(priority: .userInitiated) { M3UParser.parse(text) }.value
             }
-            return M3UParser.parse(m3u)
+            let text = try await fetchFilm4kPlaylistFreshText(source: source, forceFresh: forceFresh)
+            return await Task.detached(priority: .userInitiated) { M3UParser.parse(text) }.value
         }
 
         let data = try await fetchBackendOrExternal(rawUrl: source.url, expectM3U: true)
         guard let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
             throw URLError(.cannotDecodeContentData)
         }
-        return M3UParser.parse(text)
+        return await Task.detached(priority: .userInitiated) { M3UParser.parse(text) }.value
     }
 
     // MARK: - Episodes & Search
@@ -374,6 +569,20 @@ public actor BackendClient {
                 rawData = Data((payloadStr.removingPercentEncoding ?? payloadStr).utf8)
             }
             return try parseWatchFilmDetail(from: rawData)
+        }
+
+        if Hh3dResolver.isNguoncWatchUrl(episodesUrl) {
+            Task(priority: .utility) {
+                await self.sendNguoncStatsPing(bytes: 4096)
+            }
+            return try await Hh3dResolver.shared.fetchNguoncEpisodes(watchUrl: episodesUrl)
+        }
+
+        if Hh3dResolver.isWatchUrl(episodesUrl) {
+            Task(priority: .utility) {
+                await self.sendHh3dStatsPing(bytes: 4096)
+            }
+            return try await Hh3dResolver.shared.fetchEpisodes(watchUrl: episodesUrl)
         }
 
         if let u = URL(string: episodesUrl),
@@ -429,18 +638,27 @@ public actor BackendClient {
         return nil
     }
 
-    // MARK: - Android-Parity 7-Cinema Search & YouTube Online Search
+    // MARK: - Android-Parity 8-Cinema Search & YouTube Online Search
 
     public func searchAllCinemas(query: String, scope: String = "all", page: Int = 1) async -> CinemaSearchResponse {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return CinemaSearchResponse(items: [], hasMore: false, failedProviders: []) }
         let p = max(1, page)
-        let allOrder = ["film4k", "kk", "mam", "vs", "hihi", "np", "cobe"]
-        let requested: [String] = (scope.isEmpty || scope == "all") ? allOrder : [scope.lowercased()]
+        let allOrder = ["film4k", "kk", "mam", "vs", "hihi", "np", "cobe", "nguonc"]
+        let rap1To6Order = ["kk", "mam", "vs", "hihi", "np", "cobe"]
+        let normScope = scope.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let requested: [String]
+        if normScope.isEmpty || normScope == "all" {
+            requested = allOrder
+        } else if normScope == "rap1to6" {
+            requested = rap1To6Order
+        } else {
+            requested = [normScope]
+        }
         // Strictly respect Admin hide/show & 3-tier key permissions from sources.php!
-        let targets: [String] = authorizedMovieProviders.isEmpty
-            ? requested
-            : requested.filter { authorizedMovieProviders.contains($0) }
+        let targets: [String] = hasFetchedSources
+            ? requested.filter { authorizedMovieProviders.contains($0) }
+            : requested
         guard !targets.isEmpty else { return CinemaSearchResponse(items: [], hasMore: false, failedProviders: []) }
 
         var perProvider = Array(repeating: (rows: [ChannelItem](), more: false, ok: false, prov: ""), count: targets.count)
@@ -613,6 +831,14 @@ public actor BackendClient {
             return (rows, p < totalPages)
         }
 
+        if provider == "nguonc" {
+            let hits = try await Hh3dResolver.shared.searchNguoncMovies(query: query)
+            let rows = hits.enumerated().map { idx, it in
+                makeSearchChannel(provider: "nguonc", slug: it.slug, title: it.title, poster: it.poster, lang: it.badge, year: "", idx: idx)
+            }
+            return (rows, false)
+        }
+
         if provider == "film4k" {
             if let items = try? await Film4kResolver.shared.search(origin: film4kOrigin, query: query, page: p) {
                 let rows = items.enumerated().map { idx, it in
@@ -655,8 +881,23 @@ public actor BackendClient {
         let prov = ch.searchProvider.lowercased()
         let slug = ch.searchSlug.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prov.isEmpty, !slug.isEmpty else { throw URLError(.badURL) }
-        if !authorizedMovieProviders.isEmpty && !authorizedMovieProviders.contains(prov) {
+        if prov == "hh3d" {
+            if hasFetchedSources && !authorizedSourceIds.contains("movie-hh3d-test") {
+                throw URLError(.noPermissionsToReadFile)
+            }
+            let watchUrl = ch.episodesUrl ?? ch.url
+            return try await fetchEpisodes(episodesUrl: watchUrl)
+        }
+        if hasFetchedSources && !authorizedMovieProviders.contains(prov) {
             throw URLError(.noPermissionsToReadFile)
+        }
+
+        if prov == "nguonc" {
+            Task(priority: .utility) {
+                await self.sendNguoncStatsPing(bytes: 4096)
+            }
+            let enc = slug.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? slug
+            return try await Hh3dResolver.shared.fetchNguoncEpisodes(watchUrl: "https://nguonc.luxubu.local/watch?menu=search&slug=\(enc)")
         }
 
         if prov == "film4k" {
@@ -690,9 +931,9 @@ public actor BackendClient {
             let versions = [(1, "Vietsub"), (2, "Thuyết minh"), (3, "Lồng tiếng")]
             var eps: [EpisodeItem] = []
             var seenUrls = Set<String>()
-            let dataRe = try? NSRegularExpression(pattern: #"const\s+data\s*=\s*(\{[\s\S]*?\});"#)
-            let seasonRe = try? NSRegularExpression(pattern: #"jw-season-label[^>]*data-number="(\d+)""#)
-            let numRe = try? NSRegularExpression(pattern: #"(\d+)(?:[^0-9]*)$"#)
+            let dataRe = Self.mamDataRe
+            let seasonRe = Self.mamSeasonRe
+            let numRe = Self.mamNumRe
 
             for (ver, verLabel) in versions {
                 var season = 0
@@ -711,7 +952,7 @@ public actor BackendClient {
                           let http = resp as? HTTPURLResponse, http.statusCode == 200,
                           let html = String(data: raw, encoding: .utf8) else { break }
                     let ns = html as NSString
-                    guard let m = dataRe?.firstMatch(in: html, range: NSRange(location: 0, length: ns.length)),
+                    guard let m = dataRe.firstMatch(in: html, range: NSRange(location: 0, length: ns.length)),
                           m.numberOfRanges >= 2 else { break }
                     let jsonStr = ns.substring(with: m.range(at: 1))
                     guard let jData = jsonStr.data(using: .utf8),
@@ -721,7 +962,7 @@ public actor BackendClient {
                           link.lowercased().hasPrefix("http"), link.lowercased().contains(".m3u8") else { break }
                     if seenUrls.insert(link).inserted {
                         var curS = season
-                        if curS <= 0, let sm = seasonRe?.firstMatch(in: html, range: NSRange(location: 0, length: ns.length)), sm.numberOfRanges >= 2 {
+                        if curS <= 0, let sm = seasonRe.firstMatch(in: html, range: NSRange(location: 0, length: ns.length)), sm.numberOfRanges >= 2 {
                             curS = Int(ns.substring(with: sm.range(at: 1))) ?? 1
                         }
                         if curS <= 0 { curS = 1 }
@@ -729,7 +970,7 @@ public actor BackendClient {
                         if curN <= 0 {
                             let labelStr = (epObj["slug"] as? String) ?? (epObj["name"] as? String) ?? ""
                             let lns = labelStr as NSString
-                            if let nm = numRe?.firstMatch(in: labelStr, range: NSRange(location: 0, length: lns.length)), nm.numberOfRanges >= 2 {
+                            if let nm = numRe.firstMatch(in: labelStr, range: NSRange(location: 0, length: lns.length)), nm.numberOfRanges >= 2 {
                                 curN = Int(lns.substring(with: nm.range(at: 1))) ?? (step + 1)
                             } else {
                                 curN = step + 1
@@ -951,6 +1192,54 @@ public actor BackendClient {
         let now = Date()
         guard now.timeIntervalSince(lastFilm4kPingAt) >= 60 else { return }
         lastFilm4kPingAt = now
+        var targetUrl = sourceUrl
+        if var comps = URLComponents(string: sourceUrl), Self.isBackendHost(comps.host) {
+            comps.host = activeHost
+            if let rebuilt = comps.url?.absoluteString {
+                targetUrl = rebuilt
+            }
+        }
+        let sep = targetUrl.contains("?") ? "&" : "?"
+        let safeBytes = max(0, min(10_000_000, bytes))
+        guard let url = URL(string: "\(targetUrl)\(sep)ping=1&bytes=\(safeBytes)") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 5
+        _ = try? await session.data(for: req)
+    }
+
+    public func sendHh3dStatsPing(bytes: Int = 4096) async {
+        let sourceUrl = hh3dTicketUrl
+        guard !sourceUrl.isEmpty,
+              sourceUrl.contains("id=movie-hh3d-test"),
+              !sourceUrl.contains("ping=1") else { return }
+        let now = Date()
+        guard now.timeIntervalSince(lastHh3dPingAt) >= 45 else { return }
+        lastHh3dPingAt = now
+        var targetUrl = sourceUrl
+        if var comps = URLComponents(string: sourceUrl), Self.isBackendHost(comps.host) {
+            comps.host = activeHost
+            if let rebuilt = comps.url?.absoluteString {
+                targetUrl = rebuilt
+            }
+        }
+        let sep = targetUrl.contains("?") ? "&" : "?"
+        let safeBytes = max(0, min(10_000_000, bytes))
+        guard let url = URL(string: "\(targetUrl)\(sep)ping=1&bytes=\(safeBytes)") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 5
+        _ = try? await session.data(for: req)
+    }
+
+    public func sendNguoncStatsPing(bytes: Int = 4096) async {
+        let sourceUrl = nguoncTicketUrl
+        guard !sourceUrl.isEmpty,
+              sourceUrl.contains("id=movie-nguonc-test"),
+              !sourceUrl.contains("ping=1") else { return }
+        let now = Date()
+        guard now.timeIntervalSince(lastNguoncPingAt) >= 45 else { return }
+        lastNguoncPingAt = now
         var targetUrl = sourceUrl
         if var comps = URLComponents(string: sourceUrl), Self.isBackendHost(comps.host) {
             comps.host = activeHost

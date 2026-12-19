@@ -105,6 +105,18 @@ public struct SourceItem: Identifiable, Hashable, Codable, Sendable {
         self.movieProvider = movieProvider
         self.searchUrl = searchUrl
     }
+
+    public var isHh3d: Bool {
+        let lid = id.lowercased()
+        let lu = url.lowercased()
+        return lid == "movie-hh3d-test" || lu.contains("id=movie-hh3d-test")
+    }
+
+    public var isNguonc: Bool {
+        let lid = id.lowercased()
+        let lu = url.lowercased()
+        return lid == "movie-nguonc-test" || lu.contains("id=movie-nguonc-test") || movieProvider.lowercased() == "nguonc"
+    }
 }
 
 public struct ChannelItem: Identifiable, Hashable, Codable, Sendable {
@@ -215,14 +227,15 @@ public struct CinemaProviderOption: Identifiable, Hashable, Sendable {
     public let fullLabel: String
 
     public static let allOptions: [CinemaProviderOption] = [
-        CinemaProviderOption(id: "all", shortLabel: "Cả 7 rạp", fullLabel: "Tìm cả 7 rạp"),
+        CinemaProviderOption(id: "all", shortLabel: "Cả 8 rạp", fullLabel: "Tìm cả 8 rạp"),
         CinemaProviderOption(id: "kk", shortLabel: "Rạp 1", fullLabel: "Rạp 1 (KKPhim)"),
         CinemaProviderOption(id: "mam", shortLabel: "Rạp 2", fullLabel: "Rạp 2 (Mầm Phim)"),
         CinemaProviderOption(id: "vs", shortLabel: "Rạp 3", fullLabel: "Rạp 3 (VSMOV)"),
         CinemaProviderOption(id: "hihi", shortLabel: "Rạp 4", fullLabel: "Rạp 4 (HiHiPhim)"),
-        CinemaProviderOption(id: "np", shortLabel: "Rạp 5", fullLabel: "Rạp 5 (Nguồn Phim)"),
+        CinemaProviderOption(id: "np", shortLabel: "Rạp 5", fullLabel: "Rạp 5"),
         CinemaProviderOption(id: "cobe", shortLabel: "Rạp 6", fullLabel: "Rạp 6 (Cô Bé Phim)"),
-        CinemaProviderOption(id: "film4k", shortLabel: "Rạp 7", fullLabel: "Rạp 7 (Film4k)")
+        CinemaProviderOption(id: "film4k", shortLabel: "Rạp 7", fullLabel: "Rạp 7 (Film4k)"),
+        CinemaProviderOption(id: "nguonc", shortLabel: "Rạp 8", fullLabel: "Rạp 8")
     ]
 
     public static func shortName(for provider: String) -> String {
@@ -234,6 +247,8 @@ public struct CinemaProviderOption: Identifiable, Hashable, Sendable {
         case "np", "nguonphim": return "Rạp 5"
         case "cobe": return "Rạp 6"
         case "film4k": return "Rạp 7"
+        case "nguonc": return "Rạp 8"
+        case "hh3d": return "Hoạt Hình 3D"
         default: return "Rạp phim"
         }
     }
@@ -286,6 +301,30 @@ public struct ResumeRecord: Codable, Sendable {
     public let positionSeconds: Double
     public let durationSeconds: Double
     public let updatedAt: TimeInterval
+}
+
+public struct SeriesResumeRecord: Codable, Sendable {
+    public let movieKey: String
+    public let episodeIndex: Int
+    public let episodeUrl: String
+    public let episodeName: String
+    public let positionSeconds: Double
+    public let durationSeconds: Double
+    public let updatedAt: TimeInterval
+}
+
+public struct Hh3dSiteInfo: Identifiable, Hashable, Codable, Sendable {
+    public let id: String
+    public let name: String
+    public let origin: String
+    public let listPath: String
+
+    public init(id: String, name: String, origin: String, listPath: String) {
+        self.id = id
+        self.name = name
+        self.origin = origin
+        self.listPath = listPath
+    }
 }
 
 public struct FavoriteRecord: Identifiable, Codable, Hashable, Sendable {

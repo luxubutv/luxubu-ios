@@ -10,8 +10,13 @@ struct TvPlayerScreen: View {
 
     @StateObject private var controller = TvNativePlayerController()
     @State private var currentChannel: ChannelItem
+    @State private var currentSourceId: String
+    @State private var currentMovieKey: String
     @State private var episodes: [EpisodeItem]
     @State private var currentEpIndex: Int
+    @State private var showEpisodePicker: Bool = false
+    @State private var showDrawer: Bool = false
+    @State private var showCinema1To6Fallback: Bool = false
     @State private var showNextToast: String? = nil
     @State private var lastAutoAdvanceAt: Date = .distantPast
     @State private var channelSwitchTask: Task<Void, Never>? = nil
@@ -19,6 +24,8 @@ struct TvPlayerScreen: View {
     init(request: TvPlaybackRequest) {
         self.request = request
         _currentChannel = State(initialValue: request.channel)
+        _currentSourceId = State(initialValue: request.sourceId)
+        _currentMovieKey = State(initialValue: request.movieKey)
         _episodes = State(initialValue: request.episodes)
         _currentEpIndex = State(initialValue: request.currentEpisodeIndex)
     }
@@ -27,6 +34,10 @@ struct TvPlayerScreen: View {
         if request.isTivi { return true }
         if request.isSports && !currentChannel.isSportsSeekable { return true }
         return false
+    }
+
+    private var sanitizedSubtitle: String {
+        SubtitleSanitizer.sanitizeCastSubtitle(currentChannel.group)
     }
 
     var body: some View {
@@ -39,16 +50,43 @@ struct TvPlayerScreen: View {
                 availableQualities: controller.availableQualities,
                 selectedQuality: controller.selectedQuality,
                 detectedResolutionLabel: controller.detectedResolutionLabel,
+                availableSubtitles: controller.availableSubtitles,
+                selectedSubtitleId: controller.selectedSubtitleId,
+                availableAudios: controller.availableAudios,
+                selectedAudioId: controller.selectedAudioId,
                 playbackRate: controller.playbackRate,
                 canGoPrevious: canGoPrevious,
                 canGoNext: canGoNext,
+                listMenuTitle: episodes.count >= 2 ? "Chọn tập" : (request.isMovie ? "Danh sách phim" : "Danh sách kênh"),
+                suggestCinema1To6Fallback: controller.suggestCinema1To6Fallback && !isLiveStream,
                 onSelectQuality: { opt in
                     let msg = controller.selectQuality(opt)
                     flashToast(msg ?? "Độ phân giải: \(opt.label)")
                 },
+                onSelectSubtitle: { subId in
+                    if let msg = controller.selectSubtitle(id: subId) {
+                        flashToast(msg)
+                    }
+                },
+                onSelectAudio: { audioId in
+                    if let msg = controller.selectAudio(id: audioId) {
+                        flashToast(msg)
+                    }
+                },
                 onSelectSpeed: { rate in
                     controller.setPlaybackSpeed(rate)
                     flashToast("Tốc độ phát: \(String(format: "%.2g×", rate))")
+                },
+                onOpenList: {
+                    if episodes.count >= 2 {
+                        showEpisodePicker = true
+                    } else {
+                        showDrawer = true
+                    }
+                },
+                onOpenCinema1To6Fallback: {
+                    controller.player.pause()
+                    showCinema1To6Fallback = true
                 },
                 onPrevious: { goPrevious() },
                 onNext: { goNext() }
@@ -87,7 +125,7 @@ struct TvPlayerScreen: View {
 
             if let err = controller.errorMessage {
                 ZStack {
-                    Color.black.opacity(0.75).ignoresSafeArea()
+                    Color.black.opacity(0.78).ignoresSafeArea()
                     VStack(spacing: 24) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.system(size: 56))
@@ -100,7 +138,7 @@ struct TvPlayerScreen: View {
                             .font(.body)
                             .foregroundColor(TvTheme.textSecondary)
                             .multilineTextAlignment(.center)
-                            .frame(maxWidth: 760)
+                            .frame(maxWidth: 820)
                         HStack(spacing: 20) {
                             Button {
                                 loadCurrentStream()
@@ -112,6 +150,23 @@ struct TvPlayerScreen: View {
                                     .padding(.vertical, 14)
                             }
                             .buttonStyle(TvFocusCardStyle(active: true, cornerRadius: 16))
+
+                            if (controller.isFilm4kPlayback || controller.isEmbedFallbackSuggested) && !isLiveStream {
+                                Button {
+                                    controller.player.pause()
+                                    showCinema1To6Fallback = true
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        Image(systemName: "arrow.triangle.swap")
+                                        Text("Chuyển sang bản ở Rạp 1–6")
+                                    }
+                                    .font(.headline)
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 30)
+                                    .padding(.vertical, 14)
+                                }
+                                .buttonStyle(TvFocusCardStyle(active: true, cornerRadius: 16, focusBorderColor: TvTheme.skyBlue))
+                            }
 
                             if canGoNext {
                                 Button {
@@ -159,13 +214,75 @@ struct TvPlayerScreen: View {
             controller.stopAndSave()
             dismiss()
         }
+        .onChange(of: appState.needsActivation) { revoked in
+            if revoked {
+                controller.stopAndSave()
+                dismiss()
+            }
+        }
+        .onChange(of: appState.sources) { _ in
+            if !appState.isSourceAllowed(sourceId: currentSourceId, movieProvider: currentChannel.searchProvider) {
+                controller.stopAndSave()
+                dismiss()
+            }
+        }
+        .fullScreenCover(isPresented: $showEpisodePicker) {
+            TvEpisodesSheetView(
+                channel: currentChannel,
+                sourceId: currentSourceId,
+                detail: WatchFilmDetail(
+                    title: SubtitleSanitizer.cleanMovieTitle(currentChannel.name),
+                    poster: currentChannel.logo,
+                    episodes: episodes,
+                    firstUrl: episodes.first?.url ?? currentChannel.url
+                ),
+                movieKey: currentMovieKey,
+                activeEpisodeIndex: currentEpIndex,
+                onSelectEpisode: { idx in
+                    showEpisodePicker = false
+                    currentEpIndex = idx
+                    loadCurrentStream()
+                }
+            )
+        }
+        .fullScreenCover(isPresented: $showDrawer) {
+            let windowed = SubtitleSanitizer.centeredChannelWindow(
+                request.siblingChannels.isEmpty ? [currentChannel] : request.siblingChannels,
+                currentId: currentChannel.id,
+                maxCount: 160
+            )
+            TvPlayerListSheet(
+                title: request.isMovie ? "Danh sách phim" : "Danh sách kênh / mục",
+                channels: windowed,
+                currentChannelId: currentChannel.id,
+                onPickChannel: { ch in
+                    showDrawer = false
+                    switchToChannel(ch)
+                }
+            )
+        }
+        .fullScreenCover(isPresented: $showCinema1To6Fallback) {
+            TvCinema1To6FallbackSheet(
+                initialQuery: SubtitleSanitizer.extractFallbackSearchQuery(currentChannel.name),
+                onSelectMovie: { ch, detail in
+                    currentChannel = ch
+                    currentMovieKey = KeychainStore.shared.channelKey(ch)
+                    episodes = detail.episodes
+                    currentEpIndex = 0
+                    appState.recordWatched(ch, sourceId: currentSourceId)
+                    loadCurrentStream()
+                }
+            )
+        }
     }
 
     private var displayTitle: String {
+        let cleanName = SubtitleSanitizer.cleanMovieTitle(currentChannel.name)
         if episodes.indices.contains(currentEpIndex) && episodes.count > 1 {
-            return "\(currentChannel.name) · \(episodes[currentEpIndex].name)"
+            let cleanEp = SubtitleSanitizer.sanitizeCastSubtitle(episodes[currentEpIndex].name)
+            return cleanEp.isEmpty ? cleanName : "\(cleanName) · \(cleanEp)"
         }
-        return currentChannel.name
+        return cleanName
     }
 
     private var canGoPrevious: Bool {
@@ -187,7 +304,7 @@ struct TvPlayerScreen: View {
     private func goPrevious() {
         if episodes.count > 1 && currentEpIndex > 0 {
             currentEpIndex -= 1
-            flashToast("Đang chuyển sang \(episodes[currentEpIndex].name)...")
+            flashToast("Đang chuyển sang \(SubtitleSanitizer.sanitizeCastSubtitle(episodes[currentEpIndex].name))...")
             loadCurrentStream()
         } else if let idx = request.siblingChannels.firstIndex(where: { $0.id == currentChannel.id }), idx > 0 {
             switchToChannel(request.siblingChannels[idx - 1])
@@ -197,7 +314,7 @@ struct TvPlayerScreen: View {
     private func goNext() {
         if episodes.count > 1 && currentEpIndex + 1 < episodes.count {
             currentEpIndex += 1
-            flashToast("Đang chuyển sang \(episodes[currentEpIndex].name)...")
+            flashToast("Đang chuyển sang \(SubtitleSanitizer.sanitizeCastSubtitle(episodes[currentEpIndex].name))...")
             loadCurrentStream()
         } else if let idx = request.siblingChannels.firstIndex(where: { $0.id == currentChannel.id }),
                   idx + 1 < request.siblingChannels.count {
@@ -208,10 +325,11 @@ struct TvPlayerScreen: View {
     private func switchToChannel(_ ch: ChannelItem) {
         channelSwitchTask?.cancel()
         currentChannel = ch
+        currentMovieKey = KeychainStore.shared.channelKey(ch)
         episodes = []
         currentEpIndex = 0
-        appState.recordWatched(ch, sourceId: request.sourceId)
-        flashToast("Đang chuyển sang: \(ch.name)")
+        appState.recordWatched(ch, sourceId: currentSourceId)
+        flashToast("Đang chuyển sang: \(SubtitleSanitizer.cleanMovieTitle(ch.name))")
 
         if !ch.searchProvider.isEmpty && !ch.searchSlug.isEmpty {
             controller.isBuffering = true
@@ -226,7 +344,7 @@ struct TvPlayerScreen: View {
                 } catch {
                     guard !Task.isCancelled else { return }
                     controller.isBuffering = false
-                    controller.errorMessage = "Không tải được tập phim cho \(ch.name)."
+                    controller.errorMessage = "Không tải được tập phim cho \(SubtitleSanitizer.cleanMovieTitle(ch.name))."
                 }
             }
             return
@@ -251,7 +369,6 @@ struct TvPlayerScreen: View {
         loadCurrentStream()
     }
 
-    /// Auto-next upon video completion across All 7 Cinemas, Sports (Highlights & Full Matches), and YouTube!
     private func advanceNextIfPossible() {
         let now = Date()
         guard now.timeIntervalSince(lastAutoAdvanceAt) >= 1.5 else { return }
@@ -288,12 +405,27 @@ struct TvPlayerScreen: View {
             return
         }
 
+        if episodes.count > 1, let epName {
+            KeychainStore.shared.saveSeriesResume(
+                movieKey: currentMovieKey,
+                episodeIndex: currentEpIndex,
+                episodeUrl: targetUrl,
+                episodeName: epName,
+                positionSec: KeychainStore.shared.loadResumePosition(url: targetUrl),
+                durationSec: 0
+            )
+        }
+
         controller.play(
             rawUrl: targetUrl,
             title: displayTitle,
-            subtitle: currentChannel.group,
+            subtitle: sanitizedSubtitle,
             poster: currentChannel.logo,
+            movieKey: currentMovieKey,
+            episodeIndex: currentEpIndex,
             episodeName: epName,
+            sourceId: currentSourceId,
+            isLiveStream: isLiveStream,
             referer: currentChannel.referer,
             origin: currentChannel.origin,
             userAgent: currentChannel.userAgent,
@@ -304,6 +436,17 @@ struct TvPlayerScreen: View {
     }
 }
 
+struct TvSubtitleTrackOption: Identifiable, Equatable {
+    let id: String
+    let label: String
+    let isOff: Bool
+}
+
+struct TvAudioTrackOption: Identifiable, Equatable {
+    let id: String
+    let label: String
+}
+
 @MainActor
 final class TvNativePlayerController: ObservableObject {
     let player = AVPlayer()
@@ -312,9 +455,28 @@ final class TvNativePlayerController: ObservableObject {
     @Published var availableQualities: [StreamQualityOption] = [.auto]
     @Published var selectedQuality: StreamQualityOption = .auto
     @Published var detectedResolutionLabel: String? = nil
+    @Published var availableSubtitles: [TvSubtitleTrackOption] = []
+    @Published var selectedSubtitleId: String = "off"
+    @Published var availableAudios: [TvAudioTrackOption] = []
+    @Published var selectedAudioId: String = ""
     @Published var playbackRate: Float = 1.0
+    @Published var suggestCinema1To6Fallback: Bool = false
+    @Published var isEmbedFallbackSuggested: Bool = false
+
+    private var legibleGroup: AVMediaSelectionGroup? = nil
+    private var legibleOptions: [String: AVMediaSelectionOption] = [:]
+    private var audibleGroup: AVMediaSelectionGroup? = nil
+    private var audibleOptions: [String: AVMediaSelectionOption] = [:]
+    private var hasAppliedInitialSubtitleSelection: Bool = false
 
     var onEnded: (() -> Void)? = nil
+
+    var isFilm4kPlayback: Bool {
+        if Film4kResolver.isActiveFilm4kStream() { return true }
+        let lo = currentRawUrl.lowercased()
+        let srcLo = currentSourceId.lowercased()
+        return lo.contains("provider=film4k") || lo.contains("id=movie-film4k-test") || srcLo.contains("film4k")
+    }
 
     private var statusObs: NSKeyValueObservation?
     private var timeControlObs: NSKeyValueObservation?
@@ -328,7 +490,11 @@ final class TvNativePlayerController: ObservableObject {
     private var currentTitle: String = ""
     private var currentSubtitle: String = ""
     private var currentPoster: String = ""
+    private var currentMovieKey: String = ""
+    private var currentEpIndex: Int = 0
     private var currentEpName: String? = nil
+    private var currentSourceId: String = ""
+    private var currentIsLive: Bool = false
     private var currentReferer: String = ""
     private var currentOrigin: String = ""
     private var currentUserAgent: String = ""
@@ -343,6 +509,20 @@ final class TvNativePlayerController: ObservableObject {
     private var prepareTask: Task<Void, Never>? = nil
     private var hasRestoredResume: Bool = false
     private var pendingQualitySeekSeconds: Double? = nil
+    private var lastResumeSaveAt: TimeInterval = 0
+
+    // Silent Film4K video freeze watchdog state (zero technical toasts!)
+    private var lastGapSkipTargetMs: Int64 = -1
+    private var lastGapSkipAt: TimeInterval = 0
+    private var gapSkipWindowStart: TimeInterval = 0
+    private var gapSkipsInWindow: Int = 0
+    private var lastProgressSamplePos: Double = -1
+    private var freezeStartedAt: TimeInterval = 0
+    private var lastFreezeNudgeAt: TimeInterval = 0
+    private var freezeWindowStart: TimeInterval = 0
+    private var freezeNudgesInWindow: Int = 0
+    private var consecutiveFreezeNudges: Int = 0
+    private var droppedSegTimestamps: [TimeInterval] = []
 
     init() {
         player.automaticallyWaitsToMinimizeStalling = true
@@ -372,7 +552,11 @@ final class TvNativePlayerController: ObservableObject {
         title: String,
         subtitle: String,
         poster: String,
+        movieKey: String,
+        episodeIndex: Int,
         episodeName: String?,
+        sourceId: String,
+        isLiveStream: Bool,
         referer: String,
         origin: String,
         userAgent: String,
@@ -385,10 +569,14 @@ final class TvNativePlayerController: ObservableObject {
         currentSessionId = sid
         currentRawUrl = rawUrl
         currentResolvedUrl = rawUrl
-        currentTitle = title
-        currentSubtitle = subtitle
+        currentTitle = SubtitleSanitizer.cleanMovieTitle(title)
+        currentSubtitle = SubtitleSanitizer.sanitizeCastSubtitle(subtitle)
         currentPoster = poster
+        currentMovieKey = movieKey
+        currentEpIndex = episodeIndex
         currentEpName = episodeName
+        currentSourceId = sourceId
+        currentIsLive = isLiveStream
         currentReferer = referer
         currentOrigin = origin
         currentUserAgent = userAgent
@@ -401,17 +589,78 @@ final class TvNativePlayerController: ObservableObject {
         fallbackYoutubeProgressive = nil
         hasRestoredResume = false
         pendingQualitySeekSeconds = nil
+        lastResumeSaveAt = 0
         errorMessage = nil
         availableQualities = [.auto]
         selectedQuality = .auto
         detectedResolutionLabel = nil
+        availableSubtitles = []
+        selectedSubtitleId = "off"
+        availableAudios = []
+        selectedAudioId = ""
+        legibleGroup = nil
+        legibleOptions = [:]
+        audibleGroup = nil
+        audibleOptions = [:]
+        hasAppliedInitialSubtitleSelection = false
         playbackRate = 1.0
         isBuffering = true
+        suggestCinema1To6Fallback = false
+        isEmbedFallbackSuggested = false
+        resetWatchdogState()
 
         prepareTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            // Resolve YouTube stream for Apple TV native AVPlayer:
-            // Layer 1: IOS native HLS -> Layer 2: IOS HD adaptive fMP4 (HLS v7 BYTERANGE) -> Layer 3: ANDROID_VR progressive /proxy/video.mp4
+
+            // Cinema 8 (NguonC) & HH 3D direct HLS extraction on tvOS (native AVPlayer when m3u8 exists!)
+            if Hh3dResolver.isEpisodeUrl(rawUrl) {
+                let isNguonc = Hh3dResolver.isNguoncEpisodeUrl(rawUrl)
+                Task(priority: .utility) {
+                    if isNguonc {
+                        await BackendClient.shared.sendNguoncStatsPing(bytes: 4096)
+                    } else {
+                        await BackendClient.shared.sendHh3dStatsPing(bytes: 4096)
+                    }
+                }
+                do {
+                    let res = try await Hh3dResolver.shared.resolveEmbed(rawItemUrl: rawUrl, preferredType: "")
+                    guard !Task.isCancelled, self.currentSessionId == sid else { return }
+                    let directHls = res.directHlsUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !directHls.isEmpty {
+                        let ref = res.epUrl.isEmpty ? referer : res.epUrl
+                        if let prepared = await LocalProxyServer.shared.preparePlayableURL(
+                            rawUrl: directHls,
+                            referer: ref,
+                            userAgent: Hh3dResolver.userAgent,
+                            origin: origin,
+                            sessionId: sid,
+                            qualityIndex: nil
+                        ) {
+                            guard !Task.isCancelled, self.currentSessionId == sid else { return }
+                            self.currentReferer = ref
+                            self.currentUserAgent = Hh3dResolver.userAgent
+                            self.currentResolvedUrl = prepared.resolvedTargetUrl
+                            self.currentIsDash = prepared.isDash
+                            self.currentIsHlsHint = prepared.isPlaylistHint
+                            self.startAVPlayer(url: prepared.url)
+                            return
+                        }
+                    }
+                    // Clean Vietnamese fallback notice when this specific embed uses browser-only JS decryption
+                    self.isBuffering = false
+                    self.isEmbedFallbackSuggested = true
+                    self.errorMessage = "Tập phim này chỉ hỗ trợ trình phát web mã hóa (chưa có luồng HLS trực tiếp cho Apple TV). Hãy chọn bản ở Rạp 1–6 hoặc dùng AirPlay từ iPhone/iPad."
+                    return
+                } catch {
+                    guard !Task.isCancelled, self.currentSessionId == sid else { return }
+                    self.isBuffering = false
+                    self.isEmbedFallbackSuggested = true
+                    self.errorMessage = "Không lấy được luồng phát trực tiếp cho Apple TV. Hãy thử bản ở Rạp 1–6."
+                    return
+                }
+            }
+
+            // YouTube multi-tier native tvOS resolver
             if let ytId = YoutubeResolver.extractVideoId(from: rawUrl) {
                 if let resolved = await YoutubeResolver.shared.resolveForTv(videoId: ytId) {
                     guard !Task.isCancelled, self.currentSessionId == sid else { return }
@@ -494,11 +743,25 @@ final class TvNativePlayerController: ObservableObject {
         }
     }
 
+    private func resetWatchdogState() {
+        lastGapSkipTargetMs = -1
+        lastGapSkipAt = 0
+        gapSkipWindowStart = 0
+        gapSkipsInWindow = 0
+        lastProgressSamplePos = -1
+        freezeStartedAt = 0
+        lastFreezeNudgeAt = 0
+        freezeWindowStart = 0
+        freezeNudgesInWindow = 0
+        consecutiveFreezeNudges = 0
+        droppedSegTimestamps = []
+    }
+
     @discardableResult
     func selectQuality(_ option: StreamQualityOption) -> String? {
         if availableQualities.count <= 1 {
             selectedQuality = option
-            return "Nguồn này chỉ có 1 chất lượng gốc (\(detectedResolutionLabel ?? "HD"))"
+            return "Nguồn này chỉ có 1 chất lượng gốc (\(detectedResolutionLabel ?? "Gốc"))"
         }
         if option.id == selectedQuality.id {
             return "Đang phát ở \(option.label)"
@@ -570,7 +833,9 @@ final class TvNativePlayerController: ObservableObject {
     private func startAVPlayer(url: URL) {
         let asset = AVURLAsset(url: url)
         let item = AVPlayerItem(asset: asset)
-        item.preferredForwardBufferDuration = 14
+        // Adaptive low-RAM buffer cap
+        item.preferredForwardBufferDuration = SubtitleSanitizer.adaptiveForwardBufferDuration()
+        item.canUseNetworkResourcesForLiveStreamingWhilePaused = !SubtitleSanitizer.isLowRamDevice()
         item.preferredPeakBitRate = 0
         item.preferredMaximumResolution = .zero
         item.externalMetadata = buildMetadata(title: currentTitle, subtitle: currentSubtitle)
@@ -582,7 +847,7 @@ final class TvNativePlayerController: ObservableObject {
                 case .readyToPlay:
                     self.isBuffering = false
                     self.errorMessage = nil
-                    self.configureSubtitles(item: it)
+                    self.configureMediaSelectionTracks(item: it)
                     self.updateDetectedResolution(from: it)
 
                     if let seekPos = self.pendingQualitySeekSeconds {
@@ -607,9 +872,9 @@ final class TvNativePlayerController: ObservableObject {
                         try? await Task.sleep(nanoseconds: 1_500_000_000)
                         guard let self, let it, self.player.currentItem === it else { return }
                         self.updateDetectedResolution(from: it)
+                        self.configureMediaSelectionTracks(item: it)
                     }
                 case .failed:
-                    // Automatic seamless fallback to verified progressive MP4 if HLS/adaptive YouTube track fails
                     if let fb = self.fallbackYoutubeProgressive {
                         self.fallbackYoutubeProgressive = nil
                         self.currentYoutubeAdaptiveKey = nil
@@ -659,23 +924,19 @@ final class TvNativePlayerController: ObservableObject {
         }
 
         periodicObserver = player.addPeriodicTimeObserver(
-            forInterval: CMTime(seconds: 10, preferredTimescale: 1),
+            forInterval: CMTime(seconds: 0.5, preferredTimescale: 600),
             queue: .main
         ) { [weak self] time in
             Task { @MainActor in
                 guard let self, let item = self.player.currentItem else { return }
                 let dur = item.duration.seconds
                 let pos = time.seconds
-                if pos.isFinite && dur.isFinite && dur > 60 {
-                    KeychainStore.shared.saveResume(
-                        url: self.currentRawUrl,
-                        title: self.currentTitle,
-                        poster: self.currentPoster,
-                        episodeName: self.currentEpName,
-                        position: pos,
-                        duration: dur
-                    )
+                let now = Date().timeIntervalSince1970
+                if pos.isFinite && dur.isFinite && dur > 60 && (now - self.lastResumeSaveAt) >= 10 {
+                    self.lastResumeSaveAt = now
+                    self.persistResume(pos: pos, dur: dur)
                 }
+                self.runFilm4kSilentWatchdog(pos: pos, dur: dur, now: now)
             }
         }
 
@@ -686,56 +947,289 @@ final class TvNativePlayerController: ObservableObject {
         }
     }
 
+    // MARK: - Silent Film4K 2-Stage Video Freeze Watchdog (ZERO technical toasts!)
+
+    private func runFilm4kSilentWatchdog(pos: Double, dur: Double, now: TimeInterval) {
+        guard !currentIsLive, isFilm4kPlayback, pos.isFinite, pos >= 0 else { return }
+        let posMs = Int64((pos * 1000.0).rounded())
+        let durMs = (dur.isFinite && dur > 0) ? Int64((dur * 1000.0).rounded()) : 0
+
+        if player.rate > 0 || player.timeControlStatus != .paused {
+            if let skip = Film4kResolver.findSkipTargetForVideoGap(posMs: posMs, durationMs: durMs),
+               allowAutoGapSkip(targetMs: skip.targetMs, now: now) {
+                let targetSec = Double(skip.targetMs) / 1000.0
+                player.seek(to: CMTime(seconds: targetSec, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+                lastProgressSamplePos = targetSec
+                freezeStartedAt = 0
+                recordDroppedSegments(now: now, count: skip.segCount)
+                evaluateCinema1To6Fallback(now: now)
+                return
+            }
+        }
+
+        if (player.timeControlStatus == .waitingToPlayAtSpecifiedRate || player.timeControlStatus == .playing), pos > 1.0 {
+            let advanced = (lastProgressSamplePos >= 0 && pos >= lastProgressSamplePos + 0.35)
+            if lastProgressSamplePos < 0 || pos + 0.5 < lastProgressSamplePos || advanced {
+                lastProgressSamplePos = pos
+                freezeStartedAt = 0
+                if advanced {
+                    consecutiveFreezeNudges = 0
+                }
+            } else {
+                if freezeStartedAt == 0 {
+                    freezeStartedAt = now
+                } else if now - freezeStartedAt >= 4.5 && now - lastFreezeNudgeAt >= 10.0 {
+                    if now - freezeWindowStart > 120.0 {
+                        freezeWindowStart = now
+                        freezeNudgesInWindow = 0
+                    }
+                    if freezeNudgesInWindow < 3 {
+                        let nextBoundaryMs = Film4kResolver.findNextSegmentBoundaryMs(posMs: posMs, durationMs: durMs)
+                        let stepSec = (consecutiveFreezeNudges == 0) ? 4.0 : 8.0
+                        let fallbackTargetSec = (dur > 0) ? min(dur - 1.5, pos + stepSec) : (pos + stepSec)
+                        let targetSec = nextBoundaryMs > posMs ? (Double(nextBoundaryMs) / 1000.0) : fallbackTargetSec
+                        if targetSec > pos + 0.5 {
+                            player.seek(to: CMTime(seconds: targetSec, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+                            lastFreezeNudgeAt = now
+                            freezeNudgesInWindow += 1
+                            consecutiveFreezeNudges += 1
+                            freezeStartedAt = 0
+                            lastProgressSamplePos = targetSec
+                            recordDroppedSegments(now: now, count: 1)
+                        }
+                    }
+                }
+            }
+        }
+
+        evaluateCinema1To6Fallback(now: now)
+    }
+
+    private func allowAutoGapSkip(targetMs: Int64, now: TimeInterval) -> Bool {
+        if lastGapSkipTargetMs >= 0 && abs(targetMs - lastGapSkipTargetMs) <= 2_500 && (now - lastGapSkipAt) < 15.0 {
+            return false
+        }
+        if now - gapSkipWindowStart > 60.0 {
+            gapSkipWindowStart = now
+            gapSkipsInWindow = 0
+        }
+        if gapSkipsInWindow >= 6 { return false }
+        lastGapSkipTargetMs = targetMs
+        lastGapSkipAt = now
+        gapSkipsInWindow += 1
+        return true
+    }
+
+    private func recordDroppedSegments(now: TimeInterval, count: Int) {
+        let n = max(1, min(count, 10))
+        for _ in 0..<n { droppedSegTimestamps.append(now) }
+        let cutoff = now - 300.0
+        droppedSegTimestamps.removeAll { $0 < cutoff }
+    }
+
+    private func evaluateCinema1To6Fallback(now: TimeInterval) {
+        guard !currentIsLive, isFilm4kPlayback, !suggestCinema1To6Fallback else { return }
+        let cutoff = now - 300.0
+        droppedSegTimestamps.removeAll { $0 < cutoff }
+        if Film4kResolver.isActiveSourceSeverelyBroken() || droppedSegTimestamps.count > 2 {
+            suggestCinema1To6Fallback = true
+        }
+    }
+
+    private func persistResume(pos: Double, dur: Double) {
+        guard !currentRawUrl.isEmpty, pos.isFinite, dur.isFinite, dur > 60 else { return }
+        KeychainStore.shared.saveResume(
+            url: currentRawUrl,
+            title: currentTitle,
+            poster: currentPoster,
+            episodeName: currentEpName,
+            position: pos,
+            duration: dur
+        )
+        if !currentMovieKey.isEmpty, let epName = currentEpName, !epName.isEmpty {
+            KeychainStore.shared.saveSeriesResume(
+                movieKey: currentMovieKey,
+                episodeIndex: currentEpIndex,
+                episodeUrl: currentRawUrl,
+                episodeName: epName,
+                positionSec: pos,
+                durationSec: dur
+            )
+        }
+    }
+
     private func updateDetectedResolution(from item: AVPlayerItem) {
         let size = item.presentationSize
-        let minDim = Int(min(size.width, size.height).rounded())
-        guard minDim > 0 else { return }
-        if minDim >= 2100 { detectedResolutionLabel = "4K" }
-        else if minDim >= 1400 { detectedResolutionLabel = "2K" }
-        else if minDim >= 1000 { detectedResolutionLabel = "1080p" }
-        else if minDim >= 700 { detectedResolutionLabel = "720p" }
-        else if minDim >= 450 { detectedResolutionLabel = "480p" }
-        else if minDim >= 320 { detectedResolutionLabel = "360p" }
-        else { detectedResolutionLabel = "\(minDim)p" }
+        let w = Int(size.width.rounded())
+        let h = Int(size.height.rounded())
+        guard w > 0 || h > 0 else { return }
+        let badge = SubtitleSanitizer.formatResolutionBadge(width: w, height: h)
+        if !badge.isEmpty {
+            detectedResolutionLabel = badge
+        }
     }
 
     private func buildMetadata(title: String, subtitle: String) -> [AVMetadataItem] {
         var list: [AVMetadataItem] = []
+        let cleanTitle = SubtitleSanitizer.cleanMovieTitle(title)
         let titleItem = AVMutableMetadataItem()
         titleItem.identifier = .commonIdentifierTitle
-        titleItem.value = title as NSString
+        titleItem.value = cleanTitle as NSString
         titleItem.extendedLanguageTag = "und"
         list.append(titleItem)
 
-        if !subtitle.isEmpty {
-            let descItem = AVMutableMetadataItem()
-            descItem.identifier = .commonIdentifierDescription
-            descItem.value = "LuXuBu TV · \(subtitle) — Nhấn xuống trên Siri Remote để chọn Độ phân giải, Phụ đề VN, Âm thanh, Tốc độ & Tập tiếp." as NSString
-            descItem.extendedLanguageTag = "und"
-            list.append(descItem)
+        let cleanSub = SubtitleSanitizer.sanitizeCastSubtitle(subtitle)
+        let descStr: String
+        if cleanSub.isEmpty {
+            descStr = "LuXuBu TV — Nhấn xuống trên Siri Remote để chọn Độ phân giải, Phụ đề VN, Âm thanh, Tốc độ & Danh sách tập."
+        } else {
+            descStr = "LuXuBu TV · \(cleanSub) — Nhấn xuống trên Siri Remote để chọn Độ phân giải, Phụ đề VN, Âm thanh, Tốc độ & Danh sách tập."
         }
+        let descItem = AVMutableMetadataItem()
+        descItem.identifier = .commonIdentifierDescription
+        descItem.value = descStr as NSString
+        descItem.extendedLanguageTag = "und"
+        list.append(descItem)
         return list
     }
 
-    private func configureSubtitles(item: AVPlayerItem) {
-        let disableAuto = currentPreferNoAutoSub
-        Task {
-            guard let group = try? await item.asset.loadMediaSelectionGroup(for: .legible) else { return }
-            if disableAuto {
-                await MainActor.run { item.select(nil, in: group) }
-                return
+    private func friendlyTrackName(_ opt: AVMediaSelectionOption, isSubtitle: Bool, index: Int) -> String {
+        let rawName = opt.displayName(with: Locale(identifier: "vi_VN")).trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallbackRaw = opt.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lang = (opt.extendedLanguageTag ?? "").lowercased()
+        let picked = SubtitleSanitizer.sanitizeCastSubtitle(rawName.isEmpty ? fallbackRaw : rawName)
+        let low = picked.lowercased()
+        if isSubtitle {
+            if lang.hasPrefix("vi") || low.contains("việt") || low.contains("vietnamese") || low == "vi" || low == "vie" || low.contains("film4k") {
+                return "Phụ đề VN"
             }
-            for opt in group.options {
-                let name = opt.displayName.lowercased()
-                let lang = opt.extendedLanguageTag?.lowercased() ?? ""
-                if lang.hasPrefix("vi") || name.contains("việt") || name.contains("vietnamese") || name.contains("phụ đề vn") || name == "vi" || name == "vie" {
-                    await MainActor.run {
-                        item.select(opt, in: group)
+            if picked.isEmpty { return "Phụ đề #\(index + 1)" }
+            return picked
+        } else {
+            if picked.isEmpty || low == "und" {
+                if lang.hasPrefix("vi") { return "Tiếng Việt" }
+                if lang.hasPrefix("en") { return "English" }
+                return "Âm thanh #\(index + 1)"
+            }
+            return picked
+        }
+    }
+
+    private func configureMediaSelectionTracks(item: AVPlayerItem) {
+        let disableAuto = currentPreferNoAutoSub
+        Task { [weak self, weak item] in
+            guard let self, let item else { return }
+            let legGroup = try? await item.asset.loadMediaSelectionGroup(for: .legible)
+            let audGroup = try? await item.asset.loadMediaSelectionGroup(for: .audible)
+            await MainActor.run {
+                guard self.player.currentItem === item else { return }
+
+                // 1. Subtitles (.legible)
+                if let legGroup {
+                    let selectable = legGroup.options.filter { !$0.hasMediaCharacteristic(.containsOnlyForcedSubtitles) }
+                    let opts = selectable.isEmpty ? legGroup.options : selectable
+                    var subList: [TvSubtitleTrackOption] = [
+                        TvSubtitleTrackOption(id: "off", label: "Tắt phụ đề", isOff: true)
+                    ]
+                    var subMap: [String: AVMediaSelectionOption] = [:]
+                    var viOptionId: String? = nil
+                    for (idx, opt) in opts.enumerated() {
+                        let id = "sub_\(idx)"
+                        let label = self.friendlyTrackName(opt, isSubtitle: true, index: idx)
+                        subList.append(TvSubtitleTrackOption(id: id, label: label, isOff: false))
+                        subMap[id] = opt
+                        if viOptionId == nil {
+                            let lang = (opt.extendedLanguageTag ?? "").lowercased()
+                            let low = opt.displayName.lowercased()
+                            if lang.hasPrefix("vi") || low.contains("việt") || low.contains("vietnamese") || low.contains("phụ đề vn") || low == "vi" || low == "vie" {
+                                viOptionId = id
+                            }
+                        }
                     }
-                    break
+                    self.legibleGroup = legGroup
+                    self.legibleOptions = subMap
+                    self.availableSubtitles = subList
+
+                    if !self.hasAppliedInitialSubtitleSelection {
+                        self.hasAppliedInitialSubtitleSelection = true
+                        if disableAuto {
+                            item.select(nil, in: legGroup)
+                            self.selectedSubtitleId = "off"
+                        } else if let viId = viOptionId, let viOpt = subMap[viId] {
+                            item.select(viOpt, in: legGroup)
+                            self.selectedSubtitleId = viId
+                        } else if let cur = item.currentMediaSelection.selectedMediaOption(in: legGroup),
+                                  let matchedId = subMap.first(where: { $0.value == cur })?.key {
+                            self.selectedSubtitleId = matchedId
+                        } else {
+                            self.selectedSubtitleId = "off"
+                        }
+                    } else if let cur = item.currentMediaSelection.selectedMediaOption(in: legGroup),
+                              let matchedId = subMap.first(where: { $0.value == cur })?.key {
+                        self.selectedSubtitleId = matchedId
+                    } else {
+                        self.selectedSubtitleId = "off"
+                    }
+                } else {
+                    self.legibleGroup = nil
+                    self.legibleOptions = [:]
+                    self.availableSubtitles = []
+                    self.selectedSubtitleId = "off"
+                }
+
+                // 2. Audio tracks (.audible)
+                if let audGroup, !audGroup.options.isEmpty {
+                    var audList: [TvAudioTrackOption] = []
+                    var audMap: [String: AVMediaSelectionOption] = [:]
+                    for (idx, opt) in audGroup.options.enumerated() {
+                        let id = "aud_\(idx)"
+                        let label = self.friendlyTrackName(opt, isSubtitle: false, index: idx)
+                        audList.append(TvAudioTrackOption(id: id, label: label))
+                        audMap[id] = opt
+                    }
+                    self.audibleGroup = audGroup
+                    self.audibleOptions = audMap
+                    self.availableAudios = audList
+                    if let cur = item.currentMediaSelection.selectedMediaOption(in: audGroup),
+                       let matchedId = audMap.first(where: { $0.value == cur })?.key {
+                        self.selectedAudioId = matchedId
+                    } else {
+                        self.selectedAudioId = audList.first?.id ?? ""
+                    }
+                } else {
+                    self.audibleGroup = nil
+                    self.audibleOptions = [:]
+                    self.availableAudios = []
+                    self.selectedAudioId = ""
                 }
             }
         }
+    }
+
+    func selectSubtitle(id: String) -> String? {
+        guard let item = player.currentItem, let group = legibleGroup else {
+            return "Phim / kênh này không có phụ đề rời."
+        }
+        if id == "off" {
+            item.select(nil, in: group)
+            selectedSubtitleId = "off"
+            return "Phụ đề: Đã tắt"
+        }
+        guard let opt = legibleOptions[id] else { return nil }
+        item.select(opt, in: group)
+        selectedSubtitleId = id
+        let label = availableSubtitles.first(where: { $0.id == id })?.label ?? "Phụ đề"
+        return "Phụ đề: \(label)"
+    }
+
+    func selectAudio(id: String) -> String? {
+        guard let item = player.currentItem, let group = audibleGroup, let opt = audibleOptions[id] else {
+            return "Luồng phát chỉ có 1 kênh âm thanh mặc định."
+        }
+        item.select(opt, in: group)
+        selectedAudioId = id
+        let label = availableAudios.first(where: { $0.id == id })?.label ?? "Âm thanh"
+        return "Âm thanh: \(label)"
     }
 
     private func cleanupPlayerObserversOnly() {
@@ -751,18 +1245,13 @@ final class TvNativePlayerController: ObservableObject {
         if let item = player.currentItem {
             let pos = player.currentTime().seconds
             let dur = item.duration.seconds
-            if !currentRawUrl.isEmpty && pos.isFinite && dur.isFinite && dur > 60 {
-                KeychainStore.shared.saveResume(
-                    url: currentRawUrl,
-                    title: currentTitle,
-                    poster: currentPoster,
-                    episodeName: currentEpName,
-                    position: pos,
-                    duration: dur
-                )
-            }
+            persistResume(pos: pos, dur: dur)
         }
         cleanupPlayerObserversOnly()
+        legibleGroup = nil
+        legibleOptions = [:]
+        audibleGroup = nil
+        audibleOptions = [:]
         player.pause()
         player.replaceCurrentItem(with: nil)
     }
@@ -774,11 +1263,21 @@ struct TvAVPlayerRepresentable: UIViewControllerRepresentable {
     let availableQualities: [StreamQualityOption]
     let selectedQuality: StreamQualityOption
     let detectedResolutionLabel: String?
+    let availableSubtitles: [TvSubtitleTrackOption]
+    let selectedSubtitleId: String
+    let availableAudios: [TvAudioTrackOption]
+    let selectedAudioId: String
     let playbackRate: Float
     let canGoPrevious: Bool
     let canGoNext: Bool
+    let listMenuTitle: String
+    let suggestCinema1To6Fallback: Bool
     let onSelectQuality: (StreamQualityOption) -> Void
+    let onSelectSubtitle: (String) -> Void
+    let onSelectAudio: (String) -> Void
     let onSelectSpeed: (Float) -> Void
+    let onOpenList: () -> Void
+    let onOpenCinema1To6Fallback: () -> Void
     let onPrevious: () -> Void
     let onNext: () -> Void
 
@@ -809,22 +1308,27 @@ struct TvAVPlayerRepresentable: UIViewControllerRepresentable {
         let sig = availableQualities.map(\.id).joined(separator: ",")
             + "|" + selectedQuality.id
             + "|" + (detectedResolutionLabel ?? "")
+            + "|" + availableSubtitles.map { "\($0.id):\($0.label)" }.joined(separator: ",")
+            + "|" + selectedSubtitleId
+            + "|" + availableAudios.map { "\($0.id):\($0.label)" }.joined(separator: ",")
+            + "|" + selectedAudioId
             + "|" + String(format: "%.2f", playbackRate)
-            + "|\(canGoPrevious)|\(canGoNext)"
+            + "|\(canGoPrevious)|\(canGoNext)|\(listMenuTitle)|\(suggestCinema1To6Fallback)"
         guard coordinator.lastMenuSignature != sig else { return }
         coordinator.lastMenuSignature = sig
 
+        // Standardized Resolution Badge (UHD 4K / QHD 2K / FHD 1080p / HD 720p / SD 480p — never "HD 4K"!)
         let activeQualityLabel: String = {
             if selectedQuality.id == "auto" {
-                if let det = detectedResolutionLabel { return "HD \(det)" }
+                if let det = detectedResolutionLabel, !det.isEmpty { return det }
                 return "Độ phân giải"
             }
-            return "HD \(selectedQuality.shortLabel)"
+            return SubtitleSanitizer.formatResolutionBadge(fromLabel: selectedQuality.shortLabel)
         }()
 
         let qualityActions: [UIAction] = availableQualities.map { opt in
             let title: String
-            if opt.id == "auto", let det = detectedResolutionLabel {
+            if opt.id == "auto", let det = detectedResolutionLabel, !det.isEmpty {
                 title = "Tự động (\(det))"
             } else {
                 title = opt.label
@@ -840,6 +1344,73 @@ struct TvAVPlayerRepresentable: UIViewControllerRepresentable {
             title: activeQualityLabel,
             image: UIImage(systemName: "slider.horizontal.3"),
             children: qualityActions
+        )
+
+        // End-to-end Subtitle (Phụ đề) Menu wired directly to AVMediaSelectionGroup (.legible)
+        let subActions: [UIAction]
+        if availableSubtitles.count > 1 {
+            subActions = availableSubtitles.map { sub in
+                UIAction(
+                    title: sub.label,
+                    state: sub.id == selectedSubtitleId ? .on : .off
+                ) { _ in
+                    onSelectSubtitle(sub.id)
+                }
+            }
+        } else {
+            subActions = [
+                UIAction(
+                    title: "Không có phụ đề rời",
+                    attributes: .disabled
+                ) { _ in }
+            ]
+        }
+        let activeSubTitle: String = {
+            if selectedSubtitleId != "off",
+               let active = availableSubtitles.first(where: { $0.id == selectedSubtitleId }) {
+                return active.label
+            }
+            return "Phụ đề"
+        }()
+        let subtitleMenu = UIMenu(
+            title: activeSubTitle,
+            image: UIImage(systemName: "captions.bubble"),
+            children: subActions
+        )
+
+        // End-to-end Audio (Âm thanh) Menu wired directly to AVMediaSelectionGroup (.audible)
+        let audioActions: [UIAction]
+        if !availableAudios.isEmpty {
+            let isSingle = availableAudios.count <= 1
+            audioActions = availableAudios.map { aud in
+                UIAction(
+                    title: aud.label,
+                    attributes: isSingle ? .disabled : [],
+                    state: aud.id == selectedAudioId ? .on : .off
+                ) { _ in
+                    onSelectAudio(aud.id)
+                }
+            }
+        } else {
+            audioActions = [
+                UIAction(
+                    title: "Âm thanh mặc định (1 luồng)",
+                    attributes: .disabled,
+                    state: .on
+                ) { _ in }
+            ]
+        }
+        let activeAudioTitle: String = {
+            if availableAudios.count > 1,
+               let active = availableAudios.first(where: { $0.id == selectedAudioId }) {
+                return active.label
+            }
+            return "Âm thanh"
+        }()
+        let audioMenu = UIMenu(
+            title: activeAudioTitle,
+            image: UIImage(systemName: "speaker.wave.2"),
+            children: audioActions
         )
 
         let speeds: [(String, Float)] = [
@@ -864,7 +1435,16 @@ struct TvAVPlayerRepresentable: UIViewControllerRepresentable {
             children: speedActions
         )
 
-        var items: [UIMenuElement] = [qualityMenu, speedMenu]
+        // Always-accessible ≡ transport bar button for "Chọn tập" (series) / "Danh sách phim" (single-ep <= 160 window)
+        let listAction = UIAction(
+            title: listMenuTitle,
+            image: UIImage(systemName: "list.bullet")
+        ) { _ in
+            onOpenList()
+        }
+
+        var items: [UIMenuElement] = [listAction, qualityMenu, subtitleMenu, audioMenu, speedMenu]
+
         if canGoPrevious || canGoNext {
             var navActions: [UIAction] = []
             if canGoPrevious {
@@ -879,9 +1459,18 @@ struct TvAVPlayerRepresentable: UIViewControllerRepresentable {
             }
             items.append(UIMenu(
                 title: "Chuyển tập / kênh",
-                image: UIImage(systemName: "list.bullet"),
+                image: UIImage(systemName: "arrow.left.arrow.right"),
                 children: navActions
             ))
+        }
+
+        if suggestCinema1To6Fallback {
+            items.append(UIAction(
+                title: "Chuyển sang bản ở Rạp 1–6",
+                image: UIImage(systemName: "arrow.triangle.swap")
+            ) { _ in
+                onOpenCinema1To6Fallback()
+            })
         }
 
         vc.transportBarCustomMenuItems = items
@@ -889,5 +1478,92 @@ struct TvAVPlayerRepresentable: UIViewControllerRepresentable {
 
     final class Coordinator {
         var lastMenuSignature: String = ""
+    }
+}
+
+/// Siri-Remote-accessible single-episode / channel list sheet (<= 160 centered window).
+struct TvPlayerListSheet: View {
+    let title: String
+    let channels: [ChannelItem]
+    let currentChannelId: String
+    let onPickChannel: (ChannelItem) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @FocusState private var focusedChId: String?
+
+    var body: some View {
+        ZStack {
+            TvTheme.pickerBg.ignoresSafeArea()
+
+            VStack(alignment: .leading, spacing: 24) {
+                HStack(spacing: 20) {
+                    Button { dismiss() } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 24, weight: .bold))
+                            .foregroundColor(.white)
+                            .frame(width: 60, height: 60)
+                    }
+                    .buttonStyle(TvFocusCardStyle(cornerRadius: 30))
+
+                    Text(title)
+                        .font(.title2.weight(.bold))
+                        .foregroundColor(.white)
+
+                    Spacer()
+                }
+                .focusSection()
+
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(spacing: 14) {
+                            ForEach(channels) { ch in
+                                let active = (ch.id == currentChannelId)
+                                Button {
+                                    onPickChannel(ch)
+                                } label: {
+                                    HStack(spacing: 16) {
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            Text(SubtitleSanitizer.cleanMovieTitle(ch.name))
+                                                .font(.headline.weight(.semibold))
+                                                .foregroundColor(.white)
+                                                .lineLimit(2)
+                                            let sub = SubtitleSanitizer.sanitizeCastSubtitle(ch.group)
+                                            if !sub.isEmpty {
+                                                Text(sub)
+                                                    .font(.caption)
+                                                    .foregroundColor(TvTheme.textSecondary)
+                                                    .lineLimit(1)
+                                            }
+                                        }
+                                        Spacer()
+                                        if active {
+                                            Image(systemName: "play.fill")
+                                                .foregroundColor(TvTheme.skyBlue)
+                                        }
+                                    }
+                                    .padding(.horizontal, 24)
+                                    .padding(.vertical, 18)
+                                }
+                                .buttonStyle(TvFocusCardStyle(active: active, cornerRadius: 16, focusScale: 1.02))
+                                .focused($focusedChId, equals: ch.id)
+                                .id(ch.id)
+                            }
+                        }
+                        .padding(.vertical, 12)
+                        .padding(.horizontal, 12)
+                    }
+                    .focusSection()
+                    .onAppear {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
+                            proxy.scrollTo(currentChannelId, anchor: .center)
+                            focusedChId = currentChannelId
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 60)
+            .padding(.vertical, 38)
+        }
+        .onExitCommand { dismiss() }
+        .preferredColorScheme(.dark)
     }
 }
