@@ -74,6 +74,10 @@
     <div id="screen-player" class="screen player-screen">
       <video id="video-el" class="scale-fit" playsinline></video>
       <iframe id="yt-iframe" class="yt-iframe scale-fit hidden" tabindex="-1" frameborder="0" allow="autoplay; encrypted-media; fullscreen" allowfullscreen></iframe>
+      <div id="embed-stage" class="embed-stage hidden">
+        <iframe id="embed-iframe" class="embed-iframe scale-fit" tabindex="-1" frameborder="0" scrolling="no" allow="autoplay; encrypted-media; fullscreen" allowfullscreen></iframe>
+        <div id="embed-curtain" class="embed-curtain"></div>
+      </div>
       <div id="player-tap-layer" class="player-tap-layer"></div>
 
       <div id="player-seek-flash" class="seek-flash hidden"></div>
@@ -87,8 +91,19 @@
         <p id="player-error-text">Không phát được luồng này.</p>
         <div class="dialog-actions">
           <button id="btn-player-retry" class="pill-btn focusable" data-zone="player-err">↻ Thử lại</button>
+          <button id="btn-player-err-rap16" class="pill-btn ctrl-primary focusable hidden" data-zone="player-err">🎬 Chuyển sang bản ở Rạp 1–6</button>
           <button id="btn-player-switch-eng" class="pill-btn focusable" data-zone="player-err">Đổi trình phát (LG Native/HLS)</button>
           <button id="btn-player-err-back" class="pill-btn focusable" data-zone="player-err">← Quay lại</button>
+        </div>
+      </div>
+
+      <!-- 5s CANCELABLE AUTO-NEXT COUNTDOWN -->
+      <div id="auto-next-card" class="auto-next-card hidden">
+        <div id="auto-next-header" class="auto-next-header">Tiếp theo · tự phát sau 5s</div>
+        <div id="auto-next-title" class="auto-next-title"></div>
+        <div class="auto-next-actions">
+          <button id="btn-autonext-now" class="pill-btn ctrl-primary focusable" data-zone="autonext">▶ Phát ngay</button>
+          <button id="btn-autonext-cancel" class="pill-btn focusable" data-zone="autonext">✕ Hủy</button>
         </div>
       </div>
 
@@ -106,7 +121,7 @@
             <span id="p-engine-badge" class="engine-badge">HLS</span>
             <button id="btn-p-reload" class="icon-btn focusable" data-zone="osd-top" title="Tải lại">↻</button>
             <button id="btn-p-fav" class="pill-btn focusable" data-zone="osd-top">☆ Yêu thích</button>
-            <button id="btn-p-list" class="pill-btn focusable" data-zone="osd-top">☰ Danh sách</button>
+            <button id="btn-p-list" class="pill-btn focusable" data-zone="osd-top">≡ Danh sách</button>
           </div>
         </div>
 
@@ -129,7 +144,8 @@
             <span id="p-time-dur" class="time-lbl">00:00</span>
           </div>
           <div class="osd-controls">
-            <button id="btn-p-quality" class="ctrl-btn focusable" data-zone="osd-ctrl">HD Auto</button>
+            <button id="btn-p-rap16" class="ctrl-btn ctrl-primary focusable hidden" data-zone="osd-ctrl">🎬 Chuyển sang bản ở Rạp 1–6</button>
+            <button id="btn-p-quality" class="ctrl-btn focusable" data-zone="osd-ctrl">Auto</button>
             <button id="btn-p-sub" class="ctrl-btn focusable" data-zone="osd-ctrl">CC Phụ đề</button>
             <button id="btn-p-audio" class="ctrl-btn focusable" data-zone="osd-ctrl">🔊 Âm thanh</button>
             <button id="btn-p-speed" class="ctrl-btn focusable" data-zone="osd-ctrl">⏱ 1×</button>
@@ -137,6 +153,38 @@
           </div>
         </div>
       </div>
+
+      <!-- ALWAYS-ACTIVE RIGHT-SIDE DARK DRAWER (≡) -->
+      <div id="player-drawer" class="player-drawer hidden">
+        <div id="drawer-scrim" class="drawer-scrim"></div>
+        <aside class="drawer-panel">
+          <div class="drawer-header">
+            <div id="drawer-title" class="drawer-title">Danh sách phim</div>
+            <button id="btn-drawer-close" class="icon-btn drawer-close-btn focusable" data-zone="drawer-top">✕</button>
+          </div>
+          <div id="drawer-servers" class="drawer-servers hidden"></div>
+          <div id="drawer-list" class="drawer-list"></div>
+        </aside>
+      </div>
+    </div>
+
+    <!-- FULL-SCREEN ANDROID CINEMA 8 PARITY EPISODE PICKER -->
+    <div id="screen-episodes" class="ep-overlay hidden">
+      <header class="ep-header">
+        <div class="ep-header-left">
+          <button id="btn-ep-back" class="ep-back-btn focusable" data-zone="ep-header" title="Quay lại">‹</button>
+          <div class="ep-title-meta">
+            <div id="ep-title" class="ep-title">Tên phim</div>
+            <div id="ep-subtitle" class="ep-subtitle">Chọn tập để xem</div>
+          </div>
+        </div>
+        <button id="btn-ep-latest" class="ep-latest-btn focusable hidden" data-zone="ep-header">Tập mới nhất ↓</button>
+      </header>
+      <div id="ep-resume-wrap" class="ep-resume-wrap hidden">
+        <button id="btn-ep-resume" class="ep-resume-btn focusable" data-zone="ep-resume">▶ Tiếp tục xem</button>
+      </div>
+      <div id="ep-servers" class="ep-servers hidden"></div>
+      <div id="ep-grid" class="ep-grid"></div>
     </div>
 
     <!-- MODAL OVERLAY -->

@@ -1,5 +1,7 @@
-// LuXuBu TV LG webOS 10-Foot Application Controller
-// 100% Parity with Samsung Tizen 3.0+ build + LG Remote (Back=461, Media keys) & Magic Remote pointer/wheel optimization.
+// LuXuBu TV LG webOS 10-Foot Application Controller (v1.0.1 / Build 2)
+// Full Android APK v1.0.15 Parity: Cinema 1–8 + HH 3D, Full-Screen Episode Picker (6-col),
+// Always-Active Drawer (≡), 5s Cancelable Auto-Next, Film4K Rạp 1–6 Switch, 8-Cinema & HH 3D Search,
+// Scoped Libraries, Concurrency/VIP Heartbeat Safety + LG Remote (Back=461, Stop=413, Media keys) & Magic Remote pointer/wheel.
 
 import {
   APP_VERSION_CODE,
@@ -8,6 +10,8 @@ import {
   PRIMARY_HOST,
   checkWebosUpdate,
   cinemaShortLabel,
+  cleanMovieTitle,
+  clearAllowance,
   extractYoutubeId,
   fetchEpisodes,
   fetchPlaylistForSource,
@@ -15,19 +19,28 @@ import {
   getActiveHost,
   getAuthorizedMovieProviders,
   getEnginePref,
+  getHh3dSites,
   getOrCreateDeviceId,
+  getSeriesKey,
   isFavorite,
+  isHh3dWatchUrl,
+  isNguoncWatchUrl,
   loadFavorites,
   loadRecents,
+  loadSeriesResume,
   normalizeVi,
   postAccess,
   prepareSearchedMovie,
   recordRecent,
+  sanitizeSubtitle,
+  saveSeriesResume,
   searchAllCinemas,
+  searchHh3dMovies,
   searchYoutubeCatalog,
   setEnginePref,
   toggleFavorite,
 } from './backend.js';
+import { buildEpisodePickerModel } from './episode-model.js';
 import {
   exitWebOsApp,
   getLgDeviceInfo,
@@ -35,14 +48,23 @@ import {
   initWebOsDeviceInfo,
   isMagicRemoteVisible,
 } from './webos-bridge.js';
-import { WebOSDualPlayer } from './player.js';
+import { WebOSDualPlayer, isFilm4kRelated } from './player.js';
 
 const $ = function (id) { return document.getElementById(id); };
+
+const SIDEBAR_SEARCH_MOVIE = '🔍 TÌM PHIM · 8 RẠP';
+const SIDEBAR_SEARCH_HH3D = '🔍 TÌM PHIM 3D';
+const SIDEBAR_SEARCH_YT = '🔍 TÌM VIDEO YOUTUBE';
+const OSD_AUTO_HIDE_MS = 3000;
+const EP_GRID_COLS = 6;
+const DRAWER_WINDOW_MAX = 160;
 
 const state = {
   screen: 'splash', // 'splash' | 'home' | 'catalog' | 'player'
   modalOpen: false,
   activationRequired: false,
+  episodePickerOpen: false,
+  drawerOpen: false,
   skippedUpdate: false,
   sources: [],
   activeSource: null,
@@ -50,7 +72,9 @@ const state = {
   activeGroup: '',
   visibleChannels: [],
   focusedEl: null,
-  playerCtx: null, // { channel, episodes, epIdx, siblings }
+  lastCatalogFocusedEl: null,
+  playerCtx: null,
+  epPicker: null,
   osdVisible: true,
   osdTimer: null,
   seekFlashTimer: null,
@@ -62,9 +86,16 @@ const state = {
   lastAccessSignature: '',
   sportsRefreshTimer: null,
   sportsRefreshing: false,
-  searchState: null, // { mode: 'cinema'|'youtube'|'local', query, scope, page, more, errors }
+  searchState: null,
   searchSeq: 0,
+  catalogSeq: 0,
   lastPointerOsdAt: 0,
+  autoNext: {
+    active: false,
+    timer: null,
+    remaining: 0,
+    target: null,
+  },
 };
 
 let player = null;
@@ -97,11 +128,15 @@ function setFocus(el, fromPointer) {
 }
 
 function getActiveFocusables() {
-  const root = state.modalOpen ? $('modal-box') : $('screen-' + state.screen);
+  let root = null;
+  if (state.modalOpen) root = $('modal-box');
+  else if (state.episodePickerOpen) root = $('screen-episodes');
+  else if (state.drawerOpen) root = $('player-drawer');
+  else root = $('screen-' + state.screen);
   if (!root) return [];
   return Array.prototype.slice.call(root.querySelectorAll('.focusable')).filter(function (el) {
     if (el.offsetParent === null || el.disabled) return false;
-    if (el.getAttribute('data-zone') === 'osd-center') {
+    if (!state.modalOpen && !state.episodePickerOpen && !state.drawerOpen && el.getAttribute('data-zone') === 'osd-center') {
       const centerWrap = $('p-center-controls');
       if (centerWrap && centerWrap.classList.contains('center-occluded')) return false;
     }
@@ -109,7 +144,151 @@ function getActiveFocusables() {
   });
 }
 
+// Deterministic 2D D-pad focus graph for Full-Screen Episode Picker
+function moveEpisodePickerFocus(dir) {
+  const headerBtns = [$('btn-ep-back'), $('btn-ep-latest')].filter(function (el) {
+    return el && !el.classList.contains('hidden') && el.offsetParent !== null;
+  });
+  const resumeBtn = (!$('ep-resume-wrap').classList.contains('hidden') && $('btn-ep-resume') && $('btn-ep-resume').offsetParent !== null)
+    ? $('btn-ep-resume')
+    : null;
+  const serverBtns = !$('ep-servers').classList.contains('hidden')
+    ? Array.prototype.slice.call($('ep-servers').querySelectorAll('.ep-srv-pill.focusable')).filter(function (el) { return el.offsetParent !== null; })
+    : [];
+  const gridCards = Array.prototype.slice.call($('ep-grid').querySelectorAll('.ep-card.focusable')).filter(function (el) { return el.offsetParent !== null; });
+
+  const cur = state.focusedEl;
+  const hIdx = headerBtns.indexOf(cur);
+  const sIdx = serverBtns.indexOf(cur);
+  const gIdx = gridCards.indexOf(cur);
+
+  const focusTopSection = function (fromRow) {
+    if (fromRow === 'grid') {
+      if (serverBtns.length) {
+        const activeSrv = serverBtns.find(function (b) { return b.classList.contains('is-active'); }) || serverBtns[0];
+        setFocus(activeSrv);
+        return;
+      }
+      if (resumeBtn) { setFocus(resumeBtn); return; }
+      if (headerBtns.length) { setFocus(headerBtns[0]); return; }
+    } else if (fromRow === 'servers') {
+      if (resumeBtn) { setFocus(resumeBtn); return; }
+      if (headerBtns.length) { setFocus(headerBtns[0]); return; }
+    } else if (fromRow === 'resume') {
+      if (headerBtns.length) { setFocus(headerBtns[0]); return; }
+    }
+  };
+
+  const focusBelowSection = function (fromRow) {
+    if (fromRow === 'header') {
+      if (resumeBtn) { setFocus(resumeBtn); return; }
+      if (serverBtns.length) {
+        const activeSrv = serverBtns.find(function (b) { return b.classList.contains('is-active'); }) || serverBtns[0];
+        setFocus(activeSrv);
+        return;
+      }
+      if (gridCards.length) { setFocus(gridCards[0]); return; }
+    } else if (fromRow === 'resume') {
+      if (serverBtns.length) {
+        const activeSrv = serverBtns.find(function (b) { return b.classList.contains('is-active'); }) || serverBtns[0];
+        setFocus(activeSrv);
+        return;
+      }
+      if (gridCards.length) { setFocus(gridCards[0]); return; }
+    } else if (fromRow === 'servers') {
+      if (gridCards.length) { setFocus(gridCards[0]); return; }
+    }
+  };
+
+  if (hIdx >= 0) {
+    if (dir === 'left' && hIdx > 0) setFocus(headerBtns[hIdx - 1]);
+    else if (dir === 'right' && hIdx < headerBtns.length - 1) setFocus(headerBtns[hIdx + 1]);
+    else if (dir === 'down') focusBelowSection('header');
+    return true;
+  }
+  if (resumeBtn && cur === resumeBtn) {
+    if (dir === 'up') focusTopSection('resume');
+    else if (dir === 'down') focusBelowSection('resume');
+    return true;
+  }
+  if (sIdx >= 0) {
+    if (dir === 'left' && sIdx > 0) setFocus(serverBtns[sIdx - 1]);
+    else if (dir === 'right' && sIdx < serverBtns.length - 1) setFocus(serverBtns[sIdx + 1]);
+    else if (dir === 'up') focusTopSection('servers');
+    else if (dir === 'down') focusBelowSection('servers');
+    return true;
+  }
+  if (gIdx >= 0 && gridCards.length) {
+    const col = gIdx % EP_GRID_COLS;
+    const row = Math.floor(gIdx / EP_GRID_COLS);
+    const lastRow = Math.floor((gridCards.length - 1) / EP_GRID_COLS);
+    if (dir === 'left') {
+      if (col > 0) setFocus(gridCards[gIdx - 1]);
+    } else if (dir === 'right') {
+      if (col < EP_GRID_COLS - 1 && gIdx + 1 < gridCards.length) setFocus(gridCards[gIdx + 1]);
+    } else if (dir === 'up') {
+      if (row === 0) focusTopSection('grid');
+      else setFocus(gridCards[gIdx - EP_GRID_COLS]);
+    } else if (dir === 'down') {
+      if (row < lastRow) {
+        const nextIdx = Math.min(gridCards.length - 1, gIdx + EP_GRID_COLS);
+        setFocus(gridCards[nextIdx]);
+      }
+    }
+    return true;
+  }
+
+  if (gridCards.length) setFocus(gridCards[0]);
+  else if (headerBtns.length) setFocus(headerBtns[0]);
+  return true;
+}
+
+function moveDrawerFocus(dir) {
+  const closeBtn = $('btn-drawer-close');
+  const srvBtns = !$('drawer-servers').classList.contains('hidden')
+    ? Array.prototype.slice.call($('drawer-servers').querySelectorAll('.drawer-srv-btn.focusable'))
+    : [];
+  const items = Array.prototype.slice.call($('drawer-list').querySelectorAll('.drawer-item.focusable'));
+  const cur = state.focusedEl;
+
+  if (dir === 'left') {
+    const sIdx = srvBtns.indexOf(cur);
+    if (sIdx > 0) { setFocus(srvBtns[sIdx - 1]); return true; }
+    closePlayerDrawer();
+    return true;
+  }
+  if (cur === closeBtn) {
+    if (dir === 'down') {
+      if (srvBtns.length) setFocus(srvBtns.find(function (b) { return b.classList.contains('is-active'); }) || srvBtns[0]);
+      else if (items.length) setFocus(items.find(function (b) { return b.classList.contains('is-active'); }) || items[0]);
+    }
+    return true;
+  }
+  const sIdx = srvBtns.indexOf(cur);
+  if (sIdx >= 0) {
+    if (dir === 'right' && sIdx < srvBtns.length - 1) setFocus(srvBtns[sIdx + 1]);
+    else if (dir === 'up' && closeBtn) setFocus(closeBtn);
+    else if (dir === 'down' && items.length) setFocus(items[0]);
+    return true;
+  }
+  const iIdx = items.indexOf(cur);
+  if (iIdx >= 0) {
+    if (dir === 'up') {
+      if (iIdx > 0) setFocus(items[iIdx - 1]);
+      else if (srvBtns.length) setFocus(srvBtns.find(function (b) { return b.classList.contains('is-active'); }) || srvBtns[0]);
+      else if (closeBtn) setFocus(closeBtn);
+    } else if (dir === 'down') {
+      if (iIdx < items.length - 1) setFocus(items[iIdx + 1]);
+    }
+    return true;
+  }
+  if (items.length) setFocus(items.find(function (b) { return b.classList.contains('is-active'); }) || items[0]);
+  else if (closeBtn) setFocus(closeBtn);
+  return true;
+}
+
 function movePlayerOsdFocus(dir) {
+  if (state.drawerOpen) return moveDrawerFocus(dir);
   const errEl = $('player-error');
   if (errEl && !errEl.classList.contains('hidden')) {
     const errBtns = Array.prototype.slice.call(errEl.querySelectorAll('.focusable')).filter(function (el) {
@@ -123,8 +302,17 @@ function movePlayerOsdFocus(dir) {
     return true;
   }
 
+  if (state.autoNext.active) {
+    const anBtns = [$('btn-autonext-now'), $('btn-autonext-cancel')].filter(function (el) { return el && el.offsetParent !== null; });
+    const anIdx = anBtns.indexOf(state.focusedEl);
+    if (anIdx >= 0) {
+      if (dir === 'left' && anIdx > 0) { setFocus(anBtns[anIdx - 1]); return true; }
+      if (dir === 'right' && anIdx < anBtns.length - 1) { setFocus(anBtns[anIdx + 1]); return true; }
+    }
+  }
+
   const all = getActiveFocusables();
-  const rowOrder = ['osd-top', 'osd-center', 'osd-seek', 'osd-ctrl'];
+  const rowOrder = ['osd-top', 'osd-center', 'autonext', 'osd-seek', 'osd-ctrl'];
   const rows = [];
   for (let i = 0; i < rowOrder.length; i++) {
     const z = rowOrder[i];
@@ -182,6 +370,10 @@ function movePlayerOsdFocus(dir) {
 }
 
 function moveSpatialFocus(dir) {
+  if (!state.modalOpen && state.episodePickerOpen) {
+    moveEpisodePickerFocus(dir);
+    return;
+  }
   if (state.screen === 'player' && !state.modalOpen) {
     movePlayerOsdFocus(dir);
     return;
@@ -224,14 +416,10 @@ function moveSpatialFocus(dir) {
 function pad2(n) { return (n < 10 ? '0' : '') + n; }
 function updateClock() {
   const d = new Date();
-  const hh = pad2(d.getHours());
-  const mm = pad2(d.getMinutes());
-  const dd = pad2(d.getDate());
-  const mo = pad2(d.getMonth() + 1);
-  $('clock-box').textContent = hh + ':' + mm + ' · ' + dd + '/' + mo;
+  $('clock-box').textContent = pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ' · ' + pad2(d.getDate()) + '/' + pad2(d.getMonth() + 1);
 }
 
-// MARK: - Bootstrap & Home
+// MARK: - Bootstrap, Home & Hardened VIP Heartbeat Sync
 function formatLicenseExpiry(access) {
   const sess = String((access && access.sessionType) || '').toLowerCase();
   const exp = Number((access && access.expires) || 0);
@@ -276,8 +464,8 @@ function startSportsAutoRefresh() {
   stopSportsAutoRefresh();
   if (!state.activeSource || !state.activeSource.isSports) return;
   state.sportsRefreshTimer = setInterval(function () {
-    // Strictly NEVER interrupt active playback, modals, or search results
-    if (state.screen !== 'catalog' || state.modalOpen || state.searchState) return;
+    if (document.hidden) return;
+    if (state.screen !== 'catalog' || state.modalOpen || state.episodePickerOpen || state.searchState) return;
     if (!state.activeSource || !state.activeSource.isSports) {
       stopSportsAutoRefresh();
       return;
@@ -295,11 +483,14 @@ async function performHeartbeatCheck() {
     const changed = !!state.lastAccessSignature && sig !== state.lastAccessSignature;
     state.lastAccessSignature = sig;
     if (!access.ok) {
+      clearAllowance(false);
       stopSportsAutoRefresh();
+      closePlayerDrawer();
+      closeEpisodesOverlay(true);
+      if (state.screen === 'player') closePlayer(true);
       state.sources = [];
       state.activeSource = null;
       renderHome();
-      if (state.screen === 'player') closePlayer();
       setScreen('home');
       openActivationModal(access.message || 'Mã kích hoạt đã hết hạn hoặc bị thu hồi.', true);
       return;
@@ -309,22 +500,23 @@ async function performHeartbeatCheck() {
         const nextSources = await fetchSources();
         state.sources = nextSources;
         renderHome();
-        if (state.screen === 'catalog' && state.activeSource) {
+        if (state.activeSource) {
           const stillExists = nextSources.some(function (s) { return s.id === state.activeSource.id; });
           if (!stillExists) {
             stopSportsAutoRefresh();
+            closePlayerDrawer();
+            closeEpisodesOverlay(true);
+            if (state.screen === 'player') closePlayer(true);
             state.activeSource = null;
             setScreen('home');
             const first = $('home-grid').querySelector('.focusable');
             if (first) setFocus(first);
-            showToast('Danh sách nguồn vừa được cập nhật.');
+            showToast('Nguồn đang xem đã được cập nhật hoặc thu hồi quyền truy cập.');
           }
         }
       } catch (e) {}
     }
-  } catch (e) {
-    // Transient network error during background heartbeat: keep watching uninterrupted
-  }
+  } catch (e) {}
 }
 
 function startHeartbeat() {
@@ -350,6 +542,7 @@ async function bootstrap() {
     }
 
     if (!access.ok) {
+      clearAllowance(false);
       stopSportsAutoRefresh();
       state.sources = [];
       renderHome();
@@ -388,25 +581,37 @@ function updateHomeMeta(access) {
 function sourceEmoji(src) {
   if (src.isSports) return '⚽';
   if (src.isTivi) return '📺';
+  if (src.isHh3d) return '🐉';
   if (src.isFilm4k) return '🎬';
+  if (src.isNguonc) return '🍿';
   if (src.isMovie) return '🎞️';
   return '▶️';
 }
 
 function renderHome() {
+  const prevFocusedId = (state.focusedEl && state.focusedEl.getAttribute('data-source-id')) || '';
+  const wasOnHome = state.screen === 'home' && !state.modalOpen && !state.episodePickerOpen;
   const grid = $('home-grid');
   grid.innerHTML = '';
   state.sources.forEach(function (src) {
     const btn = document.createElement('button');
     btn.className = 'source-card focusable';
+    btn.setAttribute('data-source-id', src.id);
     btn.innerHTML = '<div class="source-card-icon">' + sourceEmoji(src) + '</div><div class="source-card-name"></div>';
     btn.querySelector('.source-card-name').textContent = src.name;
     btn.onclick = function () { openCatalog(src); };
     grid.appendChild(btn);
   });
+  if (wasOnHome && (!state.focusedEl || !document.body.contains(state.focusedEl))) {
+    const cards = Array.prototype.slice.call(grid.querySelectorAll('.focusable'));
+    const match = prevFocusedId ? cards.find(function (c) { return c.getAttribute('data-source-id') === prevFocusedId; }) : null;
+    if (match) setFocus(match);
+    else if (cards.length) setFocus(cards[0]);
+    else if ($('btn-home-refresh')) setFocus($('btn-home-refresh'));
+  }
 }
 
-// Render sports live/upcoming status circles as crisp CSS dots (consistent across all LG webOS versions)
+// Sports status dot rendering
 const STATUS_DOT_RE = /(\uD83D\uDFE2|\uD83D\uDD34|\uD83D\uDFE1|\uD83D\uDFE0)/g;
 
 function detectSportStatusKind(text) {
@@ -441,13 +646,17 @@ function renderRichTitle(el, rawText) {
   el.appendChild(span);
 }
 
-const SIDEBAR_SEARCH_MOVIE = '🔍 TÌM PHIM · 7 RẠP';
-const SIDEBAR_SEARCH_YT = '🔍 TÌM VIDEO YOUTUBE';
-
-// MARK: - Catalog
+// MARK: - Catalog & Scoped Libraries
 function buildCatalogGroups(src, parsed) {
   const groups = (parsed && parsed.groups) ? parsed.groups.slice() : [];
-  if (src.isMovie || src.isFilm4k) {
+  if (src.isHh3d) {
+    // HH 3D: PHIM YÊU THÍCH FIRST, followed by HH 3D Search & PHIM ĐÃ XEM, then dynamic 3D sites
+    const filtered = groups.filter(function (g) {
+      return g !== 'PHIM YÊU THÍCH' && g !== 'PHIM ĐÃ XEM' && g !== SIDEBAR_SEARCH_HH3D;
+    });
+    return ['PHIM YÊU THÍCH', SIDEBAR_SEARCH_HH3D, 'PHIM ĐÃ XEM'].concat(filtered);
+  }
+  if (src.isMovie || src.isFilm4k || src.isNguonc) {
     if (groups.indexOf(SIDEBAR_SEARCH_MOVIE) < 0) groups.unshift(SIDEBAR_SEARCH_MOVIE);
     if (groups.indexOf('PHIM ĐÃ XEM') < 0) groups.push('PHIM ĐÃ XEM');
     if (groups.indexOf('PHIM YÊU THÍCH') < 0) groups.push('PHIM YÊU THÍCH');
@@ -472,29 +681,36 @@ async function refreshSportsCatalog(silent) {
   const btn = $('btn-cat-sports-refresh');
   if (!silent && btn) btn.textContent = '↻ Đang tải...';
   try {
-    const parsed = await fetchPlaylistForSource(src);
+    const parsed = await fetchPlaylistForSource(src, { forceFresh: true });
     if (!state.activeSource || state.activeSource.id !== src.id) return;
     const prevGroup = state.activeGroup;
     const prevFocus = state.focusedEl;
     const prevFocusZone = prevFocus ? prevFocus.getAttribute('data-zone') : '';
     const prevFocusText = prevFocus ? prevFocus.textContent : '';
+    const prevFocusChId = (prevFocus && prevFocus._channelRef && prevFocus._channelRef.id) ? prevFocus._channelRef.id : '';
+    const gridEl = $('cat-grid');
+    const prevScrollTop = gridEl ? gridEl.scrollTop : 0;
     state.parsedM3u = parsed;
     const groups = buildCatalogGroups(src, parsed);
     if (prevGroup && groups.indexOf(prevGroup) >= 0) {
       state.activeGroup = prevGroup;
     } else {
       state.activeGroup = groups.find(function (g) {
-        return g !== SIDEBAR_SEARCH_MOVIE && g !== SIDEBAR_SEARCH_YT && g.toUpperCase().indexOf('LUXUBU TV') < 0;
+        return g !== SIDEBAR_SEARCH_MOVIE && g !== SIDEBAR_SEARCH_HH3D && g !== SIDEBAR_SEARCH_YT && g !== 'PHIM YÊU THÍCH' && g !== 'PHIM ĐÃ XEM' && g.toUpperCase().indexOf('LUXUBU TV') < 0;
       }) || groups[0] || '';
     }
     if (state.screen === 'catalog' && !state.searchState) {
       renderCatalogSidebar(groups);
       renderCatalogGrid();
-      if (!silent) {
-        showToast('Đã làm mới danh sách ' + src.name + '!');
-      }
+      if (gridEl) gridEl.scrollTop = prevScrollTop;
+      if (!silent) showToast('Đã làm mới danh sách ' + src.name + '!');
       if (prevFocus && document.body.contains(prevFocus)) {
         setFocus(prevFocus);
+      } else if (prevFocusChId && gridEl) {
+        const cards = Array.prototype.slice.call(gridEl.querySelectorAll('.focusable'));
+        const matchCard = cards.find(function (c) { return c._channelRef && c._channelRef.id === prevFocusChId; });
+        if (matchCard) setFocus(matchCard);
+        else if (cards.length) setFocus(cards[0]);
       } else if (prevFocusZone === 'cat-top' && btn) {
         setFocus(btn);
       } else {
@@ -511,12 +727,14 @@ async function refreshSportsCatalog(silent) {
   }
 }
 
-async function openCatalog(src) {
+async function openCatalog(src, forceFresh) {
+  const mySeq = ++state.catalogSeq;
   stopSportsAutoRefresh();
   state.activeSource = src;
   state.parsedM3u = null;
   state.activeGroup = '';
   state.searchState = null;
+  $('cat-grid').classList.remove('is-search-ui');
   updateCatalogHeaderButtons(src);
   $('cat-title').textContent = src.name;
   $('cat-sidebar').innerHTML = '';
@@ -526,12 +744,18 @@ async function openCatalog(src) {
   setScreen('catalog');
 
   try {
-    const parsed = await fetchPlaylistForSource(src);
+    const parsed = await fetchPlaylistForSource(src, { forceFresh: !!forceFresh });
+    if (mySeq !== state.catalogSeq) return;
     state.parsedM3u = parsed;
     $('cat-loading').classList.add('hidden');
     const groups = buildCatalogGroups(src, parsed);
     const firstContent = groups.find(function (g) {
-      return g !== SIDEBAR_SEARCH_MOVIE && g !== SIDEBAR_SEARCH_YT && g.toUpperCase().indexOf('LUXUBU TV') < 0;
+      return g !== SIDEBAR_SEARCH_MOVIE
+        && g !== SIDEBAR_SEARCH_HH3D
+        && g !== SIDEBAR_SEARCH_YT
+        && g !== 'PHIM YÊU THÍCH'
+        && g !== 'PHIM ĐÃ XEM'
+        && g.toUpperCase().indexOf('LUXUBU TV') < 0;
     }) || groups[0] || '';
     state.activeGroup = firstContent;
     renderCatalogSidebar(groups);
@@ -540,6 +764,7 @@ async function openCatalog(src) {
     if (activePill) setFocus(activePill);
     if (src.isSports) startSportsAutoRefresh();
   } catch (err) {
+    if (mySeq !== state.catalogSeq) return;
     $('cat-loading-text').textContent = 'Không tải được ' + src.name + ': ' + (err.message || err);
     setFocus($(src.isSports ? 'btn-cat-sports-refresh' : 'btn-cat-refresh'));
   }
@@ -549,7 +774,7 @@ function renderCatalogSidebar(groups) {
   const sb = $('cat-sidebar');
   sb.innerHTML = '';
   groups.forEach(function (g) {
-    const isSearchTab = g === SIDEBAR_SEARCH_MOVIE || g === SIDEBAR_SEARCH_YT;
+    const isSearchTab = g === SIDEBAR_SEARCH_MOVIE || g === SIDEBAR_SEARCH_HH3D || g === SIDEBAR_SEARCH_YT;
     const btn = document.createElement('button');
     btn.className = 'cat-pill focusable' + (isSearchTab ? ' search-tab-pill' : '') + (g === state.activeGroup ? ' active-cat' : '');
     btn.textContent = g;
@@ -569,13 +794,27 @@ function renderCatalogSidebar(groups) {
   });
 }
 
+function toggleCardFavorite(ch, badgeEl) {
+  if (!ch || ch.isInfoCard) return;
+  const on = toggleFavorite(ch, state.activeSource || '');
+  if (badgeEl) {
+    badgeEl.textContent = on ? '★' : '☆';
+    badgeEl.classList.toggle('is-fav', on);
+  }
+  showToast(on ? ('Đã thêm "' + cleanMovieTitle(ch.name) + '" vào Yêu thích') : ('Đã bỏ Yêu thích "' + cleanMovieTitle(ch.name) + '"'));
+  if (state.activeGroup === 'PHIM YÊU THÍCH' && !state.searchState) {
+    renderCatalogGrid();
+  }
+}
+
 function renderCatalogGrid(customItems, searchMeta) {
   const grid = $('cat-grid');
   grid.innerHTML = '';
+  grid.classList.toggle('is-search-ui', !!searchMeta);
   let items = customItems;
   if (!items) {
-    if (state.activeGroup === 'PHIM ĐÃ XEM') items = loadRecents();
-    else if (state.activeGroup === 'PHIM YÊU THÍCH') items = loadFavorites();
+    if (state.activeGroup === 'PHIM ĐÃ XEM') items = loadRecents(state.activeSource);
+    else if (state.activeGroup === 'PHIM YÊU THÍCH') items = loadFavorites(state.activeSource);
     else items = (state.parsedM3u && state.parsedM3u.byGroup[state.activeGroup]) || [];
   }
   state.visibleChannels = items;
@@ -587,13 +826,19 @@ function renderCatalogGrid(customItems, searchMeta) {
     info.className = 'search-bar-info';
     let label = 'Tìm "' + searchMeta.query + '"';
     if (searchMeta.mode === 'cinema') {
-      label += ' · ' + (searchMeta.scope === 'all' ? 'Cả 7 rạp' : cinemaShortLabel(searchMeta.scope)) + ' · Trang ' + searchMeta.page + ' (' + items.length + ' phim)';
+      const scopeLabel = searchMeta.scope === 'all'
+        ? 'Cả 8 rạp'
+        : (searchMeta.scope === 'rap1_6' ? 'Rạp 1–6' : cinemaShortLabel(searchMeta.scope));
+      label += ' · ' + scopeLabel + ' · Trang ' + searchMeta.page + ' (' + items.length + ' phim)';
+    } else if (searchMeta.mode === 'hh3d') {
+      const siteMatch = getHh3dSites().find(function (s) { return s.id === searchMeta.scope; });
+      label += ' · ' + (siteMatch ? siteMatch.name : 'Tất cả 3D') + ' (' + items.length + ' phim)';
     } else if (searchMeta.mode === 'youtube') {
       label += ' · YouTube (' + items.length + ' video)';
     } else {
       label += ' (' + items.length + ' kết quả)';
     }
-    info.textContent = label;
+    info.textContent = label + (searchMeta.mode === 'cinema' || searchMeta.mode === 'hh3d' ? ' · Phím Vàng: Yêu thích' : '');
     bar.appendChild(info);
 
     const actions = document.createElement('div');
@@ -633,7 +878,8 @@ function renderCatalogGrid(customItems, searchMeta) {
 
   items.forEach(function (ch) {
     const card = document.createElement('button');
-    card.className = 'movie-card focusable';
+    card.className = 'movie-card focusable' + (searchMeta ? ' search-result-card' : '');
+    card._channelRef = ch;
     const wrap = document.createElement('div');
     wrap.className = 'movie-poster-wrap';
     const statusKind = detectSportStatusKind(ch.name);
@@ -648,8 +894,22 @@ function renderCatalogGrid(customItems, searchMeta) {
     } else if (ch.searchBadge) {
       const sb = document.createElement('span');
       sb.className = 'card-source-badge';
-      sb.textContent = ch.searchBadge;
+      sb.textContent = sanitizeSubtitle(ch.searchBadge);
       wrap.appendChild(sb);
+    }
+    if (searchMeta && !ch.isInfoCard) {
+      const favBadge = document.createElement('span');
+      const favNow = isFavorite(ch);
+      favBadge.className = 'card-fav-badge' + (favNow ? ' is-fav' : '');
+      favBadge.textContent = favNow ? '★' : '☆';
+      favBadge.title = 'Yêu thích';
+      favBadge.onclick = function (ev) {
+        ev.stopPropagation();
+        ev.preventDefault();
+        toggleCardFavorite(ch, favBadge);
+      };
+      card._favBadge = favBadge;
+      wrap.appendChild(favBadge);
     }
     if (ch.logo) {
       const img = document.createElement('img');
@@ -663,13 +923,17 @@ function renderCatalogGrid(customItems, searchMeta) {
     renderRichTitle(name, ch.name);
     card.appendChild(wrap);
     card.appendChild(name);
-    card.onclick = function () { handleChannelSelect(ch); };
+    card.onclick = function () {
+      state.lastCatalogFocusedEl = card;
+      handleChannelSelect(ch);
+    };
     grid.appendChild(card);
   });
 }
 
 async function handleChannelSelect(ch) {
-  if (ch.isInfoCard) return;
+  if (!ch || ch.isInfoCard) return;
+
   if (ch.searchProvider && ch.searchSlug) {
     showToast('Đang tải nguồn phim từ ' + cinemaShortLabel(ch.searchProvider) + '...');
     try {
@@ -677,36 +941,216 @@ async function handleChannelSelect(ch) {
       const resolvedCh = Object.assign({}, ch, {
         name: detail.title || ch.name,
         logo: detail.poster || ch.logo,
-        url: detail.firstUrl || (detail.episodes && detail.episodes[0] ? detail.episodes[0].url : ''),
+        url: detail.firstUrl || (detail.episodes && detail.episodes[0] ? detail.episodes[0].url : ch.url),
+        isNguonc: ch.searchProvider === 'nguonc' || !!detail.isNguonc,
       });
-      if (detail.episodes && detail.episodes.length > 1) {
-        openEpisodesModal(resolvedCh, detail);
-        return;
-      }
-      startPlayback(resolvedCh, detail.episodes || [], 0);
+      openSeriesOrDirectPlay(resolvedCh, detail);
       return;
     } catch (e) {
       showToast('Không lấy được link phát: ' + ((e && e.message) || 'thử phim khác'));
       return;
     }
   }
+
+  if (isHh3dWatchUrl(ch.url) || isNguoncWatchUrl(ch.url)) {
+    showToast('Đang tải danh sách tập...');
+    try {
+      const detail = await fetchEpisodes(ch.url);
+      const resolvedCh = Object.assign({}, ch, {
+        name: detail.title || ch.name,
+        logo: detail.poster || ch.logo,
+        isHh3d: !!detail.isHh3d || !!ch.isHh3d,
+        isNguonc: !!detail.isNguonc || !!ch.isNguonc,
+        siteName: detail.siteName || ch.siteName || '',
+      });
+      openSeriesOrDirectPlay(resolvedCh, detail);
+      return;
+    } catch (e) {
+      showToast('Không tải được tập phim: ' + ((e && e.message) || 'thử lại sau'));
+      return;
+    }
+  }
+
   const isYt = !!extractYoutubeId(ch.url);
   if (!isYt && ch.episodesUrl && ch.episodesUrl.indexOf('highlight-youtube.html') < 0) {
     showToast('Đang tải danh sách tập...');
     try {
       const detail = await fetchEpisodes(ch.episodesUrl);
-      if (detail.episodes && detail.episodes.length > 1) {
-        openEpisodesModal(ch, detail);
-        return;
-      }
-      startPlayback(ch, detail.episodes || [], 0);
+      openSeriesOrDirectPlay(ch, detail);
       return;
     } catch (e) {}
   }
-  startPlayback(ch, [], 0);
+
+  startPlayback(ch, [], 0, null, null);
 }
 
-// MARK: - Player
+function openSeriesOrDirectPlay(ch, detail) {
+  const seriesKey = getSeriesKey(ch);
+  const seriesResume = loadSeriesResume(seriesKey);
+  const model = buildEpisodePickerModel(ch, detail, seriesResume, {
+    isHh3d: !!(ch.isHh3d || (state.activeSource && state.activeSource.isHh3d)),
+    isNguonc: !!(ch.isNguonc || (state.activeSource && state.activeSource.isNguonc)),
+  });
+  if (model.isDirectPlay) {
+    const tab = model.serverTabs[0];
+    const eps = tab ? tab.episodes : (detail.episodes || []);
+    startPlayback(ch, eps, 0, null, { episodeModel: model, activeServerKey: tab ? tab.key : '', seriesKey: seriesKey, openedFromPicker: false });
+    return;
+  }
+  openEpisodesOverlay(ch, detail, model, seriesKey);
+}
+
+// MARK: - Full-Screen Android Cinema 8 Parity Episode Picker
+function renderEpisodePickerView(preserveFocusUrl) {
+  const pk = state.epPicker;
+  if (!pk) return;
+  const seriesResume = loadSeriesResume(pk.seriesKey);
+  const watchedUrls = (seriesResume && Array.isArray(seriesResume.watchedUrls)) ? seriesResume.watchedUrls : [];
+  const model = buildEpisodePickerModel(pk.channel, pk.detail, seriesResume, {
+    isHh3d: pk.model.isHh3d,
+    isNguonc: pk.model.isNguonc,
+  });
+  pk.model = model;
+  if (!pk.activeServerKey || !model.serverTabs.some(function (t) { return t.key === pk.activeServerKey; })) {
+    pk.activeServerKey = model.activeServerKey;
+  }
+
+  const activeTab = model.serverTabs.find(function (t) { return t.key === pk.activeServerKey; }) || model.serverTabs[0];
+  const eps = activeTab ? activeTab.episodes : [];
+
+  $('ep-title').textContent = model.title;
+  $('ep-subtitle').textContent = model.buildSubtitle(pk.activeServerKey);
+
+  const latestBtn = $('btn-ep-latest');
+  latestBtn.classList.toggle('hidden', !model.showJumpLatest(pk.activeServerKey));
+  latestBtn.onclick = function () {
+    const cards = Array.prototype.slice.call($('ep-grid').querySelectorAll('.ep-card.focusable'));
+    if (cards.length) {
+      const last = cards[cards.length - 1];
+      setFocus(last);
+      try { last.scrollIntoView({ block: 'end', inline: 'nearest' }); } catch (e) {}
+    }
+  };
+
+  const resumeWrap = $('ep-resume-wrap');
+  const resumeBtn = $('btn-ep-resume');
+  if (model.resumeMatch) {
+    resumeWrap.classList.remove('hidden');
+    resumeBtn.textContent = model.resumeMatch.label;
+    resumeBtn.onclick = function () {
+      const rm = model.resumeMatch;
+      const targetTab = model.serverTabs.find(function (t) { return t.key === rm.serverKey; }) || activeTab;
+      pk.activeServerKey = targetTab.key;
+      pk.lastFocusedEpUrl = rm.ep.url;
+      launchEpisodeFromPicker(targetTab, rm.epIndex);
+    };
+  } else {
+    resumeWrap.classList.add('hidden');
+  }
+
+  const srvRow = $('ep-servers');
+  srvRow.innerHTML = '';
+  if (model.showServerTabs) {
+    srvRow.classList.remove('hidden');
+    model.serverTabs.forEach(function (tab) {
+      const b = document.createElement('button');
+      b.className = 'ep-srv-pill focusable' + (tab.key === pk.activeServerKey ? ' is-active' : '');
+      b.textContent = tab.label;
+      b.onclick = function () {
+        if (pk.activeServerKey === tab.key) return;
+        pk.activeServerKey = tab.key;
+        renderEpisodePickerView('');
+        const newActive = Array.prototype.slice.call($('ep-servers').querySelectorAll('.ep-srv-pill')).find(function (x) {
+          return x.classList.contains('is-active');
+        });
+        if (newActive) setFocus(newActive);
+      };
+      srvRow.appendChild(b);
+    });
+  } else {
+    srvRow.classList.add('hidden');
+  }
+
+  const grid = $('ep-grid');
+  grid.innerHTML = '';
+  let focusTarget = null;
+  const wantUrl = preserveFocusUrl || pk.lastFocusedEpUrl || (model.resumeMatch && model.resumeMatch.ep.url) || '';
+
+  eps.forEach(function (ep, idx) {
+    const card = document.createElement('button');
+    const isWatched = watchedUrls.indexOf(ep.url) >= 0;
+    card.className = 'ep-card focusable' + (isWatched ? ' is-watched' : '');
+    card.textContent = ep.name;
+    card.onclick = function () {
+      pk.lastFocusedEpUrl = ep.url;
+      launchEpisodeFromPicker(activeTab, idx);
+    };
+    if (wantUrl && ep.url === wantUrl && !focusTarget) focusTarget = card;
+    grid.appendChild(card);
+  });
+
+  if (focusTarget) {
+    setFocus(focusTarget);
+  } else if (model.resumeMatch && !resumeWrap.classList.contains('hidden')) {
+    setFocus(resumeBtn);
+  } else {
+    const firstCard = grid.querySelector('.ep-card.focusable');
+    setFocus(firstCard || $('btn-ep-back'));
+  }
+}
+
+function launchEpisodeFromPicker(tab, epIdx) {
+  const pk = state.epPicker;
+  if (!pk || !tab || !tab.episodes || !tab.episodes[epIdx]) return;
+  const ep = tab.episodes[epIdx];
+  state.episodePickerOpen = false;
+  $('screen-episodes').classList.add('hidden');
+  saveSeriesResume(pk.seriesKey, {
+    epId: ep.id,
+    epName: ep.name,
+    epUrl: ep.url,
+    server: ep.server || tab.label,
+    pos: 0,
+    dur: 0,
+  });
+  startPlayback(pk.channel, tab.episodes, epIdx, null, {
+    episodeModel: pk.model,
+    activeServerKey: tab.key,
+    seriesKey: pk.seriesKey,
+    openedFromPicker: true,
+    preferredServer: ep.server || tab.label,
+  });
+}
+
+function openEpisodesOverlay(ch, detail, model, seriesKey) {
+  state.epPicker = {
+    channel: ch,
+    detail: detail,
+    model: model,
+    activeServerKey: model.activeServerKey,
+    seriesKey: seriesKey,
+    lastFocusedEpUrl: (model.resumeMatch && model.resumeMatch.ep.url) || '',
+  };
+  state.episodePickerOpen = true;
+  $('screen-episodes').classList.remove('hidden');
+  renderEpisodePickerView('');
+}
+
+function closeEpisodesOverlay(silent) {
+  state.episodePickerOpen = false;
+  $('screen-episodes').classList.add('hidden');
+  state.epPicker = null;
+  if (!silent) {
+    if (state.lastCatalogFocusedEl && document.body.contains(state.lastCatalogFocusedEl)) {
+      setFocus(state.lastCatalogFocusedEl);
+    } else {
+      const first = getActiveFocusables()[0];
+      if (first) setFocus(first);
+    }
+  }
+}
+
+// MARK: - Player, Auto-Next & Always-Active Right-Side Drawer (≡)
 function formatTime(sec) {
   if (!Number.isFinite(sec) || sec <= 0) return '00:00';
   const s = Math.floor(sec);
@@ -722,8 +1166,6 @@ function isSportsSeekable(ch) {
   const u = String((ch && ch.url) || '').toLowerCase();
   return g.indexOf('high light') >= 0 || g.indexOf('highlight') >= 0 || g.indexOf('full match') >= 0 || u.indexOf('/hl?id=') >= 0;
 }
-
-const OSD_AUTO_HIDE_MS = 3000;
 
 function isLiveTvOrLiveSport() {
   const ctx = state.playerCtx;
@@ -741,11 +1183,11 @@ function isLiveTvOrLiveSport() {
 function isSeekableContext() {
   const ctx = state.playerCtx;
   if (!ctx) return false;
-  if (player && player.engine === 'youtube') return true;
+  if (player && (player.engine === 'youtube' || player.engine === 'embed3d')) return true;
   if (isSportsSeekable(ctx.channel)) return true;
   if (isLiveTvOrLiveSport()) return false;
   const src = state.activeSource;
-  if (src && (src.isMovie || src.isFilm4k)) return true;
+  if (src && (src.isMovie || src.isFilm4k || src.isHh3d || src.isNguonc)) return true;
   if (ctx.episodes && ctx.episodes.length > 0) return true;
   if (state.lastDuration > 15) return true;
   return false;
@@ -756,17 +1198,17 @@ function updateSeekableUi() {
   $('p-seek-row').classList.toggle('hidden', !seekable);
   $('btn-p-rw').classList.toggle('hidden', !seekable);
   $('btn-p-ff').classList.toggle('hidden', !seekable);
-  const isLive = isLiveTvOrLiveSport() && (!player || player.engine !== 'youtube');
+  const isLive = isLiveTvOrLiveSport() && (!player || (player.engine !== 'youtube' && player.engine !== 'embed3d'));
   $('p-live-badge').classList.toggle('hidden', !isLive);
 }
 
 function syncCenterOcclusion() {
   const isBuff = !$('player-buffering').classList.contains('hidden');
   const isErr = !$('player-error').classList.contains('hidden');
-  const occluded = isBuff || isErr;
+  const occluded = isBuff || isErr || state.drawerOpen;
   const centerWrap = $('p-center-controls');
   if (centerWrap) centerWrap.classList.toggle('center-occluded', occluded);
-  if (!occluded && state.screen === 'player' && !state.modalOpen && state.osdVisible) {
+  if (!occluded && state.screen === 'player' && !state.modalOpen && !state.drawerOpen && state.osdVisible) {
     if (!state.focusedEl || state.focusedEl.offsetParent === null) {
       setFocus($('btn-p-play'));
     }
@@ -780,9 +1222,88 @@ function flashSeekBadge(text, isRight) {
   el.classList.remove('hidden', 'flash-left', 'flash-right');
   el.classList.add(isRight ? 'flash-right' : 'flash-left');
   clearTimeout(state.seekFlashTimer);
-  state.seekFlashTimer = setTimeout(function () {
-    el.classList.add('hidden');
-  }, 850);
+  state.seekFlashTimer = setTimeout(function () { el.classList.add('hidden'); }, 850);
+}
+
+function cancelAutoNext() {
+  if (state.autoNext.timer) {
+    clearInterval(state.autoNext.timer);
+    state.autoNext.timer = null;
+  }
+  state.autoNext.active = false;
+  state.autoNext.remaining = 0;
+  state.autoNext.target = null;
+  const card = $('auto-next-card');
+  if (card) card.classList.add('hidden');
+}
+
+function resolveAutoNextTarget() {
+  const ctx = state.playerCtx;
+  if (!ctx) return null;
+  if (ctx.episodes && ctx.episodes.length > 1) {
+    const nextIdx = ctx.epIdx + 1;
+    if (nextIdx >= 0 && nextIdx < ctx.episodes.length) {
+      const nextEp = ctx.episodes[nextIdx];
+      return {
+        kind: 'episode',
+        epIdx: nextIdx,
+        label: 'Tập tiếp theo',
+        title: sanitizeSubtitle(cleanMovieTitle(ctx.channel.name) + ' · ' + nextEp.name),
+      };
+    }
+    return null;
+  }
+  if (isSportsSeekable(ctx.channel) || (player && player.engine === 'youtube')) {
+    const idx = ctx.siblings.findIndex(function (c) { return c.id === ctx.channel.id; });
+    if (idx >= 0 && idx + 1 < ctx.siblings.length) {
+      const nextCh = ctx.siblings[idx + 1];
+      return {
+        kind: 'sibling',
+        channel: nextCh,
+        label: 'Tiếp theo',
+        title: sanitizeSubtitle(nextCh.name),
+      };
+    }
+  }
+  return null;
+}
+
+function executeAutoNextTarget(target) {
+  cancelAutoNext();
+  if (!target) return;
+  if (target.kind === 'episode') {
+    navigateTrack(1, true);
+  } else if (target.kind === 'sibling' && target.channel) {
+    startPlayback(target.channel, [], 0, null, null);
+  }
+}
+
+function startAutoNextCountdown(target) {
+  if (!target) return;
+  cancelAutoNext();
+  state.autoNext.active = true;
+  state.autoNext.remaining = 5;
+  state.autoNext.target = target;
+  const updateText = function () {
+    $('auto-next-header').textContent = target.label + ' · tự phát sau ' + Math.max(0, state.autoNext.remaining) + 's';
+    $('auto-next-title').textContent = target.title;
+  };
+  updateText();
+  $('auto-next-card').classList.remove('hidden');
+  showOsd();
+  setFocus($('btn-autonext-now'));
+  state.autoNext.timer = setInterval(function () {
+    if (state.screen !== 'player' || !state.autoNext.active) {
+      cancelAutoNext();
+      return;
+    }
+    state.autoNext.remaining--;
+    if (state.autoNext.remaining <= 0) {
+      executeAutoNextTarget(target);
+      return;
+    }
+    updateText();
+  }, 1000);
 }
 
 function hideOsd() {
@@ -795,11 +1316,11 @@ function hideOsd() {
 function scheduleOsdAutoHide() {
   clearTimeout(state.osdTimer);
   state.osdTimer = null;
-  if (state.screen !== 'player' || state.modalOpen) return;
+  if (state.screen !== 'player' || state.modalOpen || state.drawerOpen || state.autoNext.active) return;
   if (player && !player.isPlaying) return;
   state.osdTimer = setTimeout(function () {
     state.osdTimer = null;
-    if (state.screen === 'player' && !state.modalOpen && (!player || player.isPlaying)) {
+    if (state.screen === 'player' && !state.modalOpen && !state.drawerOpen && !state.autoNext.active && (!player || player.isPlaying)) {
       state.osdVisible = false;
       $('player-osd').classList.add('osd-hidden');
     }
@@ -818,11 +1339,58 @@ function updatePlayButtonIcon(playing) {
   else if ($('btn-p-play')) $('btn-p-play').textContent = playing ? '⏸' : '▶';
 }
 
-function startPlayback(channel, episodes, epIdx, forceEngine) {
-  recordRecent(channel, state.activeSource ? state.activeSource.id : '');
-  const siblings = state.visibleChannels.filter(function (c) { return !c.isInfoCard; });
-  state.playerCtx = { channel, episodes: episodes || [], epIdx: epIdx || 0, siblings };
+function setFilm4kFallbackButtonsVisible(visible) {
+  const show = !!visible;
+  if ($('btn-p-rap16')) $('btn-p-rap16').classList.toggle('hidden', !show);
+  if ($('btn-player-err-rap16')) $('btn-player-err-rap16').classList.toggle('hidden', !show);
+}
+
+function switchFilm4kToRap16() {
+  const ctx = state.playerCtx;
+  const rawName = (ctx && ctx.channel && ctx.channel.name) || '';
+  const query = cleanMovieTitle(rawName);
+  closePlayerDrawer();
+  closeEpisodesOverlay(true);
+  closePlayer(true);
+  if (!query) {
+    showToast('Không xác định được tên phim để tìm ở Rạp 1–6.');
+    return;
+  }
+  setScreen('catalog');
+  showToast('Đang tìm "' + query + '" ở Rạp 1–6...');
+  runCinemaSearch(query, 'rap1_6', 1);
+}
+
+function buildPlayerSiblings(channel) {
+  let pool = state.visibleChannels.filter(function (c) { return c && !c.isInfoCard; });
+  if (!pool.length && state.parsedM3u && Array.isArray(state.parsedM3u.channels)) {
+    pool = state.parsedM3u.channels.filter(function (c) { return c && !c.isInfoCard; });
+  }
+  if (!pool.some(function (c) { return c.id === channel.id; })) {
+    pool = [channel].concat(pool);
+  }
+  return pool;
+}
+
+function startPlayback(channel, episodes, epIdx, forceEngine, extraOpts) {
+  extraOpts = extraOpts || {};
+  cancelAutoNext();
+  closePlayerDrawer();
+  recordRecent(channel, state.activeSource || '');
+  const siblings = buildPlayerSiblings(channel);
+  const seriesKey = extraOpts.seriesKey || getSeriesKey(channel);
+  state.playerCtx = {
+    channel: channel,
+    episodes: episodes || [],
+    epIdx: epIdx || 0,
+    siblings: siblings,
+    episodeModel: extraOpts.episodeModel || null,
+    activeServerKey: extraOpts.activeServerKey || '',
+    seriesKey: seriesKey,
+    openedFromPicker: !!extraOpts.openedFromPicker,
+  };
   state.lastDuration = 0;
+  setFilm4kFallbackButtonsVisible(false);
   setScreen('player');
   updatePlayButtonIcon(true);
   updatePlayerHeader();
@@ -830,20 +1398,36 @@ function startPlayback(channel, episodes, epIdx, forceEngine) {
   showOsd();
   setFocus($('btn-p-play'));
 
-  const targetUrl = (episodes && episodes[epIdx]) ? episodes[epIdx].url : channel.url;
-  player.play(channel, targetUrl, forceEngine);
+  const curEp = (episodes && episodes[epIdx]) ? episodes[epIdx] : null;
+  if (curEp && seriesKey) {
+    saveSeriesResume(seriesKey, { epId: curEp.id, epName: curEp.name, epUrl: curEp.url, server: curEp.server || '', pos: 0, dur: 0 });
+    if (state.epPicker) state.epPicker.lastFocusedEpUrl = curEp.url;
+  }
+  const targetUrl = curEp ? curEp.url : channel.url;
+  player.play(channel, targetUrl, forceEngine, false, extraOpts.preferredServer || undefined);
 }
 
 function updatePlayerHeader() {
   const ctx = state.playerCtx;
   if (!ctx) return;
   const ep = ctx.episodes[ctx.epIdx];
-  renderRichTitle($('p-title'), (ep && ctx.episodes.length > 1) ? (ctx.channel.name + ' · ' + ep.name) : ctx.channel.name);
-  $('p-sub').textContent = ctx.channel.group || '';
+  const cleanTitle = cleanMovieTitle(ctx.channel.name);
+  renderRichTitle($('p-title'), (ep && ctx.episodes.length > 1) ? (cleanTitle + ' · ' + ep.name) : cleanTitle);
+  const subParts = [];
+  if (ctx.episodeModel && ctx.episodeModel.showServerTabs && ep && ep.server) {
+    subParts.push(sanitizeSubtitle(ep.server));
+  }
+  if (ctx.channel.isHh3d && ctx.channel.siteName) {
+    subParts.push(sanitizeSubtitle(ctx.channel.siteName));
+  } else if (ctx.channel.group) {
+    subParts.push(sanitizeSubtitle(ctx.channel.group));
+  }
+  $('p-sub').textContent = sanitizeSubtitle(subParts.filter(Boolean).join(' · '));
   $('btn-p-fav').textContent = isFavorite(ctx.channel) ? '★ Đã thích' : '☆ Yêu thích';
+  $('btn-p-list').textContent = ctx.episodes.length > 1 ? '≡ Chọn tập' : '≡ Danh sách';
   $('btn-p-speed').textContent = '⏱ 1×';
   $('btn-p-speed').classList.remove('is-active');
-  $('btn-p-quality').textContent = 'HD Auto';
+  $('btn-p-quality').textContent = 'Auto';
   $('btn-p-quality').classList.remove('is-active');
   $('btn-p-sub').textContent = 'CC Phụ đề';
   $('btn-p-sub').classList.remove('is-active');
@@ -855,15 +1439,22 @@ function updatePlayerHeader() {
 function navigateTrack(delta, isAuto) {
   const ctx = state.playerCtx;
   if (!ctx) return;
+  cancelAutoNext();
   if (ctx.episodes.length > 1) {
     const next = ctx.epIdx + delta;
     if (next >= 0 && next < ctx.episodes.length) {
       ctx.epIdx = next;
       state.lastDuration = 0;
+      setFilm4kFallbackButtonsVisible(false);
+      const nextEp = ctx.episodes[next];
+      if (ctx.seriesKey) {
+        saveSeriesResume(ctx.seriesKey, { epId: nextEp.id, epName: nextEp.name, epUrl: nextEp.url, server: nextEp.server || '', pos: 0, dur: 0 });
+      }
+      if (state.epPicker) state.epPicker.lastFocusedEpUrl = nextEp.url;
       updatePlayerHeader();
       updateSeekableUi();
-      if (isAuto) showToast('Tự chuyển tập: ' + ctx.episodes[next].name);
-      player.play(ctx.channel, ctx.episodes[next].url);
+      if (isAuto) showToast('Tự chuyển tập: ' + sanitizeSubtitle(nextEp.name));
+      player.play(ctx.channel, nextEp.url);
       showOsd();
     }
     return;
@@ -871,29 +1462,170 @@ function navigateTrack(delta, isAuto) {
   const idx = ctx.siblings.findIndex(function (c) { return c.id === ctx.channel.id; });
   if (idx >= 0 && idx + delta >= 0 && idx + delta < ctx.siblings.length) {
     const nextCh = ctx.siblings[idx + delta];
-    if (isAuto) showToast('Tự chuyển tiếp: ' + nextCh.name);
-    startPlayback(nextCh, [], 0);
+    if (isAuto) showToast('Tự chuyển tiếp: ' + sanitizeSubtitle(nextCh.name));
+    startPlayback(nextCh, [], 0, null, null);
   }
 }
 
-function closePlayer() {
+function openPlayerDrawer() {
+  const ctx = state.playerCtx;
+  if (!ctx) return;
+  cancelAutoNext();
+  state.drawerOpen = true;
+  const drawer = $('player-drawer');
+  const srvRow = $('drawer-servers');
+  const listEl = $('drawer-list');
+  srvRow.innerHTML = '';
+  listEl.innerHTML = '';
+
+  const hasSeries = ctx.episodes && ctx.episodes.length >= 2;
+  if (hasSeries) {
+    $('drawer-title').textContent = 'Chọn tập (' + ctx.episodes.length + ')';
+    const model = ctx.episodeModel;
+    if (model && model.showServerTabs) {
+      srvRow.classList.remove('hidden');
+      model.serverTabs.forEach(function (tab) {
+        const b = document.createElement('button');
+        b.className = 'drawer-srv-btn focusable' + (tab.key === ctx.activeServerKey ? ' is-active' : '');
+        b.textContent = tab.label;
+        b.onclick = function () {
+          ctx.activeServerKey = tab.key;
+          ctx.episodes = tab.episodes;
+          if (state.epPicker) state.epPicker.activeServerKey = tab.key;
+          if (ctx.epIdx >= tab.episodes.length) ctx.epIdx = 0;
+          const targetEp = tab.episodes[ctx.epIdx];
+          if (targetEp) {
+            updatePlayerHeader();
+            player.play(ctx.channel, targetEp.url, null, false, targetEp.server || tab.label);
+          }
+          openPlayerDrawer();
+        };
+        srvRow.appendChild(b);
+      });
+    } else {
+      srvRow.classList.add('hidden');
+    }
+
+    let activeEl = null;
+    ctx.episodes.forEach(function (ep, i) {
+      const b = document.createElement('button');
+      const isAct = i === ctx.epIdx;
+      b.className = 'drawer-item focusable' + (isAct ? ' is-active' : '');
+      b.textContent = (isAct ? '▶ ' : '') + ep.name;
+      b.onclick = function () {
+        closePlayerDrawer();
+        ctx.epIdx = i;
+        state.lastDuration = 0;
+        setFilm4kFallbackButtonsVisible(false);
+        if (ctx.seriesKey) {
+          saveSeriesResume(ctx.seriesKey, { epId: ep.id, epName: ep.name, epUrl: ep.url, server: ep.server || '', pos: 0, dur: 0 });
+        }
+        if (state.epPicker) state.epPicker.lastFocusedEpUrl = ep.url;
+        updatePlayerHeader();
+        updateSeekableUi();
+        player.play(ctx.channel, ep.url);
+        showOsd();
+      };
+      if (isAct) activeEl = b;
+      listEl.appendChild(b);
+    });
+    drawer.classList.remove('hidden');
+    syncCenterOcclusion();
+    setFocus(activeEl || listEl.querySelector('.drawer-item') || $('btn-drawer-close'));
+    return;
+  }
+
+  srvRow.classList.add('hidden');
+  const full = ctx.siblings && ctx.siblings.length ? ctx.siblings : [ctx.channel];
+  const curIdx = Math.max(0, full.findIndex(function (c) { return c.id === ctx.channel.id; }));
+  const half = Math.floor(DRAWER_WINDOW_MAX / 2);
+  let start = Math.max(0, curIdx - half);
+  let end = Math.min(full.length, start + DRAWER_WINDOW_MAX);
+  if (end - start < DRAWER_WINDOW_MAX) start = Math.max(0, end - DRAWER_WINDOW_MAX);
+  const windowed = full.slice(start, end);
+
+  const isTivi = !!(state.activeSource && state.activeSource.isTivi);
+  $('drawer-title').textContent = (isTivi ? 'Danh sách kênh' : 'Danh sách phim') + ' (' + windowed.length + ')';
+
+  let activeEl = null;
+  windowed.forEach(function (ch) {
+    const b = document.createElement('button');
+    const isAct = ch.id === ctx.channel.id;
+    b.className = 'drawer-item focusable' + (isAct ? ' is-active' : '');
+    const titleSpan = document.createElement('span');
+    renderRichTitle(titleSpan, (isAct ? '▶ ' : '') + cleanMovieTitle(ch.name));
+    b.appendChild(titleSpan);
+    const subStr = sanitizeSubtitle(ch.searchBadge || ch.group || '');
+    if (subStr) {
+      const sm = document.createElement('small');
+      sm.textContent = subStr;
+      b.appendChild(sm);
+    }
+    b.onclick = function () {
+      closePlayerDrawer();
+      if (ch.id === ctx.channel.id) { showOsd(); return; }
+      if (ch.searchProvider || ch.episodesUrl || isHh3dWatchUrl(ch.url) || isNguoncWatchUrl(ch.url)) {
+        closePlayer(true);
+        handleChannelSelect(ch);
+      } else {
+        startPlayback(ch, [], 0, null, null);
+      }
+    };
+    if (isAct) activeEl = b;
+    listEl.appendChild(b);
+  });
+
+  drawer.classList.remove('hidden');
+  syncCenterOcclusion();
+  setFocus(activeEl || listEl.querySelector('.drawer-item') || $('btn-drawer-close'));
+}
+
+function closePlayerDrawer() {
+  if (!state.drawerOpen) return;
+  state.drawerOpen = false;
+  $('player-drawer').classList.add('hidden');
+  syncCenterOcclusion();
+  if (state.screen === 'player' && !state.modalOpen) {
+    showOsd();
+    setFocus($('btn-p-list') || $('btn-p-play'));
+  }
+}
+
+function closePlayer(skipPickerRestore) {
+  cancelAutoNext();
+  closePlayerDrawer();
+  const returnToPicker = !skipPickerRestore && state.playerCtx && state.playerCtx.openedFromPicker && state.epPicker;
   if (player) player.stop();
   clearTimeout(state.osdTimer);
   clearTimeout(state.seekFlashTimer);
   $('player-seek-flash').classList.add('hidden');
+  setFilm4kFallbackButtonsVisible(false);
   setScreen(state.activeSource ? 'catalog' : 'home');
-  const first = getActiveFocusables()[0];
-  if (first) setFocus(first);
+
+  if (returnToPicker) {
+    state.episodePickerOpen = true;
+    $('screen-episodes').classList.remove('hidden');
+    renderEpisodePickerView(state.epPicker.lastFocusedEpUrl || '');
+    return;
+  }
+  if (state.lastCatalogFocusedEl && document.body.contains(state.lastCatalogFocusedEl) && state.screen === 'catalog') {
+    setFocus(state.lastCatalogFocusedEl);
+  } else {
+    const first = getActiveFocusables()[0];
+    if (first) setFocus(first);
+  }
 }
 
-// MARK: - Modals
-function openModal(htmlBuilder) {
+// MARK: - Modals, Exit Confirmation & Search (8 Cinemas + Dedicated HH 3D Search + #6CABDD Focus)
+function openModal(htmlBuilder, extraBoxClass) {
+  state.modalReturnFocusEl = state.focusedEl || null;
   state.modalOpen = true;
   const box = $('modal-box');
+  box.className = 'modal-box' + (extraBoxClass ? (' ' + extraBoxClass) : '');
   box.innerHTML = '';
   htmlBuilder(box);
   $('modal-backdrop').classList.remove('hidden');
-  const first = box.querySelector('.focusable');
+  const first = box.querySelector('.modal-item.is-selected.focusable') || box.querySelector('.focusable');
   if (first) setFocus(first);
 }
 
@@ -901,15 +1633,54 @@ function closeModal() {
   state.modalOpen = false;
   state.activationRequired = false;
   $('modal-backdrop').classList.add('hidden');
-  $('modal-box').innerHTML = '';
+  const box = $('modal-box');
+  box.className = 'modal-box';
+  box.innerHTML = '';
+  const ret = state.modalReturnFocusEl;
+  state.modalReturnFocusEl = null;
   const all = getActiveFocusables();
-  if (state.screen === 'player') {
+  if (ret && document.body.contains(ret) && all.indexOf(ret) >= 0) {
+    setFocus(ret);
+    if (state.screen === 'player' && !state.episodePickerOpen) showOsd();
+  } else if (state.screen === 'player' && !state.episodePickerOpen) {
     const playBtn = $('btn-p-play');
     if (playBtn && all.indexOf(playBtn) >= 0) setFocus(playBtn);
     else if (all.length) setFocus(all[0]);
     showOsd();
   } else if (all.length) {
     setFocus(all[0]);
+  }
+}
+
+function syncPlayerTrackButtons() {
+  if (!player) return;
+  const subs = player.getSubtitleTracks();
+  const hasRealSubs = subs.length > 1;
+  const activeSub = subs.find(function (s) { return s.active && (typeof s.index === 'string' || s.index >= 0); });
+  const subBtn = $('btn-p-sub');
+  if (subBtn) {
+    if (activeSub) {
+      const shortSub = sanitizeSubtitle(activeSub.label || 'Phụ đề VN').slice(0, 14);
+      subBtn.textContent = 'CC ' + shortSub;
+    } else {
+      subBtn.textContent = 'CC Phụ đề';
+    }
+    subBtn.classList.toggle('is-active', !!activeSub);
+    subBtn.classList.toggle('is-muted', !hasRealSubs);
+  }
+  const audios = player.getAudioTracks();
+  const hasMultiAudio = audios.length > 1;
+  const activeAudio = audios.find(function (a) { return a.active; });
+  const audioBtn = $('btn-p-audio');
+  if (audioBtn) {
+    if (hasMultiAudio && activeAudio) {
+      const shortAud = sanitizeSubtitle(activeAudio.label || 'Âm thanh').slice(0, 14);
+      audioBtn.textContent = '🔊 ' + shortAud;
+    } else {
+      audioBtn.textContent = '🔊 Âm thanh';
+    }
+    audioBtn.classList.toggle('is-active', hasMultiAudio);
+    audioBtn.classList.toggle('is-muted', !hasMultiAudio);
   }
 }
 
@@ -926,25 +1697,6 @@ function openExitConfirmModal() {
   });
 }
 
-function openEpisodesModal(ch, detail) {
-  openModal(function (box) {
-    box.innerHTML = '<div class="modal-title"></div><div class="modal-desc">Chọn tập phim để phát:</div><div class="modal-grid"></div><div class="dialog-actions"><button class="pill-btn focusable" id="m-close">Đóng</button></div>';
-    box.querySelector('.modal-title').textContent = detail.title || ch.name;
-    const grid = box.querySelector('.modal-grid');
-    detail.episodes.forEach(function (ep, idx) {
-      const b = document.createElement('button');
-      b.className = 'modal-item focusable';
-      b.textContent = ep.name;
-      b.onclick = function () {
-        closeModal();
-        startPlayback(ch, detail.episodes, idx);
-      };
-      grid.appendChild(b);
-    });
-    box.querySelector('#m-close').onclick = closeModal;
-  });
-}
-
 function openPickerModal(title, items, onPick) {
   openModal(function (box) {
     box.innerHTML = '<div class="modal-title"></div><div class="modal-list"></div><div class="dialog-actions"><button class="pill-btn focusable" id="m-close">Đóng</button></div>';
@@ -953,7 +1705,7 @@ function openPickerModal(title, items, onPick) {
     items.forEach(function (it) {
       const b = document.createElement('button');
       b.className = 'modal-item focusable' + (it.active ? ' is-selected' : '');
-      renderRichTitle(b, (it.active ? '✓ ' : '') + it.label);
+      renderRichTitle(b, (it.active ? '✓ ' : '') + sanitizeSubtitle(it.label));
       b.onclick = function () {
         onPick(it);
         closeModal();
@@ -971,7 +1723,8 @@ async function runCinemaSearch(query, scope, page) {
   const p = Math.max(1, Number(page) || 1);
   $('cat-grid').innerHTML = '';
   $('cat-loading').classList.remove('hidden');
-  $('cat-loading-text').textContent = 'Đang tìm "' + query + '" (' + (sc === 'all' ? 'cả 7 rạp' : cinemaShortLabel(sc)) + ')...';
+  const scopeText = sc === 'all' ? 'cả 8 rạp' : (sc === 'rap1_6' ? 'Rạp 1–6' : cinemaShortLabel(sc));
+  $('cat-loading-text').textContent = 'Đang tìm "' + query + '" (' + scopeText + ')...';
   try {
     const localMam = (state.activeSource && state.activeSource.movieProvider === 'mam' && state.parsedM3u && state.parsedM3u.channels)
       ? state.parsedM3u.channels
@@ -992,6 +1745,30 @@ async function runCinemaSearch(query, scope, page) {
     $('cat-loading').classList.add('hidden');
     showToast('Không tìm được phim: ' + ((e && e.message) || 'thử lại sau'));
     renderCatalogGrid([], { mode: 'cinema', query: query, scope: sc, page: p, more: false });
+  }
+}
+
+async function runHh3dSearch(query, siteScope) {
+  const seq = ++state.searchSeq;
+  const sc = siteScope || 'all';
+  $('cat-grid').innerHTML = '';
+  $('cat-loading').classList.remove('hidden');
+  $('cat-loading-text').textContent = 'Đang tìm Hoạt Hình 3D "' + query + '"...';
+  try {
+    const localChannels = (state.parsedM3u && state.parsedM3u.channels) || [];
+    const res = await searchHh3dMovies(query, sc, localChannels);
+    if (seq !== state.searchSeq) return;
+    $('cat-loading').classList.add('hidden');
+    const meta = { mode: 'hh3d', query: query, scope: sc };
+    state.searchState = meta;
+    renderCatalogGrid(res.items || [], meta);
+    const first = $('cat-grid').querySelector('.movie-card') || $('cat-grid').querySelector('.focusable');
+    if (first) setFocus(first);
+  } catch (e) {
+    if (seq !== state.searchSeq) return;
+    $('cat-loading').classList.add('hidden');
+    showToast('Không tìm được phim 3D: ' + ((e && e.message) || 'thử lại sau'));
+    renderCatalogGrid([], { mode: 'hh3d', query: query, scope: sc });
   }
 }
 
@@ -1031,25 +1808,54 @@ async function runYoutubeSearch(query) {
 
 function openSearchModal() {
   const src = state.activeSource;
-  const isCinema = !!(src && (src.isMovie || src.isFilm4k));
+  const isHh3d = !!(src && src.isHh3d);
+  const isCinema = !isHh3d && !!(src && (src.isMovie || src.isFilm4k || src.isNguonc));
   const isYt = !!(src && src.isYoutubeSource);
-  let selectedScope = (state.searchState && state.searchState.mode === 'cinema' && state.searchState.scope) ? state.searchState.scope : 'all';
+  let selectedScope = (state.searchState && (state.searchState.mode === 'cinema' || state.searchState.mode === 'hh3d') && state.searchState.scope)
+    ? state.searchState.scope
+    : 'all';
   const prevQuery = (state.searchState && state.searchState.query) || '';
 
   openModal(function (box) {
-    const titleText = isCinema
-      ? 'Tìm phim trực tuyến · 7 Rạp Phim'
-      : (isYt ? ('Tìm video YouTube · ' + (src.name || 'YouTube')) : ('Tìm kiếm trong ' + ((src && src.name) || 'danh sách')));
-    const phText = isCinema
-      ? 'Nhập tên phim cần tìm (VD: Avatar, Người Nhện)...'
-      : (isYt ? 'Nhập tên video, bài hát karaoke, trận đấu...' : 'Nhập tên kênh hoặc đội bóng...');
+    const titleText = isHh3d
+      ? 'Tìm Hoạt Hình 3D'
+      : isCinema
+        ? 'Tìm phim trực tuyến · 8 Rạp Phim'
+        : (isYt ? ('Tìm video YouTube · ' + (src.name || 'YouTube')) : ('Tìm kiếm trong ' + ((src && src.name) || 'danh sách')));
+    const phText = isHh3d
+      ? 'Nhập tên phim hoạt hình 3D (VD: Đấu Phá, Phàm Nhân)...'
+      : isCinema
+        ? 'Nhập tên phim cần tìm (VD: Avatar, Người Nhện)...'
+        : (isYt ? 'Nhập tên video, bài hát karaoke, trận đấu...' : 'Nhập tên kênh hoặc đội bóng...');
     box.innerHTML = '<div class="modal-title"></div><input id="m-search-in" class="modal-input focusable" placeholder=""><div id="m-scope-wrap"></div><div class="dialog-actions"><button id="m-search-go" class="pill-btn ctrl-primary focusable">🔍 Tìm ngay</button><button id="m-close" class="pill-btn focusable">Đóng</button></div>';
     box.querySelector('.modal-title').textContent = titleText;
     const inp = box.querySelector('#m-search-in');
     inp.placeholder = phText;
     if (prevQuery) inp.value = prevQuery;
 
-    if (isCinema) {
+    if (isHh3d) {
+      const wrap = box.querySelector('#m-scope-wrap');
+      const row = document.createElement('div');
+      row.className = 'search-scope-row';
+      const sites = getHh3dSites();
+      const scopes = [{ key: 'all', label: 'TẤT CẢ' }].concat(sites.map(function (s) {
+        return { key: s.id, label: s.name };
+      }));
+      if (!scopes.some(function (sc) { return sc.key === selectedScope; })) selectedScope = 'all';
+      const chips = [];
+      scopes.forEach(function (sc) {
+        const b = document.createElement('button');
+        b.className = 'scope-chip focusable' + (sc.key === selectedScope ? ' is-selected' : '');
+        b.textContent = sc.label;
+        b.onclick = function () {
+          selectedScope = sc.key;
+          chips.forEach(function (pair) { pair.el.classList.toggle('is-selected', pair.key === selectedScope); });
+        };
+        chips.push({ key: sc.key, el: b });
+        row.appendChild(b);
+      });
+      wrap.appendChild(row);
+    } else if (isCinema) {
       const wrap = box.querySelector('#m-scope-wrap');
       const row = document.createElement('div');
       row.className = 'search-scope-row';
@@ -1057,7 +1863,7 @@ function openSearchModal() {
       const allowedProviders = allowedList.length
         ? CINEMA_PROVIDERS.filter(function (c) { return allowedList.indexOf(c.key) >= 0; })
         : CINEMA_PROVIDERS;
-      const allLabel = allowedProviders.length === 7 ? 'Cả 7 rạp' : ('Tất cả (' + allowedProviders.length + ' rạp)');
+      const allLabel = allowedProviders.length === 8 ? 'Cả 8 rạp' : ('Tất cả (' + allowedProviders.length + ' rạp)');
       const scopes = (allowedProviders.length > 1 ? [{ key: 'all', label: allLabel }] : []).concat(
         allowedProviders.map(function (c) {
           return { key: c.key, label: cinemaShortLabel(c.key) };
@@ -1073,9 +1879,7 @@ function openSearchModal() {
         b.textContent = sc.label;
         b.onclick = function () {
           selectedScope = sc.key;
-          chips.forEach(function (pair) {
-            pair.el.classList.toggle('is-selected', pair.key === selectedScope);
-          });
+          chips.forEach(function (pair) { pair.el.classList.toggle('is-selected', pair.key === selectedScope); });
         };
         chips.push({ key: sc.key, el: b });
         row.appendChild(b);
@@ -1087,14 +1891,9 @@ function openSearchModal() {
       const q = inp.value.trim();
       if (!q) { showToast('Vui lòng nhập từ khóa tìm kiếm.'); return; }
       closeModal();
-      if (isCinema) {
-        runCinemaSearch(q, selectedScope, 1);
-        return;
-      }
-      if (isYt) {
-        runYoutubeSearch(q);
-        return;
-      }
+      if (isHh3d) { runHh3dSearch(q, selectedScope); return; }
+      if (isCinema) { runCinemaSearch(q, selectedScope, 1); return; }
+      if (isYt) { runYoutubeSearch(q); return; }
       const nq = normalizeVi(q);
       const filtered = ((state.parsedM3u && state.parsedM3u.channels) || []).filter(function (c) {
         return !c.isInfoCard && normalizeVi(c.name).indexOf(nq) >= 0;
@@ -1107,7 +1906,7 @@ function openSearchModal() {
     };
     box.querySelector('#m-search-go').onclick = doSearch;
     box.querySelector('#m-close').onclick = closeModal;
-  });
+  }, 'modal-search-box');
 }
 
 function openActivationModal(msg, required) {
@@ -1197,7 +1996,7 @@ function openSettingsModal() {
   });
 }
 
-// MARK: - LG webOS Remote & Keyboard Handling
+// MARK: - LG webOS Remote & Keyboard Handling (Back=461, Stop=413, Media & Color keys)
 function handleKeyDown(e) {
   const code = e.keyCode || e.which;
   const isInput = document.activeElement && document.activeElement.tagName === 'INPUT';
@@ -1210,9 +2009,15 @@ function handleKeyDown(e) {
       closeModal();
       return;
     }
+    if (state.episodePickerOpen) {
+      closeEpisodesOverlay(false);
+      return;
+    }
     if (state.screen === 'player') {
+      if (state.drawerOpen) { closePlayerDrawer(); return; }
+      if (state.autoNext.active) { cancelAutoNext(); showToast('Đã hủy tự động chuyển tập'); return; }
       if (state.osdVisible) { hideOsd(); return; }
-      closePlayer();
+      closePlayer(false);
       return;
     }
     if (state.screen === 'catalog') {
@@ -1222,26 +2027,32 @@ function handleKeyDown(e) {
       if (first) setFocus(first);
       return;
     }
-    // On Home screen -> open Exit Confirmation dialog
     openExitConfirmModal();
     return;
   }
 
-  if (state.screen === 'player' && !state.modalOpen) {
-    // Media Play (415), Pause (19), Play/Pause (10252 / Space 32)
+  // Quick-favorite shortcut on catalog/search cards: Yellow key (405) or F (70)
+  if (state.screen === 'catalog' && !state.modalOpen && !state.episodePickerOpen && !isInput && (code === 405 || code === 70)) {
+    if (state.focusedEl && state.focusedEl._channelRef) {
+      e.preventDefault();
+      toggleCardFavorite(state.focusedEl._channelRef, state.focusedEl._favBadge);
+      return;
+    }
+  }
+
+  if (state.screen === 'player' && !state.modalOpen && !state.episodePickerOpen && !state.drawerOpen) {
     if (code === 415 || code === 19 || code === 10252 || code === 32) {
       e.preventDefault();
       player.togglePlayPause();
       showOsd();
       return;
     }
-    // Media Stop (413) -> stop playback and return cleanly to catalog
+    // Media Stop (413) -> stop playback and return cleanly
     if (code === 413) {
       e.preventDefault();
-      closePlayer();
+      closePlayer(false);
       return;
     }
-    // Media Rewind (412) & Fast Forward (417)
     if (code === 412) {
       e.preventDefault();
       if (isSeekableContext()) { player.seekRelative(-10); flashSeekBadge('↺ -10 giây', false); }
@@ -1254,10 +2065,8 @@ function handleKeyDown(e) {
       showOsd();
       return;
     }
-    // Channel Up / Down (427/428 or PageUp 33 / PageDown 34)
     if (code === 427 || code === 33) { e.preventDefault(); navigateTrack(1, false); return; }
     if (code === 428 || code === 34) { e.preventDefault(); navigateTrack(-1, false); return; }
-    // Color key shortcuts on LG Remote: Red=HD, Green=Sub, Yellow=Audio, Blue=Aspect
     if (code === 403) { e.preventDefault(); $('btn-p-quality').click(); return; }
     if (code === 404) { e.preventDefault(); $('btn-p-sub').click(); return; }
     if (code === 405) { e.preventDefault(); $('btn-p-audio').click(); return; }
@@ -1298,10 +2107,10 @@ function handleKeyDown(e) {
   }
   if (isInput && (code === 37 || code === 39)) return;
 
-  if (code === 37) { e.preventDefault(); moveSpatialFocus('left'); if (state.screen === 'player') showOsd(); }
-  else if (code === 38) { e.preventDefault(); moveSpatialFocus('up'); if (state.screen === 'player') showOsd(); }
-  else if (code === 39) { e.preventDefault(); moveSpatialFocus('right'); if (state.screen === 'player') showOsd(); }
-  else if (code === 40) { e.preventDefault(); moveSpatialFocus('down'); if (state.screen === 'player') showOsd(); }
+  if (code === 37) { e.preventDefault(); moveSpatialFocus('left'); if (state.screen === 'player' && !state.drawerOpen && !state.episodePickerOpen) showOsd(); }
+  else if (code === 38) { e.preventDefault(); moveSpatialFocus('up'); if (state.screen === 'player' && !state.drawerOpen && !state.episodePickerOpen) showOsd(); }
+  else if (code === 39) { e.preventDefault(); moveSpatialFocus('right'); if (state.screen === 'player' && !state.drawerOpen && !state.episodePickerOpen) showOsd(); }
+  else if (code === 40) { e.preventDefault(); moveSpatialFocus('down'); if (state.screen === 'player' && !state.drawerOpen && !state.episodePickerOpen) showOsd(); }
   else if (code === 13) {
     if (state.focusedEl && state.focusedEl.tagName !== 'INPUT') {
       e.preventDefault();
@@ -1329,6 +2138,8 @@ function findScrollContainer(target) {
       || el.classList.contains('home-grid')
       || el.classList.contains('modal-list')
       || el.classList.contains('modal-grid')
+      || el.classList.contains('ep-grid')
+      || el.classList.contains('drawer-list')
     )) {
       return el;
     }
@@ -1346,7 +2157,9 @@ function bindMagicRemote() {
     const el = findClosestFocusable(ev.target);
     if (!el || el.offsetParent === null || el.disabled) return;
     if (state.modalOpen && !$('modal-box').contains(el)) return;
-    if (state.screen === 'player' && !state.modalOpen && !state.osdVisible && $('player-osd').contains(el)) return;
+    if (!state.modalOpen && state.episodePickerOpen && !$('screen-episodes').contains(el)) return;
+    if (!state.modalOpen && !state.episodePickerOpen && state.drawerOpen && !$('player-drawer').contains(el)) return;
+    if (state.screen === 'player' && !state.modalOpen && !state.episodePickerOpen && !state.drawerOpen && !state.osdVisible && $('player-osd').contains(el)) return;
     setFocus(el, true);
   });
 
@@ -1354,7 +2167,7 @@ function bindMagicRemote() {
     if (!document.body.classList.contains('magic-pointer') && isMagicRemoteVisible()) {
       document.body.classList.add('magic-pointer');
     }
-    if (state.screen === 'player' && !state.modalOpen) {
+    if (state.screen === 'player' && !state.modalOpen && !state.episodePickerOpen && !state.drawerOpen) {
       const now = Date.now();
       if (now - state.lastPointerOsdAt > 400) {
         state.lastPointerOsdAt = now;
@@ -1381,8 +2194,15 @@ async function initApp() {
   document.addEventListener('keydown', handleKeyDown);
   bindMagicRemote();
   document.addEventListener('visibilitychange', function () {
-    if (!document.hidden && state.lastHeartbeatAt > 0 && (Date.now() - state.lastHeartbeatAt) >= 4 * 60 * 1000) {
-      performHeartbeatCheck();
+    if (document.hidden) {
+      stopSportsAutoRefresh();
+    } else {
+      if (state.screen === 'catalog' && state.activeSource && state.activeSource.isSports) {
+        startSportsAutoRefresh();
+      }
+      if (state.lastHeartbeatAt > 0 && (Date.now() - state.lastHeartbeatAt) >= 4 * 60 * 1000) {
+        performHeartbeatCheck();
+      }
     }
   });
 
@@ -1394,21 +2214,24 @@ async function initApp() {
     error: function (msg) {
       $('player-error-text').textContent = msg || '';
       $('player-error').classList.toggle('hidden', !msg);
+      if (msg && state.playerCtx && isFilm4kRelated(state.playerCtx.channel, player.currentRawUrl, player.currentStreamUrl)) {
+        setFilm4kFallbackButtonsVisible(true);
+      }
       syncCenterOcclusion();
       if (msg) setFocus($('btn-player-retry'));
     },
+    film4kDegraded: function () {
+      setFilm4kFallbackButtonsVisible(true);
+    },
     engine: function (eng) {
-      $('p-engine-badge').textContent = eng === 'youtube' ? 'YouTube' : eng === 'dash' ? 'DASH' : eng === 'native' ? 'LG Native' : 'HLS';
+      $('p-engine-badge').textContent = eng === 'youtube' ? 'YouTube' : eng === 'dash' ? 'DASH' : eng === 'embed3d' ? '3D Embed' : eng === 'native' ? 'LG Native' : 'HLS';
       updateSeekableUi();
     },
     qualityLabel: function (lbl) {
-      $('btn-p-quality').textContent = 'HD ' + (lbl || 'Auto');
+      $('btn-p-quality').textContent = lbl || 'Auto';
     },
     tracksChanged: function () {
-      const subs = player.getSubtitleTracks();
-      const activeSub = subs.find(function (s) { return s.active && s.index >= 0; });
-      $('btn-p-sub').textContent = activeSub ? 'CC Phụ đề VN' : 'CC Phụ đề';
-      $('btn-p-sub').classList.toggle('is-active', !!activeSub);
+      syncPlayerTrackButtons();
     },
     playstate: function (playing) {
       updatePlayButtonIcon(playing);
@@ -1422,6 +2245,19 @@ async function initApp() {
         $('player-osd').classList.remove('osd-hidden');
       }
     },
+    progressSaved: function (prog) {
+      const ctx = state.playerCtx;
+      if (!ctx || !ctx.seriesKey || !ctx.episodes || !ctx.episodes[ctx.epIdx]) return;
+      const ep = ctx.episodes[ctx.epIdx];
+      saveSeriesResume(ctx.seriesKey, {
+        epId: ep.id,
+        epName: ep.name,
+        epUrl: ep.url,
+        server: ep.server || '',
+        pos: prog.pos || 0,
+        dur: prog.dur || 0,
+      });
+    },
     time: function (t) {
       if (t.duration > 0 && Math.abs(t.duration - state.lastDuration) > 1) {
         state.lastDuration = t.duration;
@@ -1433,9 +2269,9 @@ async function initApp() {
       $('p-seek-fill').style.width = pct + '%';
     },
     ended: function () {
-      const ctx = state.playerCtx;
-      if (ctx && (ctx.episodes.length > 1 || isSportsSeekable(ctx.channel) || player.engine === 'youtube')) {
-        navigateTrack(1, true);
+      const nextTarget = resolveAutoNextTarget();
+      if (nextTarget) {
+        startAutoNextCountdown(nextTarget);
       }
     },
   });
@@ -1445,20 +2281,28 @@ async function initApp() {
   $('btn-cat-home').onclick = function () { stopSportsAutoRefresh(); setScreen('home'); const f = $('home-grid').querySelector('.focusable'); if (f) setFocus(f); };
   $('btn-cat-sports-refresh').onclick = function () { refreshSportsCatalog(false); };
   $('btn-cat-search').onclick = openSearchModal;
-  $('btn-cat-refresh').onclick = function () { if (state.activeSource) openCatalog(state.activeSource); };
+  $('btn-cat-refresh').onclick = function () { if (state.activeSource) openCatalog(state.activeSource, true); };
 
-  $('btn-p-back').onclick = closePlayer;
-  $('btn-player-err-back').onclick = closePlayer;
+  $('btn-ep-back').onclick = function () { closeEpisodesOverlay(false); };
+  $('btn-drawer-close').onclick = closePlayerDrawer;
+  $('drawer-scrim').onclick = closePlayerDrawer;
+  $('btn-autonext-now').onclick = function () { executeAutoNextTarget(state.autoNext.target); };
+  $('btn-autonext-cancel').onclick = function () { cancelAutoNext(); showToast('Đã hủy tự động chuyển tập'); showOsd(); setFocus($('btn-p-play')); };
+  $('btn-p-rap16').onclick = switchFilm4kToRap16;
+  $('btn-player-err-rap16').onclick = switchFilm4kToRap16;
+
+  $('btn-p-back').onclick = function () { closePlayer(false); };
+  $('btn-player-err-back').onclick = function () { closePlayer(false); };
   $('btn-player-retry').onclick = function () {
     const ctx = state.playerCtx;
-    if (ctx) startPlayback(ctx.channel, ctx.episodes, ctx.epIdx);
+    if (ctx) startPlayback(ctx.channel, ctx.episodes, ctx.epIdx, null, { episodeModel: ctx.episodeModel, activeServerKey: ctx.activeServerKey, seriesKey: ctx.seriesKey, openedFromPicker: ctx.openedFromPicker });
   };
   $('btn-player-switch-eng').onclick = function () {
     const ctx = state.playerCtx;
-    if (ctx) startPlayback(ctx.channel, ctx.episodes, ctx.epIdx, player.engine === 'native' ? 'hls' : 'native');
+    if (ctx) startPlayback(ctx.channel, ctx.episodes, ctx.epIdx, player.engine === 'native' ? 'hls' : 'native', { episodeModel: ctx.episodeModel, activeServerKey: ctx.activeServerKey, seriesKey: ctx.seriesKey, openedFromPicker: ctx.openedFromPicker });
   };
   const toggleOsdOnTap = function () {
-    if (state.screen !== 'player' || state.modalOpen) return;
+    if (state.screen !== 'player' || state.modalOpen || state.drawerOpen || state.episodePickerOpen) return;
     if (state.osdVisible) hideOsd();
     else { showOsd(); setFocus($('btn-p-play')); }
   };
@@ -1480,7 +2324,7 @@ async function initApp() {
   $('btn-p-next').onclick = function () { navigateTrack(1, false); };
   $('btn-p-fav').onclick = function () {
     if (!state.playerCtx) return;
-    const on = toggleFavorite(state.playerCtx.channel, state.activeSource ? state.activeSource.id : '');
+    const on = toggleFavorite(state.playerCtx.channel, state.activeSource || '');
     $('btn-p-fav').textContent = on ? '★ Đã thích' : '☆ Yêu thích';
     showToast(on ? 'Đã thêm vào Yêu thích' : 'Đã bỏ Yêu thích');
     showOsd();
@@ -1494,28 +2338,30 @@ async function initApp() {
   };
   $('btn-p-audio').onclick = function () {
     const tracks = player.getAudioTracks();
-    if (!tracks.length) { showToast('Video chỉ có 1 luồng âm thanh.'); showOsd(); return; }
+    if (!tracks.length) { showToast('Video chỉ có 1 luồng âm thanh mặc định.'); showOsd(); return; }
+    if (tracks.length === 1) { showToast('Luồng phát chỉ có 1 kênh âm thanh: ' + tracks[0].label); showOsd(); return; }
     openPickerModal('Chọn nguồn âm thanh', tracks, function (t) {
       player.selectAudioTrack(t.index);
+      syncPlayerTrackButtons();
       showToast('Âm thanh: ' + t.label);
     });
   };
   $('btn-p-sub').onclick = function () {
     const tracks = player.getSubtitleTracks();
+    if (tracks.length <= 1) { showToast('Phim / kênh này không có phụ đề rời.'); showOsd(); return; }
     openPickerModal('Chọn phụ đề', tracks, function (t) {
       player.selectSubtitleTrack(t.index);
-      $('btn-p-sub').textContent = t.index >= 0 ? 'CC Phụ đề VN' : 'CC Phụ đề';
-      $('btn-p-sub').classList.toggle('is-active', t.index >= 0);
+      syncPlayerTrackButtons();
       showToast('Phụ đề: ' + t.label);
     });
   };
   $('btn-p-quality').onclick = function () {
     const lvls = player.getQualityLevels();
-    openPickerModal('Chọn độ phân giải', lvls, function (l) {
+    openPickerModal('Chọn độ phân giải / máy chủ', lvls, function (l) {
       player.selectQualityLevel(l.index);
-      $('btn-p-quality').textContent = 'HD ' + player.getActiveQualityShortLabel();
+      $('btn-p-quality').textContent = player.getActiveQualityShortLabel();
       $('btn-p-quality').classList.toggle('is-active', l.index !== -1 && l.index !== 'auto');
-      showToast('Độ phân giải: ' + l.label);
+      showToast('Chất lượng: ' + sanitizeSubtitle(l.label));
     });
   };
   $('btn-p-aspect').onclick = function () {
@@ -1529,24 +2375,10 @@ async function initApp() {
     const ctx = state.playerCtx;
     if (ctx) {
       showToast('Đang tải lại luồng phát...');
-      startPlayback(ctx.channel, ctx.episodes, ctx.epIdx);
+      startPlayback(ctx.channel, ctx.episodes, ctx.epIdx, null, { episodeModel: ctx.episodeModel, activeServerKey: ctx.activeServerKey, seriesKey: ctx.seriesKey, openedFromPicker: ctx.openedFromPicker });
     }
   };
-  $('btn-p-list').onclick = function () {
-    const ctx = state.playerCtx;
-    if (!ctx) return;
-    if (ctx.episodes.length > 1) {
-      openPickerModal('Danh sách tập', ctx.episodes.map(function (e, i) { return { index: i, label: e.name, active: i === ctx.epIdx }; }), function (it) {
-        ctx.epIdx = it.index;
-        updatePlayerHeader();
-        player.play(ctx.channel, ctx.episodes[it.index].url);
-      });
-    } else if (ctx.siblings.length > 1) {
-      openPickerModal('Danh sách kênh / phim', ctx.siblings.map(function (c, i) { return { index: i, label: c.name, active: c.id === ctx.channel.id }; }), function (it) {
-        startPlayback(ctx.siblings[it.index], [], 0);
-      });
-    }
-  };
+  $('btn-p-list').onclick = openPlayerDrawer;
 
   await initWebOsDeviceInfo();
   bootstrap();

@@ -9,13 +9,13 @@ on:
   workflow_dispatch:
     inputs:
       version_name:
-        description: 'Version name (e.g. 1.0.0)'
+        description: 'Version name (e.g. 1.0.1)'
         required: false
-        default: '1.0.0'
+        default: '1.0.1'
       build_number:
-        description: 'Numeric build code (e.g. 1)'
+        description: 'Numeric build code (e.g. 2)'
         required: false
-        default: '1'
+        default: '2'
 
 jobs:
   build-ipk:
@@ -37,17 +37,17 @@ jobs:
 
       - name: Build and package LuXuBu TV webOS .ipk
         env:
-          WEBOS_VER: ${{ github.event.inputs.version_name || '1.0.0' }}
-          WEBOS_BUILD: ${{ github.event.inputs.build_number || '1' }}
+          WEBOS_VER: ${{ github.event.inputs.version_name || '1.0.1' }}
+          WEBOS_BUILD: ${{ github.event.inputs.build_number || '2' }}
         run: |
           node webos-app/build-ipk.mjs
           ls -lh webos-app/dist/
           cat webos-app/dist/LuXuBuTV.ipk.sha256
 
-      - name: Verify .ipk archive structure and appinfo.json
+      - name: Verify .ipk archive structure, appinfo.json & zero-leak policy
         run: |
           python3 - <<'PY'
-          import pathlib, json, subprocess, tarfile, io
+          import pathlib, json, subprocess, tarfile, io, re
 
           ipk = pathlib.Path('webos-app/dist/LuXuBuTV.ipk')
           raw = ipk.read_bytes()
@@ -56,6 +56,7 @@ jobs:
           print('AR entries:', listing)
           assert 'debian-binary' in listing and 'control.tar.gz' in listing and 'data.tar.gz' in listing
 
+          forbidden = re.compile(r'volam|tinhlagi', re.IGNORECASE)
           data_tgz = subprocess.check_output(['ar', 'p', str(ipk), 'data.tar.gz'])
           with tarfile.open(fileobj=io.BytesIO(data_tgz), mode='r:gz') as tf:
               names = tf.getnames()
@@ -72,13 +73,18 @@ jobs:
               assert appinfo['largeIcon'] == 'largeIcon.png', appinfo
               assert appinfo['resolution'] == '1920x1080', appinfo
               assert appinfo['disableBackHistoryAPI'] is True, appinfo
-              print('VERIFIED appinfo.json:', appinfo)
+              for n in names:
+                  if n.endswith(('.js', '.html', '.css', '.json')) and 'hls.min.js' not in n:
+                      txt = tf.extractfile(n).read().decode('utf-8', errors='ignore')
+                      m = forbidden.search(txt)
+                      assert m is None, f'ZERO-LEAK FAILED in {n}: {m.group(0)}'
+              print('VERIFIED appinfo.json & ZERO-LEAK OK:', appinfo)
           PY
 
       - name: Upload LG webOS IPK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: LuXuBuTV-webOS-${{ github.event.inputs.version_name || '1.0.0' }}
+          name: LuXuBuTV-webOS-${{ github.event.inputs.version_name || '1.0.1' }}
           path: |
             webos-app/dist/com.luxubu.tv_*.ipk
             webos-app/dist/LuXuBuTV.ipk

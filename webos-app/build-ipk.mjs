@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -9,9 +9,10 @@ const WEBOS_DIR = __dirname;
 const ROOT = path.resolve(WEBOS_DIR, '..');
 const STAGE_DIR = path.join(WEBOS_DIR, 'stage');
 const DIST_DIR = path.join(WEBOS_DIR, 'dist');
-const VERSION_NAME = (process.env.WEBOS_VER || '1.0.0').trim();
-const BUILD_NUM = Math.max(1, Number(process.env.WEBOS_BUILD || 1) || 1);
+const VERSION_NAME = (process.env.WEBOS_VER || '1.0.1').trim();
+const BUILD_NUM = Math.max(1, Number(process.env.WEBOS_BUILD || 2) || 2);
 const STAGE_ONLY = process.argv.includes('--stage-only');
+const FORBIDDEN_RE = /volam|tinhlagi/i;
 
 fs.rmSync(STAGE_DIR, { recursive: true, force: true });
 fs.mkdirSync(path.join(STAGE_DIR, 'vendor'), { recursive: true });
@@ -65,14 +66,24 @@ const vendorHls = fs.existsSync(path.join(WEBOS_DIR, 'vendor/hls.min.js'))
   : path.join(ROOT, 'windows-app/vendor/hls.min.js');
 fs.copyFileSync(vendorHls, path.join(STAGE_DIR, 'vendor/hls.min.js'));
 
+// 5. Strict zero-leak check across all staged files
+for (const rel of ['app.js', 'index.html', 'app.css', 'appinfo.json']) {
+  const txt = fs.readFileSync(path.join(STAGE_DIR, rel), 'utf8');
+  const hit = FORBIDDEN_RE.exec(txt);
+  if (hit) {
+    throw new Error(`ZERO-LEAK CHECK FAILED in webos-app/stage/${rel}: matched "${hit[0]}"`);
+  }
+}
+
 const bundleText = fs.readFileSync(path.join(STAGE_DIR, 'app.js'), 'utf8');
+console.log(`[ZERO-LEAK OK] webOS stage verified clean (0 forbidden strings)`);
 console.log(`[STAGE OK] app.js=${bundleText.length}B, version=${VERSION_NAME} (build ${BUILD_NUM})`);
 
 if (STAGE_ONLY) {
   process.exit(0);
 }
 
-// 5. Package official .ipk using @webos-tools/cli ares-package
+// 6. Package official .ipk using @webos-tools/cli ares-package
 const aresCmd = process.platform === 'win32' ? 'ares-package.cmd' : 'ares-package';
 const res = spawnSync(aresCmd, ['-o', DIST_DIR, STAGE_DIR], { stdio: 'inherit', shell: process.platform === 'win32' });
 if (res.status !== 0) {

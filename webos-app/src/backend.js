@@ -1,14 +1,24 @@
-// LuXuBu TV LG webOS Backend Client: Primary <-> Standby auto-failover, pure-JS SHA-256 Device ID
-// (safe on file:// webOS origins where crypto.subtle is unavailable), M3U parser, Film4k direct resolver.
+// LuXuBu TV LG webOS Backend Client (v1.0.1 / Build 2):
+// Primary <-> Standby auto-failover, pure-JS SHA-256 Device ID, hoisted M3U parser,
+// Film4K SWR cache + bounded concurrency queue, HH 3D & Cinema 8 (NguonC) direct + gateway resolvers,
+// 8-Cinema unified search + dedicated HH 3D search, scoped libraries & per-series resume.
 
 import { normalizeClearKey } from './dash-cenc.js';
 import { getLgDeviceInfo } from './webos-bridge.js';
+import {
+  cleanMovieTitle,
+  isVietnameseVoiceoverOrDubbed,
+  normalizeAsciiLower,
+  sanitizeSubtitle,
+} from './episode-model.js';
+
+export { cleanMovieTitle, isVietnameseVoiceoverOrDubbed, normalizeAsciiLower, sanitizeSubtitle };
 
 export const PRIMARY_HOST = 'luxubu-free-test.tvluxubu.workers.dev';
 export const STANDBY_HOST = 'luxubu-free-test.luxubutv.workers.dev';
 export const APP_PACKAGE = 'app.luxubu.webos';
-export const APP_VERSION_NAME = 'webOS-1.0.0';
-export const APP_VERSION_CODE = 1;
+export const APP_VERSION_NAME = 'webOS-1.0.1';
+export const APP_VERSION_CODE = 2;
 
 export function extractYoutubeId(rawUrl) {
   const s = String(rawUrl || '');
@@ -95,27 +105,32 @@ const STORAGE = {
   FAVORITES: 'lxb_webos_favorites_v1',
   RECENT: 'lxb_webos_recent_v1',
   RESUMES: 'lxb_webos_resumes_v1',
+  SERIES_RESUMES: 'lxb_webos_series_resumes_v1',
+  SOURCES_META: 'lxb_webos_sources_meta_v2',
+  FILM4K_SWR: 'lxb_webos_film4k_swr_v1',
 };
 
 function safeGet(k, defVal) {
   try { const v = localStorage.getItem(k); return v !== null ? v : defVal; } catch (e) { return defVal; }
 }
 function safeSet(k, v) {
-  try { localStorage.setItem(k, v); } catch (e) {}
+  try { localStorage.setItem(k, v); return true; } catch (e) { return false; }
+}
+function safeRemove(k) {
+  try { localStorage.removeItem(k); } catch (e) {}
 }
 
 export function getOrCreateDeviceId() {
   const existing = safeGet(STORAGE.DEVICE_ID, '');
   if (/^[a-f0-9]{64}$/.test(existing)) return existing;
   const info = getLgDeviceInfo();
-  const seed = info.udid ? ('luxubu-webos:' + info.udid) : ('luxubu-webos:' + Date.now() + ':' + Math.random() + ':' + navigator.userAgent);
+  const seed = info.udid ? ('luxubu-webos:' + info.udid) : ('luxubu-webos:' + Date.now() + ':' + Math.random() + ':' + (typeof navigator !== 'undefined' ? navigator.userAgent : 'tv'));
   const id = sha256Hex(seed);
   safeSet(STORAGE.DEVICE_ID, id);
   return id;
 }
 
 export function getServerMode() {
-  // Unified automatic Primary-first failover across all LuXuBu platforms (no manual toggle)
   return 'auto';
 }
 export function setServerMode() {
@@ -145,15 +160,108 @@ export function saveSessionToken(t) {
 if (safeGet(STORAGE.SERVER_MODE, 'auto') !== 'auto') {
   safeSet(STORAGE.SERVER_MODE, 'auto');
 }
+
+const DEFAULT_HH3D_SITES = [
+  { id: 'yanhh3d', name: 'YanHH3D (4K)', origin: 'https://yanhh3d.ee', listPath: '/yanhh3d-moi-cap-nhat' },
+  { id: 'hoathinh3d', name: 'HoatHinh3D (4K)', origin: 'https://hoathinh3d.ee', listPath: '/moi-cap-nhat' },
+  { id: 'hhkungfu', name: 'HHKungFu (4K)', origin: 'https://hhkungfu.ee', listPath: '/moi-cap-nhat' },
+  { id: 'hhpanda', name: 'HHPanda (4K)', origin: 'https://hhpanda.st', listPath: '/moi-cap-nhat' },
+];
+const DEFAULT_NGUONC_ORIGIN = 'https://phim.nguonc.com';
+
 let activeHost = PRIMARY_HOST;
 let retryPrimaryAfter = 0;
 let film4kOrigin = 'https://film4k.pl';
 let film4kGroupNames = {};
+let film4kDisplayLimits = {};
+let hh3dSites = DEFAULT_HH3D_SITES.slice();
+let nguoncOrigin = DEFAULT_NGUONC_ORIGIN;
+let nguoncMenus = [];
+let sourcesCatalogRev = '';
+let sourcesEtag = '';
 let authorizedMovieProviders = {};
+let authorizedSourceIds = {};
+let sourceTickets = {};
+
+function normalizeOriginUrl(raw) {
+  const s = String(raw || '').trim().replace(/\/+$/, '');
+  if (!/^https?:\/\//i.test(s)) return '';
+  try {
+    const u = new URL(s);
+    return u.protocol + '//' + u.host;
+  } catch (e) {
+    return '';
+  }
+}
+
+function hydratePersistedSourcesMeta() {
+  try {
+    const raw = safeGet(STORAGE.SOURCES_META, '');
+    if (!raw) return;
+    const obj = JSON.parse(raw);
+    if (!obj || typeof obj !== 'object') return;
+    if (typeof obj.film4kOrigin === 'string' && normalizeOriginUrl(obj.film4kOrigin)) {
+      film4kOrigin = normalizeOriginUrl(obj.film4kOrigin);
+    }
+    if (obj.film4kGroupNames && typeof obj.film4kGroupNames === 'object') {
+      film4kGroupNames = obj.film4kGroupNames;
+    }
+    if (obj.film4kDisplayLimits && typeof obj.film4kDisplayLimits === 'object') {
+      film4kDisplayLimits = obj.film4kDisplayLimits;
+    }
+    if (Array.isArray(obj.hh3dSites) && obj.hh3dSites.length > 0) {
+      hh3dSites = obj.hh3dSites;
+    }
+    if (typeof obj.nguoncOrigin === 'string' && normalizeOriginUrl(obj.nguoncOrigin)) {
+      nguoncOrigin = normalizeOriginUrl(obj.nguoncOrigin);
+    }
+    if (Array.isArray(obj.nguoncMenus)) {
+      nguoncMenus = obj.nguoncMenus;
+    }
+    if (typeof obj.sources_catalog_rev === 'string') sourcesCatalogRev = obj.sources_catalog_rev;
+    if (typeof obj.sources_etag === 'string') sourcesEtag = obj.sources_etag;
+  } catch (e) {}
+}
+
+function persistSourcesMeta() {
+  safeSet(STORAGE.SOURCES_META, JSON.stringify({
+    film4kOrigin: film4kOrigin,
+    film4kGroupNames: film4kGroupNames,
+    film4kDisplayLimits: film4kDisplayLimits,
+    hh3dSites: hh3dSites,
+    nguoncOrigin: nguoncOrigin,
+    nguoncMenus: nguoncMenus,
+    sources_catalog_rev: sourcesCatalogRev,
+    sources_etag: sourcesEtag,
+    updatedAt: Date.now(),
+  }));
+}
+
+hydratePersistedSourcesMeta();
+
+export function clearAllowance(clearToken) {
+  authorizedMovieProviders = {};
+  authorizedSourceIds = {};
+  sourceTickets = {};
+  sourcesCatalogRev = '';
+  sourcesEtag = '';
+  if (clearToken) safeRemove(STORAGE.TOKEN);
+  persistSourcesMeta();
+}
 
 export function getActiveHost() { return activeHost; }
 export function getFilm4kOrigin() { return film4kOrigin; }
+export function getNguoncOrigin() { return nguoncOrigin; }
+export function getHh3dSites() { return hh3dSites.slice(); }
+export function getSourcesCatalogRev() { return sourcesCatalogRev; }
+export function getSourcesEtag() { return sourcesEtag; }
+export function getSourceTicketUrl(sourceId) { return sourceTickets[sourceId] || ''; }
 export function getAuthorizedMovieProviders() { return Object.keys(authorizedMovieProviders); }
+export function isSourceAuthorized(sourceId) {
+  const keys = Object.keys(authorizedSourceIds);
+  if (!keys.length) return true;
+  return !!authorizedSourceIds[sourceId];
+}
 
 export function isBackendHost(host) {
   const h = String(host || '').toLowerCase();
@@ -188,13 +296,19 @@ export function httpRequest(method, url, opts) {
     });
     xhr.onload = function () {
       let ct = '';
+      let etag = '';
+      let cl = '';
       try { ct = xhr.getResponseHeader('Content-Type') || ''; } catch (e) {}
+      try { etag = xhr.getResponseHeader('ETag') || ''; } catch (e) {}
+      try { cl = xhr.getResponseHeader('Content-Length') || ''; } catch (e) {}
       resolve({
         status: xhr.status,
         text: opts.responseType === 'arraybuffer' ? '' : (xhr.responseText || ''),
         buffer: opts.responseType === 'arraybuffer' ? xhr.response : null,
         url: xhr.responseURL || url,
         contentType: ct,
+        etag: etag,
+        contentLength: cl ? Number(cl) : -1,
       });
     };
     xhr.onerror = function () { reject(new Error('Network error: ' + url)); };
@@ -257,6 +371,7 @@ export async function postAccess(action, code, skipUpdate) {
       if (data && typeof data === 'object' && (res.status === 200 || data.message)) {
         markSuccess(host);
         if (data.token) saveSessionToken(data.token);
+        if (data.ok === false) clearAllowance(false);
         return data;
       }
       if (host === PRIMARY_HOST) markPrimaryFailed();
@@ -284,13 +399,58 @@ async function refreshTokenOnHost(host) {
   return getSessionToken();
 }
 
+export function applyHh3dConfig(cfg) {
+  if (!cfg || typeof cfg !== 'object') return;
+  if (Array.isArray(cfg.sites) && cfg.sites.length > 0) {
+    // Strictly replace active HH 3D site list so sites removed/disabled in Admin are deleted immediately.
+    const next = [];
+    const seen = {};
+    for (let i = 0; i < cfg.sites.length; i++) {
+      const s = cfg.sites[i];
+      if (!s || typeof s !== 'object') continue;
+      if (s.enabled === false) continue;
+      const id = String(s.id || '').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
+      const origin = normalizeOriginUrl(s.origin);
+      if (!id || !origin || seen[id]) continue;
+      seen[id] = true;
+      next.push({
+        id: id,
+        name: String(s.name || id.toUpperCase()).trim(),
+        origin: origin,
+        listPath: String(s.listPath || '/moi-cap-nhat').trim(),
+      });
+    }
+    if (next.length > 0) {
+      hh3dSites = next;
+    }
+  }
+}
+
+export function applyNguoncConfig(cfg) {
+  if (!cfg || typeof cfg !== 'object') return;
+  if (typeof cfg.origin === 'string') {
+    const orig = normalizeOriginUrl(cfg.origin);
+    if (orig) nguoncOrigin = orig;
+  }
+  if (Array.isArray(cfg.menus)) {
+    nguoncMenus = cfg.menus.filter(function (m) { return m && m.id; }).map(function (m) {
+      return {
+        id: String(m.id || '').trim().toLowerCase(),
+        name: String(m.name || '').trim(),
+        origin: normalizeOriginUrl(m.origin) || nguoncOrigin,
+        listPath: String(m.listPath || '').trim(),
+      };
+    });
+  }
+}
+
 export async function fetchSources() {
   const deviceId = getOrCreateDeviceId();
   const hosts = candidateHosts();
   let lastErr = null;
   for (let i = 0; i < hosts.length; i++) {
     const host = hosts[i];
-    const url = 'https://' + host + '/getlink/sources.php?sportsBackend=1&movieFull=1&youtube=1';
+    const url = 'https://' + host + '/getlink/sources.php?sportsBackend=1&movieFull=1&youtube=1&embed3d=1';
     try {
       let tok = getSessionToken();
       let res = await httpRequest('GET', url, {
@@ -305,6 +465,7 @@ export async function fetchSources() {
         });
         if ((res.status === 401 || res.status === 403) && res.text.trim().startsWith('{')) {
           markSuccess(host);
+          clearAllowance(false);
           let errMsg = 'Yêu cầu mã kích hoạt để xem nguồn này.';
           try {
             const j = JSON.parse(res.text);
@@ -317,42 +478,92 @@ export async function fetchSources() {
         const obj = JSON.parse(res.text);
         if (obj && Array.isArray(obj.sources)) {
           markSuccess(host);
-          if (typeof obj.film4kOrigin === 'string' && /^https?:\/\//.test(obj.film4kOrigin.trim())) {
-            film4kOrigin = obj.film4kOrigin.trim().replace(/\/+$/, '');
+          if (typeof obj.film4kOrigin === 'string' && normalizeOriginUrl(obj.film4kOrigin)) {
+            film4kOrigin = normalizeOriginUrl(obj.film4kOrigin);
           }
           if (obj.film4kGroupNames && typeof obj.film4kGroupNames === 'object') {
             film4kGroupNames = obj.film4kGroupNames;
           }
+          if (obj.film4kDisplayLimits && typeof obj.film4kDisplayLimits === 'object') {
+            film4kDisplayLimits = obj.film4kDisplayLimits;
+          }
+          if (obj.hh3dConfig && typeof obj.hh3dConfig === 'object') {
+            applyHh3dConfig(obj.hh3dConfig);
+          }
+          if (obj.nguoncConfig && typeof obj.nguoncConfig === 'object') {
+            applyNguoncConfig(obj.nguoncConfig);
+          }
+          if (obj.catalogRevision !== undefined && obj.catalogRevision !== null) {
+            sourcesCatalogRev = String(obj.catalogRevision);
+          } else if (obj.revision !== undefined && obj.revision !== null) {
+            sourcesCatalogRev = String(obj.revision);
+          }
+          if (obj.etag || res.etag) {
+            sourcesEtag = String(obj.etag || res.etag || '');
+          }
+
           const nextAuthorized = {};
+          const nextSourceIds = {};
+          const nextTickets = {};
           const mapped = obj.sources.map(function (s) {
             const id = String(s.id || '');
-            const name = String(s.name || id);
+            const rawName = String(s.name || id);
             const rawUrl = String(s.url || '');
             const lid = id.toLowerCase();
-            const lname = name.toLowerCase();
-            const nname = normalizeVi(name);
+            const lname = rawName.toLowerCase();
+            const nname = normalizeVi(rawName);
             const isFilm4k = lid === 'movie-film4k-test' || rawUrl.indexOf('id=movie-film4k-test') >= 0;
+            const isHh3d = lid === 'movie-hh3d-test' || rawUrl.indexOf('id=movie-hh3d-test') >= 0;
+            const isNguonc = lid === 'movie-nguonc-test' || rawUrl.indexOf('id=movie-nguonc-test') >= 0;
             const isYoutubeSource = lid === 'highlight-test' || lid === 'karaoke-test' || lid === 'phimai-test'
               || lname === 'highlight' || lname === 'karaoke' || lname === 'phim ai';
-            const isMovie = !isYoutubeSource && (lid.indexOf('movie') >= 0 || nname.indexOf('rap phim') >= 0 || nname.indexOf('phim') >= 0);
+            const isMovie = !isYoutubeSource && !isHh3d && (isFilm4k || isNguonc || lid.indexOf('movie') >= 0 || nname.indexOf('rap phim') >= 0 || nname.indexOf('phim') >= 0);
             const isSports = !isYoutubeSource && (lid.indexOf('sport') >= 0 || nname.indexOf('the thao') >= 0 || rawUrl.toLowerCase().indexOf('bongda') >= 0);
             const isTivi = lid.indexOf('tivi') >= 0 || nname === 'tivi';
             let movieProvider = '';
-            if (isFilm4k) movieProvider = 'film4k';
+            if (isHh3d) movieProvider = 'hh3d';
+            else if (isNguonc) movieProvider = 'nguonc';
+            else if (isFilm4k) movieProvider = 'film4k';
             else if (lid.indexOf('vsmov') >= 0) movieProvider = 'vs';
             else if (lid.indexOf('kk') >= 0) movieProvider = 'kk';
             else if (lid.indexOf('mam') >= 0) movieProvider = 'mam';
             else if (lid.indexOf('hihi') >= 0) movieProvider = 'hihi';
             else if (lid.indexOf('np') >= 0 || lid.indexOf('nguonphim') >= 0) movieProvider = 'np';
             else if (lid.indexOf('cobe') >= 0) movieProvider = 'cobe';
+
+            nextSourceIds[id] = true;
+            if (rawUrl) nextTickets[id] = rawUrl;
             if (isMovie && movieProvider) nextAuthorized[movieProvider] = true;
+
+            let displayName = rawName;
+            if (/nguonc|ngu[oồ]n\s*phim/i.test(displayName)) {
+              const cleaned = sanitizeSubtitle(displayName);
+              displayName = cleaned || (isNguonc ? 'RẠP PHIM 8' : 'RẠP PHIM 5');
+            }
+
             let searchUrl = s.searchUrl || '';
             if (!searchUrl && movieProvider && ['hihi', 'np', 'cobe', 'film4k'].indexOf(movieProvider) >= 0) {
               searchUrl = 'https://' + host + '/getlink/extra-search.php?provider=' + movieProvider;
             }
-            return { id, name, url: rawUrl, isFilm4k, isMovie, isSports, isTivi, isYoutubeSource, movieProvider, searchUrl };
+            return {
+              id: id,
+              name: displayName,
+              url: rawUrl,
+              isFilm4k: isFilm4k,
+              isHh3d: isHh3d,
+              isNguonc: isNguonc,
+              isMovie: isMovie,
+              isSports: isSports,
+              isTivi: isTivi,
+              isYoutubeSource: isYoutubeSource,
+              movieProvider: movieProvider,
+              searchUrl: searchUrl,
+            };
           });
           authorizedMovieProviders = nextAuthorized;
+          authorizedSourceIds = nextSourceIds;
+          sourceTickets = nextTickets;
+          persistSourcesMeta();
           return mapped;
         }
       }
@@ -417,22 +628,24 @@ export async function fetchBackendText(rawUrl, expectM3u) {
   throw lastErr || new Error('Không tải được dữ liệu từ máy chủ.');
 }
 
-// MARK: - M3U Parser
+// MARK: - Hoisted Precompiled M3U Parser Regexes
+const M3U_ATTR_RE = /([a-zA-Z0-9_-]+)="([^"]*)"/g;
+
+function findTitleComma(line) {
+  let inQ = false;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (c === '"') inQ = !inQ;
+    else if (c === ',' && !inQ) return i;
+  }
+  return -1;
+}
+
 export function parseM3U(raw) {
   const lines = String(raw || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
   const channels = [];
   let pending = null;
   let idx = 0;
-
-  function findTitleComma(line) {
-    let inQ = false;
-    for (let i = 0; i < line.length; i++) {
-      const c = line[i];
-      if (c === '"') inQ = !inQ;
-      else if (c === ',' && !inQ) return i;
-    }
-    return -1;
-  }
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trim();
@@ -442,9 +655,9 @@ export function parseM3U(raw) {
       const head = ci >= 0 ? line.slice(0, ci) : line;
       const name = ci >= 0 ? line.slice(ci + 1).trim() : '';
       const attrs = {};
-      const re = /([a-zA-Z0-9_-]+)="([^"]*)"/g;
+      M3U_ATTR_RE.lastIndex = 0;
       let m;
-      while ((m = re.exec(head)) !== null) attrs[m[1].toLowerCase()] = m[2];
+      while ((m = M3U_ATTR_RE.exec(head)) !== null) attrs[m[1].toLowerCase()] = m[2];
       pending = {
         tvgId: attrs['tvg-id'] || '',
         logo: attrs['tvg-logo'] || '',
@@ -518,6 +731,14 @@ export function parseM3U(raw) {
       });
     }
     const isInfo = p.tvgId.indexOf('info-') === 0 || cleanUrl.indexOf('/info/logo.jpg') >= 0 || p.group.toUpperCase().indexOf('LUXUBU TV') >= 0;
+    const isHh3dItem = isHh3dWatchUrl(cleanUrl) || isHh3dEpUrl(cleanUrl);
+    const isNguoncItem = isNguoncWatchUrl(cleanUrl) || isNguoncEpUrl(cleanUrl);
+    let siteId = '';
+    let siteName = '';
+    if (isHh3dItem) {
+      siteId = extractUrlParam(cleanUrl, 'site').toLowerCase();
+      siteName = getHh3dSiteDisplayName(siteId, p.group);
+    }
     channels.push({
       id: (p.tvgId || 'ch') + '-' + idx,
       name: p.name || ('Kênh #' + idx),
@@ -532,6 +753,10 @@ export function parseM3U(raw) {
       licenseType: p.licenseType,
       clearKeyHex: p.clearKeyHex,
       isInfoCard: isInfo,
+      isHh3d: isHh3dItem,
+      isNguonc: isNguoncItem,
+      siteId: siteId,
+      siteName: siteName,
     });
     pending = null;
   }
@@ -549,25 +774,21 @@ export function parseM3U(raw) {
   return { groups, channels, byGroup };
 }
 
-// MARK: - Film4k (Rap Phim 7) Direct Resolver + Stats Ping
-const F4K_GROUPS = [
-  ['film4k-hot', 'PHIM HOT', '/api/home?browse=1&sort=views'],
-  ['film4k-single', 'PHIM LẺ', '/api/home?type=movie'],
-  ['film4k-series', 'PHIM BỘ', '/api/home?type=tv'],
-  ['film4k-4k', 'PHIM 4K', '/api/home?browse=1&res=4K'],
-  ['film4k-single-tm', 'PHIM LẺ THUYẾT MINH', '/api/home?type=movie&track=tm'],
-  ['film4k-series-tm', 'PHIM BỘ THUYẾT MINH', '/api/home?type=tv&track=tm'],
-];
-let f4kWatchCache = {};
-let lastFilm4kPingAt = 0;
+// MARK: - Lightweight Source Stats Pings (Film4K, HH 3D, NguonC)
+const lastSourcePingAt = {};
 
-function sendFilm4kStatsPing(sourceUrl, bytes) {
+export function sendSourceStatsPing(sourceUrl, bytes, sourceTag) {
   try {
     if (!sourceUrl || typeof sourceUrl !== 'string') return;
-    if (sourceUrl.indexOf('id=movie-film4k-test') < 0 || sourceUrl.indexOf('ping=1') >= 0) return;
+    if (sourceUrl.indexOf('ping=1') >= 0) return;
+    const isTracked = sourceUrl.indexOf('id=movie-film4k-test') >= 0
+      || sourceUrl.indexOf('id=movie-hh3d-test') >= 0
+      || sourceUrl.indexOf('id=movie-nguonc-test') >= 0;
+    if (!isTracked) return;
+    const key = sourceTag || (sourceUrl.indexOf('hh3d') >= 0 ? 'hh3d' : sourceUrl.indexOf('nguonc') >= 0 ? 'nguonc' : 'film4k');
     const nowMs = Date.now();
-    if (nowMs - lastFilm4kPingAt < 60000) return;
-    lastFilm4kPingAt = nowMs;
+    if (lastSourcePingAt[key] && (nowMs - lastSourcePingAt[key]) < 60000) return;
+    lastSourcePingAt[key] = nowMs;
     let targetUrl = sourceUrl;
     try {
       const parsed = new URL(sourceUrl);
@@ -576,9 +797,1120 @@ function sendFilm4kStatsPing(sourceUrl, bytes) {
       }
     } catch (e) {}
     const sep = targetUrl.indexOf('?') >= 0 ? '&' : '?';
-    const pingUrl = targetUrl + sep + 'ping=1&bytes=' + Math.max(0, Math.min(10000000, Math.floor(Number(bytes) || 0)));
+    const pingBytes = Math.max(0, Math.min(10000000, Math.floor(Number(bytes) || 4096)));
+    const pingUrl = targetUrl + sep + 'ping=1&bytes=' + pingBytes;
     httpRequest('GET', pingUrl, { timeout: 6000 }).catch(function () {});
   } catch (e) {}
+}
+
+// MARK: - HH 3D & Cinema 8 (NguonC) Resolvers (Direct + Masked Worker Gateway Fallback)
+const HH3D_ANCHOR_RE = /<a\b([^>]*href="([^"]+)"[^>]*)>([\s\S]*?)<\/a>/gi;
+const HH3D_SERVER_BTN_RE = /<([a-z0-9]+)\b([^>]*data-type="([^"]+)"[^>]*)>([\s\S]*?)<\/\1>/gi;
+const HH3D_ACTIVE_PID_RE = /<a\b[^>]*class="[^"]*\bactive\b[^"]*"[^>]*data-post-id="(\d+)"[^>]*>/i;
+const HH3D_MOVIE_INFO_ID_RE = /MovieInfo\s*=\s*\{\s*id:\s*(\d+)/;
+const HH3D_ANY_PID_RE = /data-post-id="(\d+)"/i;
+const HH3D_ACTIVE_EP_RE = /<a\b[^>]*class="[^"]*\bactive\b[^"]*"[^>]*data-ep="([^"]+)"[^>]*>/i;
+const HH3D_ANY_EP_RE = /data-ep="([^"]+)"/i;
+const HH3D_ANY_SV_RE = /data-sv="(\d+)"/i;
+const HH3D_PATH_SV_RE = /-sv(\d+)\.html/i;
+const HH3D_PATH_EP_SLUG_RE = /(tap-[a-z0-9._-]+?)(?:-sv\d+)?(?:\.html)?$/i;
+const HH3D_PLAYER_PHP_RE = /url\s*:\s*['"]([^'"]*player\.php)['"]/;
+const HH3D_IFRAME_SRC_RE = /<iframe\b[^>]+src=["']([^"']+)["']/gi;
+const HH3D_OG_POSTER_RE = /<meta[^>]+property="og:image"[^>]+content="([^"]+)"/i;
+const HH3D_TAG_RE = /<[^>]+>/g;
+const HH3D_EP_NUM_RE = /(\d+(?:\.\d+)?)/;
+const HH3D_HALIM_SERVER_SPLIT_RE = /(?=<div\b[^>]*class="[^"]*\bhalim-server\b)/i;
+const HH3D_HALIM_SERVER_NAME_RE = /<span\b[^>]*class="[^"]*\bhalim-server-name\b[^"]*"[^>]*>([\s\S]*?)<\/span>/i;
+const HH3D_VIETSUB_RE = /(?:vietsub|phu\s*de|\bsub\b)/i;
+const HH3D_ARTICLE_RE = /<article\b[^>]*>[\s\S]*?<\/article>/gi;
+const HH3D_FLW_SPLIT_RE = /(?=<div\b[^>]*class="[^"]*\bflw-item\b)/i;
+const HH3D_HALIM_THUMB_RE = /<a\b[^>]*class="[^"]*halim-thumb[^"]*"[^>]*>/i;
+const HH3D_FLW_LINK_RE = /<a\b[^>]*class="[^"]*(?:film-poster-ahref|dynamic-name)[^"]*"[^>]*>/i;
+const HH3D_HREF_ATTR_RE = /\bhref="([^"]+)"/i;
+const HH3D_TITLE_ATTR_RE = /\btitle="([^"]+)"/i;
+const HH3D_H2H3_TITLE_RE = /<(?:h2|h3)\b[^>]*class="[^"]*(?:entry-title|film-name)[^"]*"[^>]*>([\s\S]*?)<\/(?:h2|h3)>/i;
+const HH3D_IMG_DATASRC_RE = /<img\b[^>]*\bdata-(?:lazy-)?src="([^"]+)"/i;
+const HH3D_IMG_SRC_RE = /<img\b[^>]*\bsrc="([^"]+)"/i;
+const HH3D_STATUS_BADGE_RE = /<(?:span|div)\b[^>]*class="[^"]*(?:\bstatus\b|tick-rate|\bepisode\b)[^"]*"[^>]*>([\s\S]*?)<\/(?:span|div)>/i;
+const EMBED_M3U8_RE = /(?:["']|\bfile\s*:\s*["']|\bsource\s*:\s*["'])(https?:\/\/[^"'\\\s<>]+\.m3u8(?:\?[^"'\\\s<>]*)?)/i;
+
+// Movie-keyed LRU cache for NguonC (holds up to 32 movies, each with ALL 350+ episodes intact without evicting Ep 1/2/3)
+const NGUONC_MOVIE_CACHE_MAX = 32;
+const nguoncMovieCache = {};
+const nguoncMovieLru = [];
+
+function putNguoncMovieCache(slug, entry) {
+  const key = String(slug || '').toLowerCase();
+  if (!key) return;
+  const idx = nguoncMovieLru.indexOf(key);
+  if (idx >= 0) nguoncMovieLru.splice(idx, 1);
+  nguoncMovieLru.push(key);
+  nguoncMovieCache[key] = entry;
+  while (nguoncMovieLru.length > NGUONC_MOVIE_CACHE_MAX) {
+    const oldest = nguoncMovieLru.shift();
+    if (oldest) delete nguoncMovieCache[oldest];
+  }
+}
+
+function getNguoncMovieCache(slug) {
+  const key = String(slug || '').toLowerCase();
+  if (!key || !nguoncMovieCache[key]) return null;
+  const idx = nguoncMovieLru.indexOf(key);
+  if (idx >= 0) {
+    nguoncMovieLru.splice(idx, 1);
+    nguoncMovieLru.push(key);
+  }
+  return nguoncMovieCache[key];
+}
+
+export function isHh3dWatchUrl(url) {
+  const s = String(url || '').toLowerCase();
+  return s.indexOf('hh3d.luxubu.local/watch') >= 0 || s.indexOf('/getlink/hh3d-watch') >= 0;
+}
+
+export function isHh3dEpUrl(url) {
+  return String(url || '').toLowerCase().indexOf('hh3d.luxubu.local/ep') >= 0;
+}
+
+export function isNguoncWatchUrl(url) {
+  const s = String(url || '').toLowerCase();
+  return s.indexOf('nguonc.luxubu.local/watch') >= 0 || s.indexOf('/getlink/nguonc-watch') >= 0;
+}
+
+export function isNguoncEpUrl(url) {
+  return String(url || '').toLowerCase().indexOf('nguonc.luxubu.local/ep') >= 0;
+}
+
+export function isEmbed3dUrl(url) {
+  return isHh3dWatchUrl(url) || isHh3dEpUrl(url) || isNguoncWatchUrl(url) || isNguoncEpUrl(url);
+}
+
+function extractUrlParam(rawUrl, key) {
+  try {
+    const u = new URL(rawUrl);
+    return (u.searchParams.get(key) || '').trim();
+  } catch (e) {
+    return '';
+  }
+}
+
+function unescapeHtml(s) {
+  return String(s || '')
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#039;/g, "'")
+    .replace(/&#39;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&nbsp;/g, ' ');
+}
+
+function cleanHtmlText(raw) {
+  return unescapeHtml(String(raw || '').replace(HH3D_TAG_RE, ' ')).replace(/\s+/g, ' ').trim();
+}
+
+function getHh3dSiteById(siteId) {
+  const sid = String(siteId || '').trim().toLowerCase();
+  if (!sid) return null;
+  for (let i = 0; i < hh3dSites.length; i++) {
+    if (hh3dSites[i].id === sid) return hh3dSites[i];
+  }
+  const baseSid = sid.replace(/-top$/i, '');
+  for (let i = 0; i < hh3dSites.length; i++) {
+    if (hh3dSites[i].id === baseSid) return hh3dSites[i];
+  }
+  return null;
+}
+
+function getHh3dSiteDisplayName(siteId, fallbackGroup) {
+  const s = getHh3dSiteById(siteId);
+  if (s && s.name) return s.name;
+  return sanitizeSubtitle(fallbackGroup || '') || '';
+}
+
+export function rewriteHh3dUrlForSite(siteId, rawUrl) {
+  const s = String(rawUrl || '').trim();
+  if (!s) return '';
+  const site = getHh3dSiteById(siteId);
+  if (!site || !site.origin) return s;
+  try {
+    const orig = new URL(s);
+    const target = new URL(site.origin);
+    return target.protocol + '//' + target.host + orig.pathname + (orig.search || '');
+  } catch (e) {
+    return s;
+  }
+}
+
+function normalizeEmbedCandidate(raw) {
+  let s = unescapeHtml(raw).trim();
+  if (s.indexOf('//') === 0) s = 'https:' + s;
+  return /^https?:\/\//i.test(s) ? s : '';
+}
+
+function buildHh3dLocalEpUrl(siteId, epUrl) {
+  return 'https://hh3d.luxubu.local/ep?site=' + encodeURIComponent(siteId || '') + '&ep=' + encodeURIComponent(epUrl || '');
+}
+
+function buildHh3dFallbackUrl(host, mode, siteId, targetUrl, serverType) {
+  const ticket = sourceTickets['movie-hh3d-test'] || '';
+  let rawQuery = '';
+  if (ticket) {
+    try {
+      const tu = new URL(ticket);
+      const q = (tu.search || '').replace(/^\?/, '');
+      if (q.indexOf('sig=') >= 0) rawQuery = q;
+    } catch (e) {}
+  }
+  let url = 'https://' + host + '/getlink/hh3d-fallback.php?' + (rawQuery ? (rawQuery + '&') : '') + 'mode=' + encodeURIComponent(mode);
+  if (siteId) url += '&site=' + encodeURIComponent(String(siteId).trim().toLowerCase());
+  if (mode === 'episodes') {
+    url += '&movie=' + encodeURIComponent(String(targetUrl || '').trim());
+  } else {
+    url += '&ep=' + encodeURIComponent(String(targetUrl || '').trim());
+    if (serverType) url += '&type=' + encodeURIComponent(String(serverType).trim());
+  }
+  return url;
+}
+
+function buildNguoncFallbackUrl(host, mode, paramValue) {
+  const ticket = sourceTickets['movie-nguonc-test'] || '';
+  let rawQuery = '';
+  if (ticket) {
+    try {
+      const tu = new URL(ticket);
+      const q = (tu.search || '').replace(/^\?/, '');
+      if (q.indexOf('sig=') >= 0) rawQuery = q;
+    } catch (e) {}
+  }
+  let url = 'https://' + host + '/getlink/nguonc-fallback.php?' + (rawQuery ? (rawQuery + '&') : '') + 'mode=' + encodeURIComponent(mode);
+  if (mode === 'episodes') url += '&slug=' + encodeURIComponent(String(paramValue || '').trim());
+  else url += '&q=' + encodeURIComponent(String(paramValue || '').trim());
+  return url;
+}
+
+async function fetchGatewayJson(urlBuilder) {
+  const deviceId = getOrCreateDeviceId();
+  const hosts = candidateHosts();
+  let lastErr = null;
+  for (let i = 0; i < hosts.length; i++) {
+    const host = hosts[i];
+    const target = urlBuilder(host);
+    try {
+      let tok = getSessionToken();
+      let res = await httpRequest('GET', target, {
+        headers: { 'X-Device': deviceId, 'X-Access-Token': tok },
+        timeout: 16000,
+      });
+      if ((res.status === 401 || res.status === 403) && res.text.trim().indexOf('{') === 0) {
+        tok = await refreshTokenOnHost(host);
+        res = await httpRequest('GET', target, {
+          headers: { 'X-Device': deviceId, 'X-Access-Token': tok },
+          timeout: 16000,
+        });
+      }
+      if (res.status >= 200 && res.status < 300 && res.text) {
+        markSuccess(host);
+        return JSON.parse(res.text);
+      }
+      if (host === PRIMARY_HOST) markPrimaryFailed();
+    } catch (err) {
+      lastErr = err;
+      if (host === PRIMARY_HOST) markPrimaryFailed();
+    }
+  }
+  throw lastErr || new Error('Fallback gateway unavailable');
+}
+
+function cleanHh3dEpLabel(innerHtml, lowerPath) {
+  let label = cleanHtmlText(innerHtml);
+  const ascii = normalizeAsciiLower(label);
+  if (!label || label.length > 60
+    || ascii.indexOf('xem phim') >= 0
+    || ascii.indexOf('xem ngay') >= 0
+    || ascii.indexOf('xem vietsub') >= 0
+    || ascii.indexOf('xem thuyet minh') >= 0
+    || ascii.indexOf('xem long tieng') >= 0
+    || ascii.indexOf('binh luan') >= 0
+    || ascii.indexOf('chia se') >= 0) {
+    const sm = HH3D_PATH_EP_SLUG_RE.exec(lowerPath);
+    if (!sm) return '';
+    label = 'Tập ' + sm[1].replace(/^tap-/i, '');
+  }
+  if (/^\d+(?:\.\d+)?$/.test(label)) label = 'Tập ' + label;
+  return label;
+}
+
+function extractHh3dEpNum(label) {
+  const m = HH3D_EP_NUM_RE.exec(String(label || ''));
+  if (!m) return -1;
+  const n = Number(m[1]);
+  return Number.isFinite(n) ? n : -1;
+}
+
+function buildHh3dEpIdentityKey(num, lowerPath, label) {
+  if (num >= 0) {
+    if (Math.abs(num - Math.round(num)) < 0.0001) return 'n:' + Math.round(num);
+    return 'n:' + num;
+  }
+  const sm = HH3D_PATH_EP_SLUG_RE.exec(lowerPath || '');
+  if (sm) return 's:' + sm[1].toLowerCase();
+  return 'l:' + normalizeAsciiLower(label);
+}
+
+function sortEpisodesByNumberAsc(eps) {
+  if (!Array.isArray(eps) || eps.length <= 1) return eps;
+  return eps.slice().sort(function (a, b) {
+    const na = extractHh3dEpNum(a.name);
+    const nb = extractHh3dEpNum(b.name);
+    const ah = na >= 0, bh = nb >= 0;
+    if (ah && bh && na !== nb) return na - nb;
+    if (ah !== bh) return ah ? -1 : 1;
+    const ad = isVietnameseVoiceoverOrDubbed(a.name);
+    const bd = isVietnameseVoiceoverOrDubbed(b.name);
+    if (ad !== bd) return ad ? -1 : 1;
+    return String(a.name || '').localeCompare(String(b.name || ''));
+  });
+}
+
+export function pickPreferredServerType(servers, requestedType) {
+  const req = String(requestedType || '').trim();
+  if (!Array.isArray(servers) || !servers.length) return req;
+  if (req) {
+    const lowReq = req.toLowerCase();
+    for (let i = 0; i < servers.length; i++) {
+      const t = String(servers[i].type || '');
+      if (t.toLowerCase() === lowReq) return t;
+    }
+    const colon = req.indexOf(':');
+    if (colon > 0 && colon + 1 < req.length) {
+      const baseType = req.slice(colon + 1).toLowerCase();
+      for (let i = 0; i < servers.length; i++) {
+        const t = String(servers[i].type || '');
+        if (t.toLowerCase() === baseType || t.toLowerCase().slice(-(baseType.length + 1)) === (':' + baseType)) {
+          return t;
+        }
+      }
+    }
+    if (req.indexOf('emb:') === 0) {
+      const bar = req.indexOf('|');
+      const prefLabel = bar > 4 ? req.slice(4, bar).toLowerCase() : '';
+      if (prefLabel) {
+        for (let i = 0; i < servers.length; i++) {
+          const lbl = String(servers[i].label || '').toLowerCase();
+          if (lbl === prefLabel) return String(servers[i].type || req);
+        }
+      }
+    } else {
+      for (let i = 0; i < servers.length; i++) {
+        const lbl = String(servers[i].label || '').toLowerCase();
+        if (lbl === lowReq) return String(servers[i].type || req);
+      }
+    }
+  }
+  for (let i = 0; i < servers.length; i++) {
+    const t = String(servers[i].type || '');
+    const lbl = String(servers[i].label || '');
+    if (isVietnameseVoiceoverOrDubbed(lbl) || isVietnameseVoiceoverOrDubbed(t)) return t;
+  }
+  return String(servers[0].type || req);
+}
+
+function parseHh3dEpisodesHtml(siteId, html, finalUrl) {
+  let origin = '';
+  try {
+    const u = new URL(finalUrl);
+    origin = u.protocol + '//' + u.host;
+  } catch (e) {}
+  const body = String(html || '');
+  let poster = '';
+  const pm = HH3D_OG_POSTER_RE.exec(body);
+  if (pm && pm[1]) poster = absHttpUrl(unescapeHtml(pm[1]).trim(), origin);
+
+  const rawEps = [];
+  if (body.toLowerCase().indexOf('halim-server') >= 0) {
+    const blocks = body.split(HH3D_HALIM_SERVER_SPLIT_RE);
+    const byKey = {};
+    const keyOrder = [];
+    const keyIsDub = {};
+    let halimSections = 0;
+    for (let i = 0; i < blocks.length; i++) {
+      const blk = blocks[i];
+      if (blk.toLowerCase().indexOf('halim-server-name') < 0) continue;
+      const nm = HH3D_HALIM_SERVER_NAME_RE.exec(blk);
+      if (!nm) continue;
+      halimSections++;
+      const secName = cleanHtmlText(nm[1]);
+      const isDub = isVietnameseVoiceoverOrDubbed(secName);
+      HH3D_ANCHOR_RE.lastIndex = 0;
+      let m;
+      while ((m = HH3D_ANCHOR_RE.exec(blk)) !== null) {
+        const href = unescapeHtml(m[2]).trim();
+        const inner = m[3];
+        let full = absHttpUrl(href, origin);
+        const hi = full.indexOf('#');
+        if (hi >= 0) full = full.slice(0, hi);
+        if (!/^https?:\/\//i.test(full)) continue;
+        let path = '';
+        try { path = new URL(full).pathname.toLowerCase(); } catch (e) { continue; }
+        const isEp = path.indexOf('/tap-') >= 0
+          || (path.indexOf('/xem-phim-') >= 0 && path.slice(-5) === '.html')
+          || (path.indexOf('/watch-') >= 0 && path.slice(-5) === '.html');
+        if (!isEp) continue;
+        const label = cleanHh3dEpLabel(inner, path);
+        if (!label) continue;
+        const num = extractHh3dEpNum(label);
+        const epKey = buildHh3dEpIdentityKey(num, path, label);
+        if (!byKey[epKey]) {
+          keyOrder.push(epKey);
+          byKey[epKey] = { name: label, rawUrl: full };
+          keyIsDub[epKey] = isDub;
+        } else if (isDub && !keyIsDub[epKey]) {
+          byKey[epKey] = { name: label, rawUrl: full };
+          keyIsDub[epKey] = true;
+        }
+      }
+    }
+    if (halimSections > 0 && keyOrder.length > 0) {
+      for (let i = 0; i < keyOrder.length; i++) rawEps.push(byKey[keyOrder[i]]);
+    }
+  }
+
+  if (!rawEps.length) {
+    const seen = {};
+    HH3D_ANCHOR_RE.lastIndex = 0;
+    let m;
+    while ((m = HH3D_ANCHOR_RE.exec(body)) !== null) {
+      const href = unescapeHtml(m[2]).trim();
+      const inner = m[3];
+      let full = absHttpUrl(href, origin);
+      const hi = full.indexOf('#');
+      if (hi >= 0) full = full.slice(0, hi);
+      if (!/^https?:\/\//i.test(full)) continue;
+      let path = '';
+      try { path = new URL(full).pathname.toLowerCase(); } catch (e) { continue; }
+      const isEp = path.indexOf('/tap-') >= 0
+        || (path.indexOf('/xem-phim-') >= 0 && path.slice(-5) === '.html')
+        || (path.indexOf('/watch-') >= 0 && path.slice(-5) === '.html');
+      if (!isEp || seen[full]) continue;
+      let label = cleanHh3dEpLabel(inner, path);
+      if (!label) continue;
+      const svTab = HH3D_PATH_SV_RE.exec(path);
+      if (svTab && svTab[1] !== '1' && label.toLowerCase().indexOf('sv') < 0 && !isVietnameseVoiceoverOrDubbed(label)) {
+        label += ' (SV' + svTab[1] + ')';
+      }
+      seen[full] = true;
+      rawEps.push({ name: label, rawUrl: full });
+    }
+  }
+
+  const sorted = sortEpisodesByNumberAsc(rawEps);
+  const episodes = sorted.map(function (it, i) {
+    return {
+      id: 'hh3d-' + i,
+      name: it.name,
+      server: 'Server 1',
+      url: buildHh3dLocalEpUrl(siteId, it.rawUrl),
+      isEmbed3d: true,
+      siteId: siteId,
+    };
+  });
+
+  return {
+    ok: episodes.length > 0,
+    poster: poster,
+    siteId: siteId,
+    siteName: getHh3dSiteDisplayName(siteId, ''),
+    isHh3d: true,
+    viaFallback: false,
+    episodes: episodes,
+    firstUrl: episodes[0] ? episodes[0].url : '',
+  };
+}
+
+export async function fetchHh3dEpisodes(watchUrl) {
+  const siteId = extractUrlParam(watchUrl, 'site').toLowerCase();
+  const rawMovie = extractUrlParam(watchUrl, 'movie');
+  const movieUrl = rewriteHh3dUrlForSite(siteId, rawMovie);
+  if (!movieUrl) throw new Error('Thiếu URL phim 3D');
+
+  sendSourceStatsPing(sourceTickets['movie-hh3d-test'], 4096, 'hh3d');
+
+  let directErr = null;
+  try {
+    const r = await httpRequest('GET', movieUrl, { timeout: 10000 });
+    if (r.status >= 200 && r.status < 300 && r.text) {
+      const parsed = parseHh3dEpisodesHtml(siteId, r.text, r.url || movieUrl);
+      if (parsed.episodes && parsed.episodes.length > 0) return parsed;
+    }
+  } catch (e) {
+    directErr = e;
+  }
+
+  const data = await fetchGatewayJson(function (host) {
+    return buildHh3dFallbackUrl(host, 'episodes', siteId, movieUrl, '');
+  });
+  const rawList = Array.isArray(data && data.episodes) ? data.episodes : [];
+  const wrapped = [];
+  for (let i = 0; i < rawList.length; i++) {
+    const ep = rawList[i];
+    if (!ep || !ep.url) continue;
+    wrapped.push({
+      id: 'hh3d-' + i,
+      name: String(ep.name || ('Tập ' + (i + 1))),
+      server: 'Server 1',
+      url: buildHh3dLocalEpUrl(siteId, ep.url),
+      isEmbed3d: true,
+      siteId: siteId,
+    });
+  }
+  const sorted = sortEpisodesByNumberAsc(wrapped);
+  if (!sorted.length) {
+    throw directErr || new Error((data && data.error) || 'Không tải được danh sách tập 3D');
+  }
+  return {
+    ok: true,
+    poster: (data && data.poster) || '',
+    siteId: siteId,
+    siteName: getHh3dSiteDisplayName(siteId, ''),
+    isHh3d: true,
+    viaFallback: true,
+    episodes: sorted,
+    firstUrl: sorted[0].url,
+  };
+}
+
+function buildHalimCompositeServers(html, chapterSt, baseServers) {
+  if (!html || !Array.isArray(baseServers) || !baseServers.length) return baseServers || [];
+  if (html.toLowerCase().indexOf('halim-server') < 0) return baseServers;
+  for (let i = 0; i < baseServers.length; i++) {
+    const t = String(baseServers[i].type || '');
+    const lbl = String(baseServers[i].label || '');
+    if (isVietnameseVoiceoverOrDubbed(lbl) || isVietnameseVoiceoverOrDubbed(t) || HH3D_VIETSUB_RE.test(normalizeAsciiLower(lbl))) {
+      return baseServers;
+    }
+  }
+  const epNorm = String(chapterSt || '').trim().toLowerCase();
+  const epNumOnly = epNorm.replace(/^tap-/i, '');
+  const blocks = html.split(HH3D_HALIM_SERVER_SPLIT_RE);
+  const foundTabs = [];
+  const seenSv = {};
+  for (let i = 0; i < blocks.length; i++) {
+    const blk = blocks[i];
+    if (blk.toLowerCase().indexOf('halim-server-name') < 0) continue;
+    const nm = HH3D_HALIM_SERVER_NAME_RE.exec(blk);
+    if (!nm) continue;
+    const secName = cleanHtmlText(nm[1]);
+    if (!secName) continue;
+    let matchedSv = '';
+    HH3D_ANCHOR_RE.lastIndex = 0;
+    let am;
+    while ((am = HH3D_ANCHOR_RE.exec(blk)) !== null) {
+      const attrs = am[1];
+      const href = unescapeHtml(am[2]).trim().toLowerCase();
+      const epM = HH3D_ANY_EP_RE.exec(attrs);
+      const aEp = epM ? epM[1].toLowerCase() : '';
+      const aEpNum = aEp.replace(/^tap-/i, '');
+      const epMatch = !epNorm
+        || (aEp && (aEp === epNorm || aEpNum === epNumOnly))
+        || (epNumOnly && (href.indexOf('/tap-' + epNumOnly + '-') >= 0 || href.indexOf('/tap-' + epNumOnly + '.') >= 0));
+      if (!epMatch) continue;
+      const svM = HH3D_ANY_SV_RE.exec(attrs) || HH3D_PATH_SV_RE.exec(href);
+      if (svM && svM[1]) { matchedSv = svM[1]; break; }
+    }
+    if (!matchedSv || seenSv[matchedSv]) continue;
+    seenSv[matchedSv] = true;
+    const isDub = isVietnameseVoiceoverOrDubbed(secName);
+    const ascii = normalizeAsciiLower(secName);
+    const disp = isDub ? (ascii.indexOf('long tieng') >= 0 ? 'Lồng Tiếng' : 'Thuyết Minh') : (HH3D_VIETSUB_RE.test(ascii) ? 'Vietsub' : secName);
+    foundTabs.push({ sv: matchedSv, label: disp, isDub: isDub });
+  }
+  if (foundTabs.length < 2) return baseServers;
+  foundTabs.sort(function (a, b) { return (a.isDub === b.isDub) ? 0 : (a.isDub ? -1 : 1); });
+  const composite = [];
+  for (let ti = 0; ti < foundTabs.length; ti++) {
+    for (let bi = 0; bi < baseServers.length; bi++) {
+      const bt = String(baseServers[bi].type || '');
+      const bl = String(baseServers[bi].label || bt);
+      if (!bt) continue;
+      composite.push({ type: 'sv' + foundTabs[ti].sv + ':' + bt, label: foundTabs[ti].label + ' · ' + bl });
+    }
+  }
+  return composite.length ? composite : baseServers;
+}
+
+async function resolveHh3dEmbedDirect(epUrl, requestedType) {
+  const res = await httpRequest('GET', epUrl, { timeout: 10000 });
+  if (res.status < 200 || res.status >= 300 || !res.text) throw new Error('HTTP ' + res.status);
+  const finalUrl = res.url || epUrl;
+  const u = new URL(finalUrl);
+  const origin = u.protocol + '//' + u.host;
+  const path = u.pathname;
+  const html = res.text;
+
+  let servers = [];
+  const seenTypes = {};
+  HH3D_SERVER_BTN_RE.lastIndex = 0;
+  let sm;
+  while ((sm = HH3D_SERVER_BTN_RE.exec(html)) !== null) {
+    const svType = unescapeHtml(sm[3]).trim();
+    const svLabel = cleanHtmlText(sm[4]);
+    if (!svType || seenTypes[svType.toLowerCase()]) continue;
+    seenTypes[svType.toLowerCase()] = true;
+    servers.push({ type: svType, label: svLabel || svType });
+  }
+
+  const pickFirst = function (re, s) { const m = re.exec(s); return m && m[1] ? unescapeHtml(m[1]).trim() : ''; };
+  const postId = pickFirst(HH3D_ACTIVE_PID_RE, html) || pickFirst(HH3D_MOVIE_INFO_ID_RE, html) || pickFirst(HH3D_ANY_PID_RE, html);
+  const urlSlug = pickFirst(HH3D_PATH_EP_SLUG_RE, path);
+  let chapterSt = pickFirst(HH3D_ACTIVE_EP_RE, html);
+  if (!chapterSt && urlSlug) {
+    const numOnly = urlSlug.replace(/^tap-/i, '');
+    if (html.indexOf('data-ep="' + urlSlug + '"') >= 0) chapterSt = urlSlug;
+    else if (html.indexOf('data-ep="' + numOnly + '"') >= 0) chapterSt = numOnly;
+    else chapterSt = urlSlug;
+  }
+  if (!chapterSt) chapterSt = pickFirst(HH3D_ANY_EP_RE, html);
+
+  const svNum = pickFirst(HH3D_PATH_SV_RE, path) || pickFirst(HH3D_ANY_SV_RE, html) || '1';
+  const playerPhpRaw = pickFirst(HH3D_PLAYER_PHP_RE, html);
+  const playerPhp = playerPhpRaw ? absHttpUrl(playerPhpRaw, origin) : (origin + '/player/player.php');
+
+  servers = buildHalimCompositeServers(html, chapterSt, servers);
+  let chosenType = pickPreferredServerType(servers, requestedType) || 'pro';
+  let embedUrl = '';
+
+  if (html.indexOf('dox_ajax_player') >= 0 && postId && chapterSt) {
+    const tryTypes = [chosenType];
+    for (let i = 0; i < servers.length; i++) {
+      if (servers[i].type && tryTypes.indexOf(servers[i].type) < 0 && (isVietnameseVoiceoverOrDubbed(servers[i].label) || isVietnameseVoiceoverOrDubbed(servers[i].type))) {
+        tryTypes.push(servers[i].type);
+      }
+    }
+    for (let i = 0; i < servers.length; i++) {
+      if (servers[i].type && tryTypes.indexOf(servers[i].type) < 0) tryTypes.push(servers[i].type);
+    }
+    const maxAttempts = Math.min(tryTypes.length, 4);
+    for (let ai = 0; ai < maxAttempts; ai++) {
+      const candType = tryTypes[ai];
+      let reqSv = svNum;
+      let ajaxType = candType;
+      if (/^sv(\d+):(.+)$/i.test(candType)) {
+        const cm = /^sv(\d+):(.+)$/i.exec(candType);
+        reqSv = cm[1];
+        ajaxType = cm[2];
+      }
+      try {
+        const ajaxUrl = playerPhp + '?action=dox_ajax_player&post_id=' + encodeURIComponent(postId)
+          + '&chapter_st=' + encodeURIComponent(chapterSt)
+          + '&type=' + encodeURIComponent(ajaxType)
+          + '&sv=' + encodeURIComponent(reqSv);
+        const ares = await httpRequest('GET', ajaxUrl, { timeout: 10000 });
+        HH3D_IFRAME_SRC_RE.lastIndex = 0;
+        const im = HH3D_IFRAME_SRC_RE.exec(ares.text || '');
+        if (im && im[1]) {
+          const cand = normalizeEmbedCandidate(im[1]);
+          if (cand) {
+            embedUrl = cand;
+            chosenType = candType;
+            break;
+          }
+        }
+      } catch (e) {}
+    }
+  }
+
+  if (!embedUrl) {
+    HH3D_IFRAME_SRC_RE.lastIndex = 0;
+    let im;
+    while ((im = HH3D_IFRAME_SRC_RE.exec(html)) !== null) {
+      const cand = normalizeEmbedCandidate(im[1]);
+      if (cand && cand.toLowerCase().indexOf('google') < 0 && cand.toLowerCase().indexOf('facebook') < 0) {
+        embedUrl = cand;
+        break;
+      }
+    }
+  }
+
+  return {
+    ok: !!embedUrl,
+    epUrl: finalUrl,
+    embedUrl: embedUrl,
+    m3u8Url: '',
+    pageMode: !embedUrl,
+    selectedType: chosenType,
+    servers: servers,
+    viaFallback: false,
+  };
+}
+
+export async function resolveHh3dEmbed(rawEpUrl, requestedType) {
+  let siteId = '';
+  let epTarget = String(rawEpUrl || '').trim();
+  if (isHh3dEpUrl(epTarget)) {
+    siteId = extractUrlParam(epTarget, 'site').toLowerCase();
+    epTarget = extractUrlParam(epTarget, 'ep');
+  }
+  const epUrl = rewriteHh3dUrlForSite(siteId, epTarget);
+  if (!epUrl) return { ok: false, error: 'Thiếu URL tập 3D', servers: [] };
+
+  sendSourceStatsPing(sourceTickets['movie-hh3d-test'], 4096, 'hh3d');
+
+  let directErr = null;
+  try {
+    const direct = await resolveHh3dEmbedDirect(epUrl, requestedType);
+    if (direct && direct.embedUrl) return direct;
+  } catch (e) {
+    directErr = e;
+  }
+
+  try {
+    const data = await fetchGatewayJson(function (host) {
+      return buildHh3dFallbackUrl(host, 'resolve', siteId, epUrl, requestedType || '');
+    });
+    if (data && typeof data === 'object') {
+      const servers = Array.isArray(data.servers) ? data.servers : [];
+      return {
+        ok: !!(data.embedUrl || data.m3u8Url),
+        epUrl: data.epUrl || epUrl,
+        embedUrl: data.embedUrl || '',
+        m3u8Url: data.m3u8Url || data.m3u8 || '',
+        pageMode: !data.embedUrl && !data.m3u8Url,
+        selectedType: data.selectedType || requestedType || '',
+        servers: servers,
+        viaFallback: true,
+      };
+    }
+  } catch (e) {}
+
+  return {
+    ok: false,
+    epUrl: epUrl,
+    embedUrl: '',
+    m3u8Url: '',
+    pageMode: true,
+    servers: [],
+    error: (directErr && directErr.message) || 'Không lấy được link phát 3D.',
+  };
+}
+
+export async function fetchNguoncEpisodes(watchUrl) {
+  let slug = extractUrlParam(watchUrl, 'slug').toLowerCase();
+  if (!slug && watchUrl && String(watchUrl).indexOf('://') < 0) {
+    slug = String(watchUrl).trim().toLowerCase();
+  }
+  if (!slug) throw new Error('Thiếu mã phim Rạp 8');
+
+  sendSourceStatsPing(sourceTickets['movie-nguonc-test'], 4096, 'nguonc');
+
+  const origin = nguoncOrigin || DEFAULT_NGUONC_ORIGIN;
+  const apiUrl = origin + '/api/film/' + encodeURIComponent(slug);
+  let root = null;
+  let viaFallback = false;
+  let directErr = null;
+  try {
+    const r = await httpRequest('GET', apiUrl, { timeout: 10000 });
+    if (r.status >= 200 && r.status < 300 && r.text) {
+      root = JSON.parse(r.text);
+    }
+  } catch (e) {
+    directErr = e;
+  }
+
+  if (!root) {
+    try {
+      root = await fetchGatewayJson(function (host) {
+        return buildNguoncFallbackUrl(host, 'episodes', slug);
+      });
+      viaFallback = true;
+    } catch (e) {
+      if (!directErr) directErr = e;
+    }
+  }
+
+  if (!root || typeof root !== 'object') {
+    throw directErr || new Error('Không tải được danh sách tập Rạp 8');
+  }
+
+  const movie = (root.movie && typeof root.movie === 'object') ? root.movie : null;
+  const title = cleanMovieTitle((movie && movie.name) || root.title || slug);
+  const poster = (movie && (movie.thumb_url || movie.poster_url)) || root.poster || '';
+  const rawServers = (movie && Array.isArray(movie.episodes)) ? movie.episodes
+    : (Array.isArray(root.servers) ? root.servers : []);
+
+  const serversByEpKey = {};
+  const episodes = [];
+
+  for (let si = 0; si < rawServers.length; si++) {
+    const sv = rawServers[si];
+    if (!sv || typeof sv !== 'object') continue;
+    const svName = sanitizeSubtitle(cleanHtmlText(sv.server_name || '')) || ('Server ' + (si + 1));
+    const items = Array.isArray(sv.items) ? sv.items : [];
+    for (let ei = 0; ei < items.length; ei++) {
+      const it = items[ei];
+      if (!it || typeof it !== 'object') continue;
+      const epNameRaw = cleanHtmlText(it.name || ('Tập ' + (ei + 1)));
+      const epSlug = String(it.slug || '').trim().toLowerCase();
+      const embed = String(it.embed || '').trim();
+      const m3u8 = String(it.m3u8 || it.link_m3u8 || '').trim();
+      const validEmbed = /^https?:\/\//i.test(embed) ? embed : '';
+      const validM3u8 = /^https?:\/\//i.test(m3u8) ? m3u8 : '';
+      if (!validEmbed && !validM3u8) continue;
+
+      const epKey = epSlug || normalizeAsciiLower(epNameRaw) || ('ep-' + (ei + 1));
+      if (!serversByEpKey[epKey]) serversByEpKey[epKey] = [];
+      const embToken = 'emb:' + svName + '|' + (validEmbed || validM3u8);
+      const exists = serversByEpKey[epKey].some(function (x) { return x.type === embToken; });
+      if (!exists) {
+        serversByEpKey[epKey].push({
+          type: embToken,
+          label: svName,
+          embed: validEmbed,
+          m3u8: validM3u8,
+        });
+      }
+      const dispName = /^\d+(?:\.\d+)?$/.test(epNameRaw) ? ('Tập ' + epNameRaw) : epNameRaw;
+      const localUrl = 'https://nguonc.luxubu.local/ep?slug=' + encodeURIComponent(slug) + '&ep=' + encodeURIComponent(epKey) + '&sv=' + encodeURIComponent(svName);
+      episodes.push({
+        id: 'nc-' + si + '-' + epKey,
+        name: dispName,
+        server: svName,
+        epKey: epKey,
+        embed: validEmbed,
+        m3u8: validM3u8,
+        url: localUrl,
+        isEmbed3d: true,
+      });
+    }
+  }
+
+  putNguoncMovieCache(slug, {
+    title: title,
+    poster: poster,
+    serversByEpKey: serversByEpKey,
+    at: Date.now(),
+  });
+
+  if (!episodes.length) {
+    throw new Error('Phim chưa có tập phát trên Rạp 8.');
+  }
+
+  return {
+    ok: true,
+    title: title,
+    poster: poster,
+    isNguonc: true,
+    viaFallback: viaFallback,
+    episodes: episodes,
+    firstUrl: episodes[0].url,
+  };
+}
+
+export async function resolveNguoncEmbed(rawEpUrl, requestedType) {
+  const slug = extractUrlParam(rawEpUrl, 'slug').toLowerCase();
+  let epKey = extractUrlParam(rawEpUrl, 'ep').toLowerCase();
+  const svParam = extractUrlParam(rawEpUrl, 'sv');
+  if (!slug) return { ok: false, error: 'Thiếu mã phim Rạp 8', servers: [] };
+
+  sendSourceStatsPing(sourceTickets['movie-nguonc-test'], 4096, 'nguonc');
+
+  let cached = getNguoncMovieCache(slug);
+  let svList = (cached && cached.serversByEpKey && cached.serversByEpKey[epKey]) || null;
+  let viaFallback = false;
+
+  if (!svList || !svList.length) {
+    try {
+      const reloaded = await fetchNguoncEpisodes('https://nguonc.luxubu.local/watch?slug=' + encodeURIComponent(slug));
+      viaFallback = !!reloaded.viaFallback;
+      if (!epKey && reloaded.episodes && reloaded.episodes.length) {
+        epKey = reloaded.episodes[0].epKey || extractUrlParam(reloaded.episodes[0].url, 'ep').toLowerCase();
+      }
+      cached = getNguoncMovieCache(slug);
+      svList = (cached && cached.serversByEpKey && cached.serversByEpKey[epKey]) || null;
+    } catch (e) {}
+  }
+
+  if (!svList || !svList.length) {
+    return {
+      ok: false,
+      epUrl: nguoncOrigin + '/phim/' + slug,
+      embedUrl: '',
+      m3u8Url: '',
+      pageMode: true,
+      servers: [],
+      error: 'Không tìm thấy máy chủ phát cho tập này.',
+    };
+  }
+
+  const effectivePref = requestedType || svParam || '';
+  const chosenToken = pickPreferredServerType(svList, effectivePref);
+  let chosenObj = svList.find(function (x) { return x.type === chosenToken; }) || svList[0];
+
+  let embedUrl = (chosenObj && chosenObj.embed) || '';
+  let m3u8Url = (chosenObj && chosenObj.m3u8) || '';
+  if (!embedUrl && chosenToken.indexOf('emb:') === 0) {
+    const bar = chosenToken.indexOf('|');
+    if (bar > 4) embedUrl = chosenToken.slice(bar + 1).trim();
+  }
+
+  return {
+    ok: !!(m3u8Url || embedUrl),
+    epUrl: nguoncOrigin + '/phim/' + slug,
+    embedUrl: embedUrl,
+    m3u8Url: m3u8Url,
+    pageMode: !embedUrl && !m3u8Url,
+    selectedType: chosenObj ? chosenObj.type : chosenToken,
+    servers: svList.map(function (x) { return { type: x.type, label: x.label, embed: x.embed, m3u8: x.m3u8 }; }),
+    viaFallback: viaFallback,
+  };
+}
+
+export async function tryExtractDirectM3u8FromEmbed(embedUrl) {
+  const s = String(embedUrl || '').trim();
+  if (!s || !/^https?:\/\//i.test(s)) return '';
+  if (/\.m3u8($|\?)/i.test(s)) return s;
+  try {
+    const r = await httpRequest('GET', s, { timeout: 3500 });
+    if (r.status >= 200 && r.status < 300 && r.text) {
+      if (r.text.trim().indexOf('#EXTM3U') === 0) return r.url || s;
+      const m = EMBED_M3U8_RE.exec(r.text);
+      if (m && m[1]) return m[1].replace(/\\\//g, '/');
+    }
+  } catch (e) {}
+  return '';
+}
+
+function parseHh3dSearchHtml(siteId, siteName, origin, html) {
+  const out = [];
+  if (!html) return out;
+  const bodyIdx = html.toLowerCase().indexOf('<body');
+  const body = bodyIdx >= 0 ? html.slice(bodyIdx) : html;
+  const seen = {};
+
+  const pushBlock = function (rawHref, anchorTag, block) {
+    let fullUrl = absHttpUrl(unescapeHtml(rawHref).trim(), origin);
+    const hi = fullUrl.indexOf('#');
+    if (hi >= 0) fullUrl = fullUrl.slice(0, hi);
+    fullUrl = fullUrl.replace(/\/+$/, '');
+    if (!/^https?:\/\//i.test(fullUrl)) return;
+    let lowPath = '';
+    try { lowPath = new URL(fullUrl).pathname.toLowerCase(); } catch (e) { return; }
+    if (!lowPath || lowPath === '/' || lowPath.indexOf('/the-loai/') >= 0 || lowPath.indexOf('/tag/') >= 0
+      || lowPath.indexOf('/category/') >= 0 || lowPath.indexOf('/page/') >= 0
+      || lowPath.indexOf('/author/') >= 0 || lowPath.indexOf('/tap-') >= 0) return;
+    if (seen[fullUrl]) return;
+    seen[fullUrl] = true;
+
+    let title = '';
+    const tm = HH3D_TITLE_ATTR_RE.exec(anchorTag);
+    if (tm && tm[1]) title = cleanHtmlText(tm[1]);
+    if (!title) {
+      const hm = HH3D_H2H3_TITLE_RE.exec(block);
+      if (hm && hm[1]) title = cleanHtmlText(hm[1]);
+    }
+    if (!title) return;
+
+    let poster = '';
+    const dm = HH3D_IMG_DATASRC_RE.exec(block);
+    if (dm && dm[1]) poster = absHttpUrl(unescapeHtml(dm[1]).trim(), origin);
+    if (!poster || poster.indexOf('data:') === 0) {
+      const im = HH3D_IMG_SRC_RE.exec(block);
+      if (im && im[1]) {
+        const cand = absHttpUrl(unescapeHtml(im[1]).trim(), origin);
+        if (cand && cand.indexOf('data:') !== 0) poster = cand;
+      }
+    }
+    const bm = HH3D_STATUS_BADGE_RE.exec(block);
+    const badge = bm && bm[1] ? cleanHtmlText(bm[1]) : '';
+    const watchUrl = 'https://hh3d.luxubu.local/watch?site=' + encodeURIComponent(siteId) + '&movie=' + encodeURIComponent(fullUrl);
+    out.push({
+      id: 'hh3d-s-' + siteId + '-' + out.length,
+      name: title,
+      logo: poster,
+      group: siteName,
+      searchBadge: badge ? (siteName + ' · ' + badge) : siteName,
+      url: watchUrl,
+      episodesUrl: '',
+      isHh3d: true,
+      siteId: siteId,
+      siteName: siteName,
+      isInfoCard: false,
+    });
+  };
+
+  HH3D_ARTICLE_RE.lastIndex = 0;
+  let art;
+  while ((art = HH3D_ARTICLE_RE.exec(body)) !== null) {
+    const block = art[0];
+    const lm = HH3D_HALIM_THUMB_RE.exec(block);
+    if (!lm) continue;
+    const hm = HH3D_HREF_ATTR_RE.exec(lm[0]);
+    if (!hm) continue;
+    pushBlock(hm[1], lm[0], block);
+  }
+
+  if (!out.length && body.toLowerCase().indexOf('flw-item') >= 0) {
+    const parts = body.split(HH3D_FLW_SPLIT_RE);
+    for (let i = 0; i < parts.length; i++) {
+      if (parts[i].toLowerCase().indexOf('flw-item') < 0) continue;
+      const block = parts[i].slice(0, 2600);
+      const lm = HH3D_FLW_LINK_RE.exec(block);
+      if (!lm) continue;
+      const hm = HH3D_HREF_ATTR_RE.exec(lm[0]);
+      if (!hm) continue;
+      pushBlock(hm[1], lm[0], block);
+    }
+  }
+  return out;
+}
+
+export async function searchHh3dMovies(query, siteFilter, localChannels) {
+  const q = String(query || '').trim();
+  if (!q) return { items: [], failedSites: [] };
+  const filter = String(siteFilter || 'all').trim().toLowerCase();
+  const targets = hh3dSites.filter(function (s) {
+    return filter === 'all' || s.id === filter;
+  });
+
+  const settled = await Promise.all(targets.map(function (site) {
+    const url = site.origin + '/?s=' + encodeURIComponent(q);
+    return httpRequest('GET', url, { timeout: 8000 })
+      .then(function (r) {
+        if (r.status >= 200 && r.status < 300 && r.text) {
+          return { site: site, ok: true, rows: parseHh3dSearchHtml(site.id, site.name, site.origin, r.text) };
+        }
+        return { site: site, ok: false, rows: [] };
+      })
+      .catch(function () {
+        return { site: site, ok: false, rows: [] };
+      });
+  }));
+
+  const items = [];
+  const seen = {};
+  const failedSites = [];
+  for (let i = 0; i < settled.length; i++) {
+    if (!settled[i].ok) {
+      failedSites.push(settled[i].site.name);
+      continue;
+    }
+    for (let j = 0; j < settled[i].rows.length; j++) {
+      const it = settled[i].rows[j];
+      const key = it.siteId + '|' + it.url;
+      if (!seen[key]) {
+        seen[key] = true;
+        items.push(it);
+      }
+    }
+  }
+
+  if (Array.isArray(localChannels) && localChannels.length) {
+    const nq = normalizeVi(q);
+    for (let i = 0; i < localChannels.length; i++) {
+      const ch = localChannels[i];
+      if (!ch || ch.isInfoCard) continue;
+      const chSiteId = (ch.siteId || extractUrlParam(ch.url, 'site') || '').toLowerCase();
+      if (filter !== 'all' && chSiteId && chSiteId !== filter && chSiteId.replace(/-top$/, '') !== filter) continue;
+      if (normalizeVi(ch.name).indexOf(nq) < 0) continue;
+      const key = chSiteId + '|' + ch.url;
+      if (seen[key]) continue;
+      seen[key] = true;
+      items.push(Object.assign({}, ch, {
+        searchBadge: ch.siteName || ch.group || 'HH 3D',
+        isHh3d: true,
+      }));
+    }
+  }
+
+  return { items: items, failedSites: items.length ? [] : failedSites };
+}
+
+// MARK: - Film4k (Rạp Phim 7) Direct Resolver, Local SWR Cache & Bounded Queue
+const F4K_GROUPS = [
+  ['film4k-hot', 'PHIM HOT', '/api/home?browse=1&sort=views'],
+  ['film4k-single', 'PHIM LẺ', '/api/home?type=movie'],
+  ['film4k-series', 'PHIM BỘ', '/api/home?type=tv'],
+  ['film4k-4k', 'PHIM 4K', '/api/home?browse=1&res=4K'],
+  ['film4k-single-tm', 'PHIM LẺ THUYẾT MINH', '/api/home?type=movie&track=tm'],
+  ['film4k-series-tm', 'PHIM BỘ THUYẾT MINH', '/api/home?type=tv&track=tm'],
+];
+const FILM4K_SWR_FRESH_MS = 15 * 60 * 1000;
+const FILM4K_SWR_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const FILM4K_CACHE_STORAGE_KEY = 'https://luxubu-swr.local/film4k-playlist.m3u';
+let f4kWatchCache = {};
+let f4kMemorySwr = null;
+
+async function readFilm4kSwrCache() {
+  if (f4kMemorySwr && f4kMemorySwr.text) return f4kMemorySwr;
+  try {
+    if (typeof caches !== 'undefined' && caches && typeof caches.open === 'function') {
+      const c = await caches.open('luxubu-swr-v1');
+      const resp = await c.match(FILM4K_CACHE_STORAGE_KEY);
+      if (resp) {
+        const text = await resp.text();
+        const at = Number(resp.headers.get('X-Lxb-At') || 0);
+        const rev = resp.headers.get('X-Lxb-Rev') || '';
+        if (text && text.indexOf('#EXTM3U') === 0) {
+          f4kMemorySwr = { text: text, rev: rev, at: at };
+          return f4kMemorySwr;
+        }
+      }
+    }
+  } catch (e) {}
+  try {
+    const raw = safeGet(STORAGE.FILM4K_SWR, '');
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed.text === 'string' && parsed.text.indexOf('#EXTM3U') === 0) {
+        f4kMemorySwr = { text: parsed.text, rev: String(parsed.rev || ''), at: Number(parsed.at || 0) };
+        return f4kMemorySwr;
+      }
+    }
+  } catch (e) {}
+  return null;
+}
+
+async function writeFilm4kSwrCache(text, rev) {
+  if (!text || text.indexOf('#EXTM3U') !== 0) return;
+  const entry = { text: text, rev: String(rev || ''), at: Date.now() };
+  f4kMemorySwr = entry;
+  try {
+    if (typeof caches !== 'undefined' && caches && typeof caches.open === 'function') {
+      const c = await caches.open('luxubu-swr-v1');
+      await c.put(FILM4K_CACHE_STORAGE_KEY, new Response(text, {
+        headers: {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'X-Lxb-At': String(entry.at),
+          'X-Lxb-Rev': entry.rev,
+        },
+      }));
+      return;
+    }
+  } catch (e) {}
+  if (text.length <= 1800000) {
+    safeSet(STORAGE.FILM4K_SWR, JSON.stringify(entry));
+  }
+}
+
+export async function runBoundedQueue(tasks, maxConcurrency) {
+  const limit = Math.max(1, Math.min(Number(maxConcurrency) || 5, tasks.length || 1));
+  const results = new Array(tasks.length);
+  let cursor = 0;
+  const workers = [];
+  for (let w = 0; w < limit; w++) {
+    workers.push((async function () {
+      while (cursor < tasks.length) {
+        const idx = cursor++;
+        try {
+          results[idx] = await tasks[idx]();
+        } catch (e) {
+          results[idx] = null;
+        }
+      }
+    })());
+  }
+  await Promise.all(workers);
+  return results;
 }
 
 function pickLocalized(val) {
@@ -622,40 +1954,61 @@ function f4kTitle(item, slug) {
 export async function fetchFilm4kPlaylist(sourceUrl) {
   const ori = film4kOrigin;
   const host = activeHost;
-  const groupChunks = await Promise.all(F4K_GROUPS.map(async function (g) {
+  const groupSpecs = F4K_GROUPS.map(function (g) {
     const label = (film4kGroupNames[g[0]] && String(film4kGroupNames[g[0]]).trim()) || g[1];
-    const sep = g[2].indexOf('?') >= 0 ? '&page=' : '?page=';
-    const pages = await Promise.all([1, 2, 3].map(function (p) {
-      return httpRequest('GET', ori + g[2] + sep + p, { timeout: 14000 }).then(function (r) {
-        return r.status === 200 ? JSON.parse(r.text) : null;
-      }).catch(function () { return null; });
-    }));
+    const rawLim = Number(film4kDisplayLimits[g[0]]);
+    const cap = Number.isFinite(rawLim) && rawLim >= 1 ? Math.min(300, Math.floor(rawLim)) : 100;
+    const pagesCount = Math.max(1, Math.min(13, Math.ceil(cap / 24)));
+    return { key: g[0], label: label, path: g[2], cap: cap, pagesCount: pagesCount, pages: new Array(pagesCount) };
+  });
+
+  const jobs = [];
+  for (let gi = 0; gi < groupSpecs.length; gi++) {
+    const spec = groupSpecs[gi];
+    const sep = spec.path.indexOf('?') >= 0 ? '&page=' : '?page=';
+    for (let pn = 1; pn <= spec.pagesCount; pn++) {
+      (function (gRef, pageIdx, reqUrl) {
+        jobs.push(function () {
+          return httpRequest('GET', reqUrl, { timeout: 14000 }).then(function (r) {
+            gRef.pages[pageIdx] = r.status === 200 ? JSON.parse(r.text) : null;
+          }).catch(function () {
+            gRef.pages[pageIdx] = null;
+          });
+        });
+      })(spec, pn - 1, ori + spec.path + sep + pn);
+    }
+  }
+  await runBoundedQueue(jobs, 5);
+
+  const groupChunks = groupSpecs.map(function (spec) {
     const seen = {};
+    let count = 0;
     let out = '';
-    for (let pi = 0; pi < pages.length; pi++) {
-      const list = pages[pi] && Array.isArray(pages[pi].list) ? pages[pi].list : [];
-      for (let i = 0; i < list.length; i++) {
+    for (let pi = 0; pi < spec.pages.length && count < spec.cap; pi++) {
+      const list = spec.pages[pi] && Array.isArray(spec.pages[pi].list) ? spec.pages[pi].list : [];
+      for (let i = 0; i < list.length && count < spec.cap; i++) {
         const it = list[i];
         const slug = String((it && it.slug) || '').trim();
         if (!slug || seen[slug]) continue;
         seen[slug] = true;
+        count++;
         const title = f4kTitle(it, slug);
         const poster = f4kPoster(it, ori);
         const isSeries = String(it.mediaType || '').toLowerCase() === 'tv' || Number(it.epCount || 0) > 1 || Number(it.epTotal || 0) > 1;
-        out += '#EXTINF:-1 tvg-id="film4k-' + slug + '" tvg-logo="' + poster + '" group-title="' + label + '"';
+        out += '#EXTINF:-1 tvg-id="film4k-' + slug + '" tvg-logo="' + poster + '" group-title="' + spec.label + '"';
         if (isSeries) out += ' episodes-url="https://' + host + '/getlink/extra-episodes.php?provider=film4k&slug=' + slug + '"';
         out += ',' + title + '\n';
         out += 'https://' + host + '/getlink/extra-play.m3u8?provider=film4k&slug=' + slug + '&ep=first\n';
       }
     }
     return out;
-  }));
+  });
 
   let m3u = '#EXTM3U\n';
   m3u += '#EXTINF:-1 tvg-id="info-telegram" tvg-logo="https://' + host + '/info/card.png?kind=telegram" group-title="🌈 LUXUBU TV",Telegram @chiaseungdung\nhttps://' + host + '/info/logo.jpg\n';
   m3u += '#EXTINF:-1 tvg-id="info-randomqr" tvg-logo="https://' + host + '/info/card.png?kind=randomqr" group-title="🌈 LUXUBU TV",QUÉT QR ỦNG HỘ\nhttps://' + host + '/info/logo.jpg\n';
   m3u += groupChunks.join('');
-  sendFilm4kStatsPing(sourceUrl, m3u.length);
+  sendSourceStatsPing(sourceUrl, m3u.length, 'film4k');
   return parseM3U(m3u);
 }
 
@@ -667,7 +2020,7 @@ export async function fetchFilm4kWatch(slug, forceFresh) {
   if (res.status < 200 || res.status >= 300) throw new Error('Film4k watch HTTP ' + res.status);
   const data = JSON.parse(res.text);
   const movie = data.movie || {};
-  const title = f4kTitle(movie, slug);
+  const title = cleanMovieTitle(f4kTitle(movie, slug));
   const poster = f4kPoster(movie, film4kOrigin);
   const links = {};
   const episodes = [];
@@ -699,7 +2052,7 @@ export async function fetchFilm4kWatch(slug, forceFresh) {
         const lbl = pickLocalized(srcs[j].label);
         episodes.push({
           id: epId,
-          name: (s > 1 ? 'Phần ' + s + ' · ' : '') + 'Tập ' + n + (added > 1 && lbl ? ' (' + lbl + ')' : ''),
+          name: (s > 1 ? 'Phần ' + s + ' · ' : '') + 'Tập ' + n,
           server: lbl || ('Server ' + added),
           url: 'https://' + activeHost + '/getlink/extra-play.m3u8?provider=film4k&slug=' + slug + '&ep=' + epId,
         });
@@ -726,20 +2079,48 @@ export async function fetchFilm4kWatch(slug, forceFresh) {
       });
     }
   }
-  const entry = { title, poster, episodes, links, firstUrl, at: Date.now() };
+  const entry = { title: title, poster: poster, episodes: episodes, links: links, firstUrl: firstUrl, at: Date.now() };
   f4kWatchCache[key] = entry;
   return entry;
 }
 
-export async function fetchPlaylistForSource(source) {
+export async function fetchPlaylistForSource(source, opts) {
+  opts = opts || {};
+  const isR2Snapshot = typeof source.url === 'string' && source.url.toLowerCase().indexOf('/getlink/film4k-playlist.php') >= 0;
+  if (isR2Snapshot) {
+    const cached = !opts.forceFresh ? await readFilm4kSwrCache() : null;
+    const nowMs = Date.now();
+    const revMatches = !sourcesCatalogRev || (cached && cached.rev === sourcesCatalogRev);
+    if (cached && cached.text && (nowMs - cached.at) < FILM4K_SWR_MAX_AGE_MS && revMatches) {
+      sendSourceStatsPing(source.url, cached.text.length, 'film4k');
+      if ((nowMs - cached.at) >= FILM4K_SWR_FRESH_MS) {
+        fetchBackendText(source.url, true).then(function (freshText) {
+          writeFilm4kSwrCache(freshText, sourcesCatalogRev);
+        }).catch(function () {});
+      }
+      return parseM3U(cached.text);
+    }
+    const text = await fetchBackendText(source.url, true);
+    writeFilm4kSwrCache(text, sourcesCatalogRev).catch(function () {});
+    sendSourceStatsPing(source.url, text.length, 'film4k');
+    return parseM3U(text);
+  }
   if (source.isFilm4k) {
     try { return await fetchFilm4kPlaylist(source.url); } catch (e) {}
   }
   const text = await fetchBackendText(source.url, true);
+  if (source.isHh3d) sendSourceStatsPing(source.url, 4096, 'hh3d');
+  else if (source.isNguonc) sendSourceStatsPing(source.url, 4096, 'nguonc');
   return parseM3U(text);
 }
 
 export async function fetchEpisodes(episodesUrl) {
+  if (isHh3dWatchUrl(episodesUrl)) {
+    return await fetchHh3dEpisodes(episodesUrl);
+  }
+  if (isNguoncWatchUrl(episodesUrl)) {
+    return await fetchNguoncEpisodes(episodesUrl);
+  }
   let text = '';
   if (typeof episodesUrl === 'string' && episodesUrl.toLowerCase().indexOf('data:') === 0) {
     const comma = episodesUrl.indexOf(',');
@@ -772,23 +2153,29 @@ export async function fetchEpisodes(episodesUrl) {
         for (let j = 0; j < ep.server_data.length; j++) {
           const it = ep.server_data[j];
           const url = it.link_m3u8 || it.url || '';
-          if (url) episodes.push({ id: 'ep-' + i + '-' + j, name: it.name || ('Tập ' + (j + 1)), server: ep.server_name || 'Server', url });
+          if (url) episodes.push({ id: 'ep-' + i + '-' + j, name: it.name || ('Tập ' + (j + 1)), server: ep.server_name || 'Server', url: url });
         }
       }
     }
   }
-  return { title: obj.title || obj.name || 'Danh sách tập', poster: obj.poster || '', episodes, firstUrl: obj.first || (episodes[0] ? episodes[0].url : '') };
+  return {
+    title: cleanMovieTitle(obj.title || obj.name || 'Danh sách tập'),
+    poster: obj.poster || '',
+    episodes: episodes,
+    firstUrl: obj.first || (episodes[0] ? episodes[0].url : ''),
+  };
 }
 
-// MARK: - Android-Parity Search across ALL 7 Cinemas + YouTube (Highlight, Phim AI, Karaoke)
+// MARK: - Android v1.0.15 Parity Search across ALL 8 Cinemas + YouTube + HH 3D
 export const CINEMA_PROVIDERS = [
   { key: 'kk', label: 'Rạp 1 (KKPhim)' },
   { key: 'mam', label: 'Rạp 2 (Mầm Phim)' },
   { key: 'vs', label: 'Rạp 3 (VSMOV)' },
   { key: 'hihi', label: 'Rạp 4 (HiHiPhim)' },
-  { key: 'np', label: 'Rạp 5 (Nguồn Phim)' },
+  { key: 'np', label: 'Rạp 5' },
   { key: 'cobe', label: 'Rạp 6 (Cô Bé Phim)' },
   { key: 'film4k', label: 'Rạp 7 (Film4k)' },
+  { key: 'nguonc', label: 'Rạp 8' },
 ];
 
 export function cinemaShortLabel(provider) {
@@ -800,6 +2187,8 @@ export function cinemaShortLabel(provider) {
     np: 'Rạp 5',
     cobe: 'Rạp 6',
     film4k: 'Rạp 7',
+    nguonc: 'Rạp 8',
+    hh3d: 'Hoạt Hình 3D',
   };
   return map[provider] || 'Rạp phim';
 }
@@ -823,26 +2212,28 @@ function absHttpUrl(raw, base) {
   return base.replace(/\/+$/, '') + (s[0] === '/' ? s : '/' + s);
 }
 
-function makeSearchChannel(provider, slug, title, poster, lang, year, idx) {
+function makeSearchChannel(provider, slug, title, poster, lang, year, idx, extra) {
   const badge = cinemaShortLabel(provider);
   const metaParts = [badge];
   if (year) metaParts.push(String(year));
-  if (lang) metaParts.push(String(lang));
-  return {
+  if (lang) metaParts.push(sanitizeSubtitle(String(lang)));
+  const cleanMeta = metaParts.filter(Boolean).join(' · ');
+  return Object.assign({
     id: 'srch-' + provider + '-' + idx + '-' + slug,
-    name: String(title || slug).trim(),
+    name: cleanMovieTitle(String(title || slug).trim()),
     logo: poster || '',
-    group: metaParts.join(' · '),
+    group: cleanMeta,
     searchProvider: provider,
     searchSlug: String(slug || ''),
-    searchBadge: metaParts.join(' · '),
+    searchBadge: cleanMeta,
     episodesUrl: '',
     url: '',
     referer: '',
     origin: '',
     userAgent: '',
     isInfoCard: false,
-  };
+    isNguonc: provider === 'nguonc',
+  }, extra || {});
 }
 
 async function searchSingleCinema(provider, q, page) {
@@ -850,6 +2241,36 @@ async function searchSingleCinema(provider, q, page) {
   const encQ = encodeURIComponent(q);
   const rows = [];
   let more = false;
+
+  if (provider === 'nguonc') {
+    if (p > 1) return { rows: [], more: false };
+    const origin = nguoncOrigin || DEFAULT_NGUONC_ORIGIN;
+    let d = null;
+    try {
+      const r = await httpRequest('GET', origin + '/api/films/search?keyword=' + encQ, { timeout: 10000 });
+      if (r.status === 200 && r.text) d = JSON.parse(r.text);
+    } catch (e) {}
+    if (!d) {
+      d = await fetchGatewayJson(function (host) {
+        return buildNguoncFallbackUrl(host, 'search', q);
+      });
+    }
+    const list = Array.isArray(d && d.items) ? d.items : [];
+    const seen = {};
+    for (let i = 0; i < list.length; i++) {
+      const it = list[i] || {};
+      const slug = String(it.slug || '').trim().toLowerCase();
+      if (!slug || seen[slug]) continue;
+      seen[slug] = true;
+      const poster = String(it.thumb_url || it.poster_url || it.poster || '').trim();
+      const langParts = [];
+      if (it.current_episode) langParts.push(String(it.current_episode));
+      if (it.language) langParts.push(String(it.language));
+      const watchUrl = 'https://nguonc.luxubu.local/watch?menu=search&slug=' + encodeURIComponent(slug);
+      rows.push(makeSearchChannel('nguonc', slug, it.name || it.title || slug, poster, langParts.join(' · '), '', i, { url: watchUrl }));
+    }
+    return { rows: rows, more: false };
+  }
 
   if (provider === 'kk') {
     const r = await httpRequest('GET', 'https://phimapi.com/v1/api/tim-kiem?keyword=' + encQ + '&page=' + p + '&limit=24', { timeout: 12000 });
@@ -869,7 +2290,7 @@ async function searchSingleCinema(provider, q, page) {
     }
     const pag = data.params && data.params.pagination;
     more = !!(pag && p < Number(pag.totalPages || p));
-    return { rows, more };
+    return { rows: rows, more: more };
   }
 
   if (provider === 'mam') {
@@ -891,7 +2312,7 @@ async function searchSingleCinema(provider, q, page) {
       rows.push(makeSearchChannel('mam', slug, it.title || it.name || slug, absHttpUrl(poster, 'https://api.mamphim.site'), it.lang || '', it.year || '', i));
     }
     more = Boolean(res.has_more) || p < Number(res.totalPages || res.total_pages || p);
-    return { rows, more };
+    return { rows: rows, more: more };
   }
 
   if (provider === 'vs') {
@@ -910,7 +2331,7 @@ async function searchSingleCinema(provider, q, page) {
     }
     const pag = d && d.pagination;
     more = !!(pag && p < Number(pag.totalPages || p));
-    return { rows, more };
+    return { rows: rows, more: more };
   }
 
   if (provider === 'film4k') {
@@ -930,12 +2351,11 @@ async function searchSingleCinema(provider, q, page) {
           if (it.viSubs) langParts.push('Vietsub');
           rows.push(makeSearchChannel('film4k', slug, f4kTitle(it, slug), f4kPoster(it, film4kOrigin), langParts.join(' · '), it.year || '', i));
         }
-        return { rows, more: Boolean(d && d.more) };
+        return { rows: rows, more: Boolean(d && d.more) };
       }
     } catch (e) {}
   }
 
-  // hihi, np, cobe (and film4k fallback) via authenticated backend /getlink/extra-search.php
   const text = await fetchBackendText('https://' + activeHost + '/getlink/extra-search.php?provider=' + encodeURIComponent(provider) + '&q=' + encQ + '&page=' + p, false);
   const d = JSON.parse(text);
   const list = Array.isArray(d && d.items) ? d.items : [];
@@ -947,16 +2367,21 @@ async function searchSingleCinema(provider, q, page) {
     seen[slug] = true;
     rows.push(makeSearchChannel(provider, slug, pickLocalized(it.name) || pickLocalized(it.title) || slug, pickLocalized(it.poster) || '', pickLocalized(it.lang) || '', pickLocalized(it.year) || '', i));
   }
-  return { rows, more: Boolean(d && d.more) };
+  return { rows: rows, more: Boolean(d && d.more) };
 }
 
 export async function searchAllCinemas(query, scope, page, fallbackLocalChannels) {
   const q = String(query || '').trim();
   if (!q) return { items: [], more: false, errors: [] };
   const p = Math.max(1, Number(page) || 1);
-  const allTargets = ['film4k', 'kk', 'mam', 'vs', 'hihi', 'np', 'cobe'];
+  const allTargets = ['film4k', 'kk', 'mam', 'vs', 'hihi', 'np', 'cobe', 'nguonc'];
   const allowedKeys = Object.keys(authorizedMovieProviders);
-  const rawTargets = (!scope || scope === 'all') ? allTargets : [scope];
+  let rawTargets;
+  if (Array.isArray(scope)) rawTargets = scope.slice();
+  else if (!scope || scope === 'all') rawTargets = allTargets;
+  else if (scope === 'rap1_6') rawTargets = ['kk', 'mam', 'vs', 'hihi', 'np', 'cobe'];
+  else rawTargets = [scope];
+
   const targets = allowedKeys.length
     ? rawTargets.filter(function (prov) { return !!authorizedMovieProviders[prov]; })
     : rawTargets;
@@ -964,9 +2389,8 @@ export async function searchAllCinemas(query, scope, page, fallbackLocalChannels
 
   const settled = await Promise.all(targets.map(function (prov) {
     return searchSingleCinema(prov, q, p)
-      .then(function (res) { return { prov, ok: true, rows: res.rows || [], more: !!res.more }; })
+      .then(function (res) { return { prov: prov, ok: true, rows: res.rows || [], more: !!res.more }; })
       .catch(function (err) {
-        // On webOS file:// origin, api.mamphim.site lacks CORS headers -> graceful fallback to local Rạp 2 catalog matches
         if (prov === 'mam' && Array.isArray(fallbackLocalChannels) && fallbackLocalChannels.length && p === 1) {
           const nq = normalizeVi(q);
           const localHits = fallbackLocalChannels.filter(function (c) {
@@ -974,9 +2398,9 @@ export async function searchAllCinemas(query, scope, page, fallbackLocalChannels
           }).slice(0, 24).map(function (c) {
             return Object.assign({}, c, { searchBadge: 'Rạp 2' });
           });
-          if (localHits.length) return { prov, ok: true, rows: localHits, more: false };
+          if (localHits.length) return { prov: prov, ok: true, rows: localHits, more: false };
         }
-        return { prov, ok: false, rows: [], more: false, err: (err && err.message) || 'error' };
+        return { prov: prov, ok: false, rows: [], more: false, err: (err && err.message) || 'error' };
       });
   }));
 
@@ -994,7 +2418,7 @@ export async function searchAllCinemas(query, scope, page, fallbackLocalChannels
       if (r < settled[i].rows.length) items.push(settled[i].rows[r]);
     }
   }
-  return { items, more, errors };
+  return { items: items, more: more, errors: errors };
 }
 
 export async function prepareSearchedMovie(ch) {
@@ -1004,6 +2428,10 @@ export async function prepareSearchedMovie(ch) {
   const allowedKeys = Object.keys(authorizedMovieProviders);
   if (allowedKeys.length && !authorizedMovieProviders[prov]) {
     throw new Error('Nguồn phim này đang ẩn hoặc yêu cầu mã kích hoạt cao hơn.');
+  }
+
+  if (prov === 'nguonc') {
+    return await fetchNguoncEpisodes('https://nguonc.luxubu.local/watch?slug=' + encodeURIComponent(slug));
   }
 
   if (prov === 'film4k') {
@@ -1024,17 +2452,12 @@ export async function prepareSearchedMovie(ch) {
         const u = String(it.link_m3u8 || '').trim();
         if (!/^https?:\/\//i.test(u)) continue;
         const epName = String(it.name || ('Tập ' + (j + 1)));
-        eps.push({
-          id: 'kk-' + i + '-' + j,
-          name: groups.length > 1 ? (epName + ' · ' + srv) : epName,
-          server: srv,
-          url: u,
-        });
+        eps.push({ id: 'kk-' + i + '-' + j, name: epName, server: srv, url: u });
       }
     }
     if (!eps.length) throw new Error('Phim chưa có link phát trên Rạp 1.');
     return {
-      title: (d && d.movie && d.movie.name) || ch.name,
+      title: cleanMovieTitle((d && d.movie && d.movie.name) || ch.name),
       poster: (d && d.movie && (d.movie.poster_url || d.movie.thumb_url)) || ch.logo,
       episodes: eps,
       firstUrl: eps[0].url,
@@ -1074,7 +2497,7 @@ export async function prepareSearchedMovie(ch) {
           const isSingle = obj.isSingleMovie === true && !obj.nextEpisode;
           eps.push({
             id: 'mam-' + ver + '-' + curS + '-' + curN,
-            name: isSingle ? ('Full · ' + verLabels[ver]) : ((curS > 1 ? 'P' + curS + ' · ' : '') + 'Tập ' + curN + ' · ' + verLabels[ver]),
+            name: isSingle ? 'Full' : ((curS > 1 ? 'Phần ' + curS + ' · ' : '') + 'Tập ' + curN),
             server: verLabels[ver],
             url: link,
           });
@@ -1087,7 +2510,7 @@ export async function prepareSearchedMovie(ch) {
       if (eps.length >= 2) break;
     }
     if (!eps.length) throw new Error('Phim chưa có link M3U8 trên Rạp 2.');
-    return { title: ch.name, poster: ch.logo, episodes: eps, firstUrl: eps[0].url };
+    return { title: cleanMovieTitle(ch.name), poster: ch.logo, episodes: eps, firstUrl: eps[0].url };
   }
 
   if (prov === 'vs') {
@@ -1097,31 +2520,30 @@ export async function prepareSearchedMovie(ch) {
     const arr = Array.isArray(obj && obj.episodes) ? obj.episodes : [];
     for (let i = 0; i < arr.length; i++) {
       if (arr[i] && arr[i].url) {
-        eps.push({ id: 'vs-' + i, name: arr[i].name || ('Tập ' + (i + 1)), server: arr[i].server || 'VSMOV', url: arr[i].url });
+        eps.push({ id: 'vs-' + i, name: arr[i].name || ('Tập ' + (i + 1)), server: arr[i].server || 'Server 1', url: arr[i].url });
       }
     }
     if (!eps.length && obj && obj.first) {
-      eps.push({ id: 'vs-0', name: 'Full', server: 'VSMOV', url: obj.first });
+      eps.push({ id: 'vs-0', name: 'Full', server: 'Server 1', url: obj.first });
     }
     if (!eps.length) throw new Error('Phim chưa có link phát trên Rạp 3.');
-    return { title: obj.title || ch.name, poster: obj.poster || ch.logo, episodes: eps, firstUrl: obj.first || eps[0].url };
+    return { title: cleanMovieTitle(obj.title || ch.name), poster: obj.poster || ch.logo, episodes: eps, firstUrl: obj.first || eps[0].url };
   }
 
-  // hihi, np, cobe via /getlink/extra-movie.php (returns signed playback tickets)
   const text = await fetchBackendText('https://' + activeHost + '/getlink/extra-movie.php?provider=' + encodeURIComponent(prov) + '&slug=' + encodeURIComponent(slug), false);
   const obj = JSON.parse(text);
   const eps = [];
   const arr = Array.isArray(obj && obj.episodes) ? obj.episodes : [];
   for (let i = 0; i < arr.length; i++) {
     if (arr[i] && arr[i].url) {
-      eps.push({ id: prov + '-' + i, name: arr[i].name || ('Tập ' + (i + 1)), server: arr[i].server || cinemaShortLabel(prov), url: arr[i].url });
+      eps.push({ id: prov + '-' + i, name: arr[i].name || ('Tập ' + (i + 1)), server: arr[i].server || 'Server 1', url: arr[i].url });
     }
   }
   if (!eps.length && obj && obj.first) {
-    eps.push({ id: prov + '-0', name: 'Full', server: cinemaShortLabel(prov), url: obj.first });
+    eps.push({ id: prov + '-0', name: 'Full', server: 'Server 1', url: obj.first });
   }
   if (!eps.length) throw new Error('Phim chưa có tập phát trên ' + cinemaShortLabel(prov) + '.');
-  return { title: obj.title || ch.name, poster: obj.poster || ch.logo, episodes: eps, firstUrl: obj.first || eps[0].url };
+  return { title: cleanMovieTitle(obj.title || ch.name), poster: obj.poster || ch.logo, episodes: eps, firstUrl: obj.first || eps[0].url };
 }
 
 export async function searchYoutubeCatalog(source, query) {
@@ -1177,19 +2599,56 @@ export async function checkWebosUpdate() {
   return null;
 }
 
-// MARK: - Local Favorites, Recents & Resumes
-export function loadFavorites() {
-  try { return JSON.parse(safeGet(STORAGE.FAVORITES, '[]')) || []; } catch (e) { return []; }
+// MARK: - Scoped Local Favorites, Recents, Per-Episode & Per-Series Resumes
+export function getLibraryBucket(sourceOrChannel) {
+  if (!sourceOrChannel) return 'default';
+  if (typeof sourceOrChannel === 'string') return sourceOrChannel.toLowerCase() || 'default';
+  if (sourceOrChannel.bucket) return String(sourceOrChannel.bucket).toLowerCase();
+  if (sourceOrChannel.isHh3d || sourceOrChannel.movieProvider === 'hh3d') return 'hh3d';
+  if (sourceOrChannel.isNguonc || sourceOrChannel.movieProvider === 'nguonc' || sourceOrChannel.searchProvider === 'nguonc') return 'nguonc';
+  if (sourceOrChannel.isFilm4k || sourceOrChannel.movieProvider === 'film4k' || sourceOrChannel.searchProvider === 'film4k') return 'film4k';
+  if (sourceOrChannel.movieProvider) return String(sourceOrChannel.movieProvider).toLowerCase();
+  if (sourceOrChannel.searchProvider) return String(sourceOrChannel.searchProvider).toLowerCase();
+  const u = String(sourceOrChannel.url || sourceOrChannel.episodesUrl || '').toLowerCase();
+  if (isHh3dWatchUrl(u) || isHh3dEpUrl(u)) return 'hh3d';
+  if (isNguoncWatchUrl(u) || isNguoncEpUrl(u)) return 'nguonc';
+  if (u.indexOf('provider=film4k') >= 0 || u.indexOf('film4k') >= 0) return 'film4k';
+  if (u.indexOf('vsmov') >= 0) return 'vs';
+  if (u.indexOf('provider=hihi') >= 0) return 'hihi';
+  if (u.indexOf('provider=np') >= 0) return 'np';
+  if (u.indexOf('provider=cobe') >= 0) return 'cobe';
+  const sid = String(sourceOrChannel.sourceId || sourceOrChannel.id || '').toLowerCase();
+  if (sid.indexOf('hh3d') >= 0) return 'hh3d';
+  if (sid.indexOf('nguonc') >= 0) return 'nguonc';
+  if (sid.indexOf('film4k') >= 0) return 'film4k';
+  if (sid.indexOf('vsmov') >= 0) return 'vs';
+  if (sid.indexOf('kk') >= 0) return 'kk';
+  if (sid.indexOf('mam') >= 0) return 'mam';
+  if (sid.indexOf('hihi') >= 0) return 'hihi';
+  if (sid.indexOf('np') >= 0) return 'np';
+  if (sid.indexOf('cobe') >= 0) return 'cobe';
+  return sid || 'default';
 }
+
 function favKey(ch) {
   if (ch && ch.searchProvider && ch.searchSlug) return 'search:' + ch.searchProvider + ':' + ch.searchSlug;
   return (ch && (ch.episodesUrl || ch.url)) || '';
 }
+
+export function loadFavorites(bucketOrSource) {
+  let list = [];
+  try { list = JSON.parse(safeGet(STORAGE.FAVORITES, '[]')) || []; } catch (e) { list = []; }
+  if (!bucketOrSource) return list;
+  const want = getLibraryBucket(bucketOrSource);
+  return list.filter(function (x) { return getLibraryBucket(x) === want; });
+}
+
 export function isFavorite(ch) {
   const key = favKey(ch);
   return !!key && loadFavorites().some(function (x) { return favKey(x) === key; });
 }
-export function toggleFavorite(ch, sourceId) {
+
+export function toggleFavorite(ch, sourceOrId) {
   const list = loadFavorites();
   const key = favKey(ch);
   const idx = list.findIndex(function (x) { return favKey(x) === key; });
@@ -1198,20 +2657,127 @@ export function toggleFavorite(ch, sourceId) {
     safeSet(STORAGE.FAVORITES, JSON.stringify(list));
     return false;
   }
-  list.unshift({ id: ch.id, sourceId, name: ch.name, url: ch.url, logo: ch.logo, group: ch.group, episodesUrl: ch.episodesUrl || '', searchProvider: ch.searchProvider || '', searchSlug: ch.searchSlug || '', searchBadge: ch.searchBadge || '', referer: ch.referer || '', origin: ch.origin || '', userAgent: ch.userAgent || '', manifestType: ch.manifestType || '', licenseType: ch.licenseType || '', clearKeyHex: ch.clearKeyHex || '' });
-  safeSet(STORAGE.FAVORITES, JSON.stringify(list.slice(0, 150)));
+  const sourceId = typeof sourceOrId === 'string' ? sourceOrId : ((sourceOrId && sourceOrId.id) || '');
+  const bucket = getLibraryBucket(ch && (ch.searchProvider || ch.isHh3d || ch.isNguonc) ? ch : (sourceOrId || ch));
+  list.unshift({
+    id: ch.id,
+    sourceId: sourceId,
+    bucket: bucket,
+    name: ch.name,
+    url: ch.url,
+    logo: ch.logo,
+    group: ch.group,
+    episodesUrl: ch.episodesUrl || '',
+    searchProvider: ch.searchProvider || '',
+    searchSlug: ch.searchSlug || '',
+    searchBadge: ch.searchBadge || '',
+    isHh3d: !!ch.isHh3d,
+    isNguonc: !!ch.isNguonc,
+    siteId: ch.siteId || '',
+    siteName: ch.siteName || '',
+    referer: ch.referer || '',
+    origin: ch.origin || '',
+    userAgent: ch.userAgent || '',
+    manifestType: ch.manifestType || '',
+    licenseType: ch.licenseType || '',
+    clearKeyHex: ch.clearKeyHex || '',
+  });
+  safeSet(STORAGE.FAVORITES, JSON.stringify(list.slice(0, 250)));
   return true;
 }
 
-export function loadRecents() {
-  try { return JSON.parse(safeGet(STORAGE.RECENT, '[]')) || []; } catch (e) { return []; }
+export function loadRecents(bucketOrSource) {
+  let list = [];
+  try { list = JSON.parse(safeGet(STORAGE.RECENT, '[]')) || []; } catch (e) { list = []; }
+  if (!bucketOrSource) return list;
+  const want = getLibraryBucket(bucketOrSource);
+  return list.filter(function (x) { return getLibraryBucket(x) === want; });
 }
-export function recordRecent(ch, sourceId) {
+
+export function recordRecent(ch, sourceOrId) {
   if (!ch || ch.isInfoCard) return;
   const key = favKey(ch);
+  const sourceId = typeof sourceOrId === 'string' ? sourceOrId : ((sourceOrId && sourceOrId.id) || '');
+  const bucket = getLibraryBucket(ch && (ch.searchProvider || ch.isHh3d || ch.isNguonc) ? ch : (sourceOrId || ch));
   const list = loadRecents().filter(function (x) { return favKey(x) !== key; });
-  list.unshift({ id: ch.id, sourceId, name: ch.name, url: ch.url, logo: ch.logo, group: ch.group, episodesUrl: ch.episodesUrl || '', searchProvider: ch.searchProvider || '', searchSlug: ch.searchSlug || '', searchBadge: ch.searchBadge || '', referer: ch.referer || '', origin: ch.origin || '', userAgent: ch.userAgent || '', manifestType: ch.manifestType || '', licenseType: ch.licenseType || '', clearKeyHex: ch.clearKeyHex || '' });
-  safeSet(STORAGE.RECENT, JSON.stringify(list.slice(0, 80)));
+  list.unshift({
+    id: ch.id,
+    sourceId: sourceId,
+    bucket: bucket,
+    name: ch.name,
+    url: ch.url,
+    logo: ch.logo,
+    group: ch.group,
+    episodesUrl: ch.episodesUrl || '',
+    searchProvider: ch.searchProvider || '',
+    searchSlug: ch.searchSlug || '',
+    searchBadge: ch.searchBadge || '',
+    isHh3d: !!ch.isHh3d,
+    isNguonc: !!ch.isNguonc,
+    siteId: ch.siteId || '',
+    siteName: ch.siteName || '',
+    referer: ch.referer || '',
+    origin: ch.origin || '',
+    userAgent: ch.userAgent || '',
+    manifestType: ch.manifestType || '',
+    licenseType: ch.licenseType || '',
+    clearKeyHex: ch.clearKeyHex || '',
+  });
+  safeSet(STORAGE.RECENT, JSON.stringify(list.slice(0, 150)));
+}
+
+export function getSeriesKey(ch) {
+  if (!ch) return '';
+  if (ch.searchProvider && ch.searchSlug) return 's:' + ch.searchProvider + ':' + ch.searchSlug;
+  if (ch.episodesUrl) return 'e:' + sha256Hex(ch.episodesUrl).slice(0, 24);
+  if (ch.url && (isHh3dWatchUrl(ch.url) || isNguoncWatchUrl(ch.url))) {
+    return 'w:' + sha256Hex(ch.url).slice(0, 24);
+  }
+  const titleNorm = normalizeAsciiLower(cleanMovieTitle(ch.name || ''));
+  return titleNorm ? ('t:' + getLibraryBucket(ch) + ':' + sha256Hex(titleNorm).slice(0, 20)) : '';
+}
+
+export function loadSeriesResume(seriesKey) {
+  if (!seriesKey) return null;
+  try {
+    const map = JSON.parse(safeGet(STORAGE.SERIES_RESUMES, '{}')) || {};
+    return map[seriesKey] || null;
+  } catch (e) {
+    return null;
+  }
+}
+
+export function saveSeriesResume(seriesKey, info) {
+  if (!seriesKey || !info) return;
+  try {
+    const map = JSON.parse(safeGet(STORAGE.SERIES_RESUMES, '{}')) || {};
+    const prev = map[seriesKey] || {};
+    const watched = Array.isArray(prev.watchedUrls) ? prev.watchedUrls.slice() : [];
+    const epUrl = String(info.epUrl || prev.epUrl || '');
+    if (epUrl && watched.indexOf(epUrl) < 0) {
+      watched.push(epUrl);
+      if (watched.length > 400) watched.shift();
+    }
+    map[seriesKey] = {
+      epId: String(info.epId || prev.epId || ''),
+      epName: String(info.epName || prev.epName || ''),
+      epUrl: epUrl,
+      server: String(info.server || prev.server || ''),
+      pos: Number.isFinite(Number(info.pos)) ? Math.floor(Number(info.pos)) : (prev.pos || 0),
+      dur: Number.isFinite(Number(info.dur)) ? Math.floor(Number(info.dur)) : (prev.dur || 0),
+      watchedUrls: watched,
+      at: Date.now(),
+    };
+    const keys = Object.keys(map);
+    if (keys.length > 120) {
+      keys.sort(function (a, b) { return (map[b].at || 0) - (map[a].at || 0); });
+      const keep = {};
+      for (let i = 0; i < 120; i++) keep[keys[i]] = map[keys[i]];
+      safeSet(STORAGE.SERIES_RESUMES, JSON.stringify(keep));
+      return;
+    }
+    safeSet(STORAGE.SERIES_RESUMES, JSON.stringify(map));
+  } catch (e) {}
 }
 
 export function loadResume(url) {
@@ -1221,6 +2787,7 @@ export function loadResume(url) {
     return rec && Number.isFinite(rec.pos) ? rec.pos : 0;
   } catch (e) { return 0; }
 }
+
 export function saveResume(url, pos, dur) {
   if (!url || !Number.isFinite(pos) || !Number.isFinite(dur) || dur < 60 || pos < 10) return;
   try {

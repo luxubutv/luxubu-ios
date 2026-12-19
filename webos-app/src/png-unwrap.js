@@ -1,7 +1,15 @@
 // Pure JS port of LuXuBu TV PngUnwrapper (Android BackendFailover.unwrapPngMedia / Windows PngUnwrapper.cs).
-// Strips disguised PNG headers (including 67-byte 1x1 PNG stubs) directly in ArrayBuffer on Samsung Tizen TVs.
+// Strips disguised PNG headers (67-byte 1x1 PNG stubs), APNG `raWa` chunks (unbounded size),
+// and clamps trailing 16-byte CRC+IEND trailers on mid-segment HTTP Range responses.
 
 const PNG_SIG = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+const PNG_IEND_BYTES = [0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82];
+const CONTENT_RANGE_RE = /^bytes\s+(\d+)-(\d+)\/(\d+)$/i;
+
+export function isApngUrl(url) {
+  const s = String(url || '').toLowerCase();
+  return s.indexOf('/apng/') >= 0 || /\.apng(?:$|\?|#)/i.test(s);
+}
 
 function isFmp4BoxHeader(buf, pos, len) {
   if (pos + 8 > len) return false;
@@ -11,22 +19,41 @@ function isFmp4BoxHeader(buf, pos, len) {
   return tag === 'ftyp' || tag === 'styp' || tag === 'moof' || tag === 'moov' || tag === 'sidx' || tag === 'mdat' || tag === 'free' || tag === 'emsg';
 }
 
-function findPngEnd(buf, len) {
+function hasTrailingPngIend(buf, len) {
+  if (len < 16) return false;
+  const start = len - 12;
+  for (let i = 0; i < 12; i++) {
+    if (buf[start + i] !== PNG_IEND_BYTES[i]) return false;
+  }
+  return true;
+}
+
+// Walks PNG chunks from byte 8.
+// Returns:
+//  - { kind: 'rawa', dataStart, chunkLen } for Film4k APNG custom `raWa` chunk (NO 131072B limit!)
+//  - { kind: 'iend', end } when standard PNG IEND is found
+//  - { kind: 'none' } otherwise
+function scanPngChunks(buf, len) {
   let pos = 8;
-  while (pos + 12 <= len) {
+  while (pos + 8 <= len) {
     const chunkLen = ((buf[pos] << 24) | (buf[pos + 1] << 16) | (buf[pos + 2] << 8) | buf[pos + 3]) >>> 0;
-    if (chunkLen > 131072) return -1;
     for (let i = 4; i < 8; i++) {
       const c = buf[pos + i];
-      if (!((c >= 65 && c <= 90) || (c >= 97 && c <= 122))) return -1;
+      if (!((c >= 65 && c <= 90) || (c >= 97 && c <= 122))) return { kind: 'none' };
     }
+    // Film4k APNG `raWa` chunk carries raw fMP4/TS media payload directly inside PNG,
+    // followed by a 16-byte CRC (4B) + IEND (12B) trailer.
+    if (buf[pos + 4] === 0x72 && buf[pos + 5] === 0x61 && buf[pos + 6] === 0x57 && buf[pos + 7] === 0x61) {
+      return { kind: 'rawa', dataStart: pos + 8, chunkLen: chunkLen };
+    }
+    if (chunkLen > 131072) return { kind: 'none' };
     const next = pos + 12 + chunkLen;
-    if (next > len) return -1;
+    if (next > len) return { kind: 'none' };
     const isIend = buf[pos + 4] === 0x49 && buf[pos + 5] === 0x45 && buf[pos + 6] === 0x4e && buf[pos + 7] === 0x44;
     pos = next;
-    if (isIend) return pos;
+    if (isIend) return { kind: 'iend', end: pos };
   }
-  return -1;
+  return { kind: 'none' };
 }
 
 function matchesMediaStart(buf, pos, len) {
@@ -84,20 +111,76 @@ function findMediaPayloadOffset(buf, offset, len) {
   return -1;
 }
 
-export function unwrapPngArrayBuffer(arrayBuffer) {
+export function clampApngMidRange(arrayBuffer, opts) {
+  if (!arrayBuffer || arrayBuffer.byteLength <= 0) {
+    return { buffer: arrayBuffer, unwrapped: false, emptyStub: false, rangeClamped: false };
+  }
+  opts = opts || {};
+  const buf = new Uint8Array(arrayBuffer);
+  const len = buf.length;
+  const apngHint = !!(opts.isApng || isApngUrl(opts.url));
+  const trailingIend = hasTrailingPngIend(buf, len);
+  const crMatch = opts.contentRange ? CONTENT_RANGE_RE.exec(String(opts.contentRange).trim()) : null;
+
+  if (crMatch) {
+    const rangeStart = Number(crMatch[1]);
+    const rangeEnd = Number(crMatch[2]);
+    const totalSize = Number(crMatch[3]);
+    if (rangeStart > 0 && totalSize > 16 && (apngHint || trailingIend)) {
+      const mediaEndExclusive = totalSize - 16;
+      if (rangeStart >= mediaEndExclusive) {
+        return { buffer: new ArrayBuffer(0), unwrapped: true, emptyStub: false, rangeClamped: true };
+      }
+      if (rangeEnd + 1 > mediaEndExclusive) {
+        const keep = Math.max(0, Math.min(len, mediaEndExclusive - rangeStart));
+        return { buffer: arrayBuffer.slice(0, keep), unwrapped: true, emptyStub: false, rangeClamped: true };
+      }
+    }
+  }
+
+  if (trailingIend && (apngHint || opts.isMidRange) && len >= 16) {
+    return { buffer: arrayBuffer.slice(0, len - 16), unwrapped: true, emptyStub: false, rangeClamped: true };
+  }
+
+  return { buffer: arrayBuffer, unwrapped: false, emptyStub: false, rangeClamped: false };
+}
+
+export function unwrapPngArrayBuffer(arrayBuffer, opts) {
   if (!arrayBuffer || arrayBuffer.byteLength < 8) {
     return { buffer: arrayBuffer, unwrapped: false, emptyStub: false };
   }
   const buf = new Uint8Array(arrayBuffer);
+  let hasPngSig = true;
   for (let i = 0; i < 8; i++) {
     if (buf[i] !== PNG_SIG[i]) {
-      return { buffer: arrayBuffer, unwrapped: false, emptyStub: false };
+      hasPngSig = false;
+      break;
     }
   }
-  const iendEnd = findPngEnd(buf, buf.length);
-  if (iendEnd < 0) {
+  if (!hasPngSig) {
+    if (opts && (opts.isApng || opts.isMidRange || opts.contentRange || isApngUrl(opts.url))) {
+      return clampApngMidRange(arrayBuffer, opts);
+    }
     return { buffer: arrayBuffer, unwrapped: false, emptyStub: false };
   }
+
+  const scan = scanPngChunks(buf, buf.length);
+  if (scan.kind === 'rawa') {
+    if (scan.chunkLen <= 0 || scan.dataStart >= buf.length) {
+      return { buffer: new ArrayBuffer(0), unwrapped: true, emptyStub: true, isRaWa: true };
+    }
+    const endPos = Math.min(buf.length, scan.dataStart + scan.chunkLen);
+    return {
+      buffer: arrayBuffer.slice(scan.dataStart, endPos),
+      unwrapped: true,
+      emptyStub: false,
+      isRaWa: true,
+    };
+  }
+  if (scan.kind !== 'iend') {
+    return { buffer: arrayBuffer, unwrapped: false, emptyStub: false };
+  }
+  const iendEnd = scan.end;
   if (iendEnd < buf.length) {
     const mediaOffset = findMediaPayloadOffset(buf, iendEnd, buf.length);
     if (mediaOffset > 0) {
