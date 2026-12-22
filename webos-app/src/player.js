@@ -1,19 +1,21 @@
-// Quad-Engine Player for LG webOS Smart TVs (webOS 3.0 - webOS 25, v1.0.1 / Build 2):
+// Quad-Engine Player for LG webOS Smart TVs (webOS 3.0 - webOS 25, v1.0.3 / Build 4):
+//  - Unified State Machine: idle -> resolving -> loading -> playing <-> buffering -> error
 //  - Engine 1: YouTube HTTPS Embed Wrapper (https://tvluxubu.pages.dev/yt-player.html?v=<id>) with postMessage Remote Control
-//  - Engine 2: hls.js + UnifiedWebOSLoader (APNG raWa + fake-PNG 67B unwrap + mid-range 16B clamp,
-//              async parallel seg#0 health pre-probe + dead #EXT-X-MAP audio removal, MPEG-DASH ClearKey,
-//              silent 2-stage video frame-freeze watchdog, rolling 5m stub-ratio tracker, ABR autoLevelCapping fix)
-//  - Engine 3: Embed3D / Cinema 8 Fullscreen Iframe Embed (when direct .m3u8 unavailable, black curtain until ready)
-//  - Engine 4: LG webOS Native HTML5 <video> Hardware Pipeline (Starfish/uMediaServer — bypasses XHR CORS for Live TV/Sports + hardware 4K decode)
+//  - Engine 2: hls.js + UnifiedWebOSLoader (APNG raWa + fake-PNG 67B unwrap, T-table DASH ClearKey + accurate ABR timing,
+//              async parallel seg#0 health pre-probe + dead #EXT-X-MAP audio removal, silent freeze watchdog, subtitle dedup)
+//  - Engine 3: Embed3D / Cinema 8 Direct-HLS Cross-Fallback + Fullscreen Iframe Embed with blocked-host watchdog
+//  - Engine 4: LG webOS Native HTML5 <video> Hardware Pipeline (Starfish/uMediaServer — bypasses XHR CORS + hardware 4K decode)
 
 import { isApngUrl, unwrapPngArrayBuffer } from './png-unwrap.js';
 import {
   buildDashMasterHls,
   buildDashMediaHls,
   clearPinnedMpdUrl,
+  computeMpdCacheTtlMs,
   decryptInitArrayBuffer,
   decryptMediaArrayBuffer,
   getCachedMpd,
+  getOrCoalesceMpd,
   getPinnedMpdUrl,
   getTrackCrypto,
   parseClearKeyMap,
@@ -27,6 +29,7 @@ import {
   fetchFilm4kWatch,
   forceRefreshToken,
   getActiveHost,
+  getCachedResolvedStream,
   getEnginePref,
   httpRequest,
   isBackendHost,
@@ -34,14 +37,122 @@ import {
   isHh3dWatchUrl,
   isNguoncEpUrl,
   isNguoncWatchUrl,
+  isTizenBlockedEmbedHost,
   loadResume,
+  resolveDirectHlsFallbackForEmbed,
   resolveHh3dEmbed,
   resolveNguoncEmbed,
   sanitizeSubtitle,
   saveResume,
+  setCachedResolvedStream,
   tryExtractDirectM3u8FromEmbed,
 } from './backend.js';
 import { getLgDeviceInfo } from './webos-bridge.js';
+
+export const PLAYER_STATES = {
+  IDLE: 'idle',
+  RESOLVING: 'resolving',
+  LOADING: 'loading',
+  PLAYING: 'playing',
+  BUFFERING: 'buffering',
+  ERROR: 'error',
+};
+
+const SUB_PREF_KEY = 'lxb_webos_sub_pref';
+const EMBED_BLOCKED_TIMEOUT_MS = 6500;
+const LOAD_WATCHDOG_MS = 16000;
+
+export function getSavedSubtitlePref() {
+  try {
+    const v = localStorage.getItem(SUB_PREF_KEY);
+    return v ? String(v) : 'vi';
+  } catch (e) {
+    return 'vi';
+  }
+}
+
+export function saveSubtitlePref(pref) {
+  try {
+    localStorage.setItem(SUB_PREF_KEY, String(pref || 'vi'));
+  } catch (e) {}
+}
+
+export function normalizeSubtitleLangKey(lang, label) {
+  const l = String(lang || '').trim().toLowerCase();
+  const n = String(label || '').trim().toLowerCase();
+  if (/^vi|vie|vn/.test(l) || /phụ đề vn|tiếng việt|vietnamese/.test(n)) return 'vi';
+  if (/^en|eng/.test(l) || /english|tiếng anh/.test(n)) return 'en';
+  if (/^zh|zho|chi|cmn/.test(l) || /trung|chinese/.test(n)) return 'zh';
+  if (/^ko|kor/.test(l) || /hàn|korean/.test(n)) return 'ko';
+  if (/^ja|jpn/.test(l) || /nhật|japanese/.test(n)) return 'ja';
+  if (l) return l.split('-')[0];
+  return n || 'other';
+}
+
+export function buildDeduplicatedSubtitleList(hlsTracks, activeIdx, extTracks) {
+  const out = [];
+  const seenUri = {};
+  const labelCounts = {};
+  const list = Array.isArray(hlsTracks) ? hlsTracks : [];
+  for (let i = 0; i < list.length; i++) {
+    const t = list[i];
+    if (!t) continue;
+    const uri = String(t.url || (Array.isArray(t.attrs) ? '' : (t.attrs && t.attrs.URI)) || '').trim();
+    const baseLabel = cleanSubtitleName(t.name || t.lang || ('Phụ đề #' + (i + 1)));
+    const langKey = normalizeSubtitleLangKey(t.lang, baseLabel);
+    if (uri && seenUri[uri]) continue;
+    if (uri) seenUri[uri] = true;
+    labelCounts[baseLabel] = (labelCounts[baseLabel] || 0) + 1;
+    const label = labelCounts[baseLabel] > 1 ? (baseLabel + ' #' + labelCounts[baseLabel]) : baseLabel;
+    out.push({
+      index: i,
+      label: label,
+      lang: t.lang || langKey,
+      langKey: langKey,
+      active: i === activeIdx,
+      source: 'hls',
+    });
+  }
+  const exts = Array.isArray(extTracks) ? extTracks : [];
+  for (let i = 0; i < exts.length; i++) {
+    const et = exts[i];
+    if (!et) continue;
+    const baseLabel = cleanSubtitleName(et.label || et.language || ('Phụ đề ngoài #' + (i + 1)));
+    const langKey = normalizeSubtitleLangKey(et.language, baseLabel);
+    labelCounts[baseLabel] = (labelCounts[baseLabel] || 0) + 1;
+    const label = labelCounts[baseLabel] > 1 ? (baseLabel + ' #' + labelCounts[baseLabel]) : baseLabel;
+    out.push({
+      index: 'ext:' + i,
+      label: label,
+      lang: et.language || langKey,
+      langKey: langKey,
+      active: activeIdx < 0 && !!et.showing,
+      source: 'ext',
+    });
+  }
+  return out;
+}
+
+export function pickPreferredSubtitleIndex(tracks, pref) {
+  if (!Array.isArray(tracks) || !tracks.length) return -1;
+  if (pref === 'off') return -1;
+  const target = pref || 'vi';
+  for (let i = 0; i < tracks.length; i++) {
+    const t = tracks[i];
+    if (!t) continue;
+    const key = t.langKey || normalizeSubtitleLangKey(t.lang, t.name || t.label);
+    if (key === target) return i;
+  }
+  if (target !== 'vi') {
+    for (let i = 0; i < tracks.length; i++) {
+      const t = tracks[i];
+      if (!t) continue;
+      const key = t.langKey || normalizeSubtitleLangKey(t.lang, t.name || t.label);
+      if (key === 'vi') return i;
+    }
+  }
+  return -1;
+}
 
 const YT_PLAYER_ORIGIN = 'https://tvluxubu.pages.dev';
 const DASH_VIRTUAL_HOST = 'https://lxb-dash.invalid';
@@ -414,38 +525,43 @@ function parseDashVirtualUrl(urlStr) {
 
 async function fetchAndParseMpd(originalUrl, allowCache) {
   if (allowCache) {
-    const cached = getCachedMpd(originalUrl, 1100);
+    const cached = getCachedMpd(originalUrl);
     if (cached) return cached;
   }
-  const target = allowCache ? getPinnedMpdUrl(originalUrl) : originalUrl;
-  try {
-    const r = await httpRequest('GET', target, { timeout: 14000 });
-    if (r.status >= 200 && r.status < 300) {
-      const parsed = parseMpdXml(r.text, r.url || target);
-      if (parsed) {
-        setCachedMpd(originalUrl, parsed);
-        return parsed;
+  const doFetch = async function () {
+    const target = allowCache ? getPinnedMpdUrl(originalUrl) : originalUrl;
+    try {
+      const r = await httpRequest('GET', target, { timeout: 14000 });
+      if (r.status >= 200 && r.status < 300) {
+        const parsed = parseMpdXml(r.text, r.url || target);
+        if (parsed) {
+          setCachedMpd(originalUrl, parsed, computeMpdCacheTtlMs(parsed));
+          return parsed;
+        }
+      }
+    } catch (e) {
+      if (target === originalUrl) throw e;
+    }
+    if (target !== originalUrl) {
+      clearPinnedMpdUrl(originalUrl);
+      const r2 = await httpRequest('GET', originalUrl, { timeout: 14000 });
+      if (r2.status >= 200 && r2.status < 300) {
+        const parsed2 = parseMpdXml(r2.text, r2.url || originalUrl);
+        if (parsed2) {
+          setCachedMpd(originalUrl, parsed2, computeMpdCacheTtlMs(parsed2));
+          return parsed2;
+        }
       }
     }
-  } catch (e) {
-    if (target === originalUrl) throw e;
-  }
-  if (target !== originalUrl) {
-    clearPinnedMpdUrl(originalUrl);
-    const r2 = await httpRequest('GET', originalUrl, { timeout: 14000 });
-    if (r2.status >= 200 && r2.status < 300) {
-      const parsed2 = parseMpdXml(r2.text, r2.url || originalUrl);
-      if (parsed2) {
-        setCachedMpd(originalUrl, parsed2);
-        return parsed2;
-      }
-    }
-  }
-  throw new Error('Không phân tích được luồng DASH (.mpd)');
+    throw new Error('Không phân tích được luồng DASH (.mpd)');
+  };
+  return allowCache ? getOrCoalesceMpd(originalUrl, doFetch) : doFetch();
 }
 
-function makeStats(len, t0) {
-  const now = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+function makeStats(len, t0, tEndOverride) {
+  const now = (typeof tEndOverride === 'number' && tEndOverride >= t0)
+    ? tEndOverride
+    : ((typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now());
   return {
     aborted: false,
     loaded: len,
@@ -688,6 +804,7 @@ export function createUnifiedLoaderClass(BaseLoader, hooks) {
             }
             if (virt.kind === 'seg.m4s') {
               const res = await fetchBinaryBuffer(virt.u, { timeout: 16000 });
+              const tNetEnd = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
               if (self._aborted) return;
               if (res.status < 200 || res.status >= 300 || !res.buffer) throw new Error('Seg HTTP ' + res.status);
               let outBuf = res.buffer;
@@ -699,7 +816,8 @@ export function createUnifiedLoaderClass(BaseLoader, hooks) {
                   outBuf = decryptMediaArrayBuffer(res.buffer, keyBytes, tc ? tc.ivSize : 8);
                 }
               }
-              const st = makeStats(outBuf.byteLength, t0);
+              // Pass tNetEnd (captured BEFORE CPU AES decrypt) so hls.js ABR measures true network bandwidth & stays HD/FHD!
+              const st = makeStats(outBuf.byteLength, t0, tNetEnd);
               self._virtualStats = st;
               callbacks.onSuccess({ url: url, data: outBuf }, st, context, null);
               return;
@@ -837,21 +955,38 @@ function pickOkruBestMp4(videos) {
   return bestUrl;
 }
 
-async function resolveOkruHighlight(rawUrl) {
+export async function resolveOkruHighlight(rawUrl, httpFn) {
+  const reqFn = httpFn || httpRequest;
   const mid = extractOkruId(rawUrl);
   if (!mid) return null;
+  const cacheKey = 'okru:' + mid;
+  const cached = getCachedResolvedStream(cacheKey);
+  if (cached && cached.url) return cached;
+  const isWorkerHl = /\/hl\?id=/i.test(String(rawUrl || ''));
   try {
-    const r = await httpRequest('POST', 'https://ok.ru/dk?cmd=videoPlayerMetadata&mid=' + mid, { timeout: 8000 });
+    const r = await reqFn('POST', 'https://ok.ru/dk?cmd=videoPlayerMetadata&mid=' + mid, { timeout: 4000 });
     if (r.status === 200) {
       const obj = JSON.parse(r.text);
       const hls = obj.hlsManifestUrl || obj.hlsMasterPlaylistUrl || obj.ondemandHls || '';
-      if (/^https?:\/\//.test(hls)) return { url: hls, isHls: true };
+      if (/^https?:\/\//.test(hls)) {
+        const res = { url: hls, isHls: true };
+        setCachedResolvedStream(cacheKey, res);
+        return res;
+      }
       const mp4 = pickOkruBestMp4(obj.videos);
-      if (mp4) return { url: mp4, isHls: false };
+      if (mp4) {
+        const res = { url: mp4, isHls: false, skipProbe: true };
+        setCachedResolvedStream(cacheKey, res);
+        return res;
+      }
     }
   } catch (e) {}
+  if (isWorkerHl) {
+    // Fast failover straight to Worker /hl?id= proxy without blocking 8s on ok.ru/videoembed
+    return { url: rawUrl, isHls: false, skipProbe: true };
+  }
   try {
-    const r2 = await httpRequest('GET', 'https://ok.ru/videoembed/' + mid, { timeout: 8000 });
+    const r2 = await httpRequest('GET', 'https://ok.ru/videoembed/' + mid, { timeout: 4000 });
     if (r2.status === 200 && r2.text) {
       const m = /data-options="([^"]+)"/i.exec(r2.text);
       if (m && m[1]) {
@@ -860,9 +995,17 @@ async function resolveOkruHighlight(rawUrl) {
         const meta = opts && opts.flashvars && opts.flashvars.metadata ? JSON.parse(opts.flashvars.metadata) : null;
         if (meta) {
           const hls = meta.hlsManifestUrl || meta.hlsMasterPlaylistUrl || meta.ondemandHls || '';
-          if (/^https?:\/\//.test(hls)) return { url: hls, isHls: true };
+          if (/^https?:\/\//.test(hls)) {
+            const res = { url: hls, isHls: true };
+            setCachedResolvedStream(cacheKey, res);
+            return res;
+          }
           const mp4 = pickOkruBestMp4(meta.videos);
-          if (mp4) return { url: mp4, isHls: false };
+          if (mp4) {
+            const res = { url: mp4, isHls: false, skipProbe: true };
+            setCachedResolvedStream(cacheKey, res);
+            return res;
+          }
         }
       }
     }
@@ -958,6 +1101,11 @@ export class WebOSDualPlayer {
     this._freezeStallTicks = 0;
     this._freezeStage = 0;
     this._bufferingActive = false;
+    this.state = PLAYER_STATES.IDLE;
+    this.playerState = PLAYER_STATES.IDLE;
+    this.loadWatchdogTimer = null;
+    this.embedBlockedTimer = null;
+    this.userSubtitleChoiceMade = false;
     this._lastVideoTime = -1;
     this._emptyStubUrls = {};
     this._stubSkipCount = 0;
@@ -969,6 +1117,43 @@ export class WebOSDualPlayer {
     this.playSeq = 0;
     this.bindVideoEvents();
     this.bindExternalMessages();
+  }
+
+  setState(nextState, statusMsg) {
+    if (statusMsg) this.emit('statusText', statusMsg);
+    if (this.state === nextState) return;
+    this.state = nextState;
+    this.playerState = nextState;
+    this.emit('state', nextState);
+    if (nextState === PLAYER_STATES.PLAYING || nextState === PLAYER_STATES.IDLE || nextState === PLAYER_STATES.ERROR) {
+      this.clearLoadWatchdog();
+      this.setBuffering(false);
+    } else if (nextState === PLAYER_STATES.RESOLVING || nextState === PLAYER_STATES.LOADING || nextState === PLAYER_STATES.BUFFERING) {
+      this.setBuffering(true);
+    }
+  }
+
+  clearLoadWatchdog() {
+    if (this.loadWatchdogTimer) {
+      clearTimeout(this.loadWatchdogTimer);
+      this.loadWatchdogTimer = null;
+    }
+  }
+
+  startLoadWatchdog(timeoutMs) {
+    this.clearLoadWatchdog();
+    const mySeq = this.playSeq;
+    const self = this;
+    this.loadWatchdogTimer = setTimeout(function () {
+      self.loadWatchdogTimer = null;
+      if (mySeq !== self.playSeq) return;
+      if (self.state === PLAYER_STATES.PLAYING || self.state === PLAYER_STATES.IDLE || self.state === PLAYER_STATES.ERROR) return;
+      if (!self.fallbackTried && !self.currentIsDash && !self.currentNeedsPngUnwrap && self.engine === 'hls') {
+        self.play(self.currentMeta, self.currentRawUrl, 'native', true);
+      } else if (!self.fallbackTried && self.engine === 'native' && window.Hls && window.Hls.isSupported()) {
+        self.play(self.currentMeta, self.currentRawUrl, 'hls', true);
+      }
+    }, timeoutMs || LOAD_WATCHDOG_MS);
   }
 
   setBuffering(flag) {
@@ -1061,7 +1246,7 @@ export class WebOSDualPlayer {
 
     v.addEventListener('playing', function () {
       if (!isVideoEngine()) return;
-      self.setBuffering(false);
+      self.setState(PLAYER_STATES.PLAYING);
       self.emit('error', '');
       if (!self.isPlaying) {
         self.isPlaying = true;
@@ -1071,7 +1256,11 @@ export class WebOSDualPlayer {
     });
     v.addEventListener('canplay', function () {
       if (!isVideoEngine()) return;
-      if (!v.paused && v.readyState >= 3) self.setBuffering(false);
+      if (!v.paused && v.readyState >= 2) self.setState(PLAYER_STATES.PLAYING);
+    });
+    v.addEventListener('canplaythrough', function () {
+      if (!isVideoEngine()) return;
+      if (!v.paused) self.setState(PLAYER_STATES.PLAYING);
     });
     v.addEventListener('pause', function () {
       if (!isVideoEngine()) return;
@@ -1085,8 +1274,8 @@ export class WebOSDualPlayer {
       if (self.waitingTimer) clearTimeout(self.waitingTimer);
       self.waitingTimer = setTimeout(function () {
         self.waitingTimer = null;
-        if (isVideoEngine() && !v.paused && v.readyState < 3) {
-          self.setBuffering(true);
+        if (isVideoEngine() && !v.paused && v.readyState < 3 && self.state !== PLAYER_STATES.ERROR) {
+          self.setState(PLAYER_STATES.BUFFERING);
         }
       }, 450);
     });
@@ -1118,9 +1307,9 @@ export class WebOSDualPlayer {
     v.addEventListener('timeupdate', function () {
       if (isVideoEngine()) {
         const cur = v.currentTime || 0;
-        if (cur !== self._lastVideoTime) {
+        if (Math.abs(cur - self._lastVideoTime) >= 0.05) {
           self._lastVideoTime = cur;
-          if (!v.paused) self.setBuffering(false);
+          if (!v.paused) self.setState(PLAYER_STATES.PLAYING);
         }
         self.emit('time', { current: cur, duration: Number.isFinite(v.duration) ? v.duration : 0 });
       }
@@ -1251,7 +1440,8 @@ export class WebOSDualPlayer {
     }, 1000);
   }
 
-  async resolvePlayableUrl(rawUrl, requestedServerType) {
+  async resolvePlayableUrl(rawUrl, requestedServerType, meta) {
+    const info = meta || this.currentMeta || {};
     if (isHh3dEpUrl(rawUrl) || isHh3dWatchUrl(rawUrl)) {
       const res = await resolveHh3dEmbed(rawUrl, requestedServerType || this.preferredServerType || '');
       this.embedServers = Array.isArray(res.servers) ? res.servers : [];
@@ -1259,9 +1449,22 @@ export class WebOSDualPlayer {
       if (res.m3u8Url) {
         return { url: res.m3u8Url, isHls: true, fallbackEmbedUrl: res.embedUrl || '' };
       }
-      if (res.embedUrl) {
+      if (res.embedUrl && !isTizenBlockedEmbedHost(res.embedUrl)) {
         const extracted = await tryExtractDirectM3u8FromEmbed(res.embedUrl);
         if (extracted) return { url: extracted, isHls: true, fallbackEmbedUrl: res.embedUrl };
+      }
+      // Tier 3 (Task 1): Cross-source Direct-HLS resolution for webOS file:// blocked embeds (streamfree.vip)
+      const crossHls = await resolveDirectHlsFallbackForEmbed({
+        title: info.title || info.name || info.movieTitle || '',
+        epName: info.epName || '',
+        rawUrl: rawUrl,
+        serverType: this.embedSelectedType || requestedServerType || '',
+        kind: 'hh3d',
+      });
+      if (crossHls && crossHls.url) {
+        return { url: crossHls.url, isHls: true, fallbackEmbedUrl: res.embedUrl || '' };
+      }
+      if (res.embedUrl) {
         return { url: res.embedUrl, isEmbed3d: true };
       }
       throw new Error(res.error || 'Không lấy được luồng phát 3D.');
@@ -1273,9 +1476,22 @@ export class WebOSDualPlayer {
       if (res.m3u8Url) {
         return { url: res.m3u8Url, isHls: true, fallbackEmbedUrl: res.embedUrl || '' };
       }
-      if (res.embedUrl) {
+      if (res.embedUrl && !isTizenBlockedEmbedHost(res.embedUrl)) {
         const extracted = await tryExtractDirectM3u8FromEmbed(res.embedUrl);
         if (extracted) return { url: extracted, isHls: true, fallbackEmbedUrl: res.embedUrl };
+      }
+      // Tier 3 (Task 1): Cross-source Direct-HLS resolution for Cinema 8 blocked embeds (streamc.xyz)
+      const crossHls = await resolveDirectHlsFallbackForEmbed({
+        title: info.title || info.name || info.movieTitle || '',
+        epName: info.epName || '',
+        rawUrl: rawUrl,
+        serverType: this.embedSelectedType || requestedServerType || '',
+        kind: 'nguonc',
+      });
+      if (crossHls && crossHls.url) {
+        return { url: crossHls.url, isHls: true, fallbackEmbedUrl: res.embedUrl || '' };
+      }
+      if (res.embedUrl) {
         return { url: res.embedUrl, isEmbed3d: true };
       }
       throw new Error(res.error || 'Không lấy được luồng phát Rạp 8.');
@@ -1346,8 +1562,8 @@ export class WebOSDualPlayer {
     this.ytSelectedQuality = 'auto';
     this.ytCurrentQuality = '';
     this.ytCaptionsEnabled = false;
-    this._bufferingActive = true;
-    this.emit('buffering', true);
+    this.userSubtitleChoiceMade = false;
+    this.setState(PLAYER_STATES.RESOLVING);
     this.emit('error', '');
     this.emit('qualityLabel', 'Auto');
 
@@ -1355,6 +1571,7 @@ export class WebOSDualPlayer {
     if (ytId) {
       this.engine = 'youtube';
       this.ytVideoId = ytId;
+      this.setState(PLAYER_STATES.LOADING);
       this.emit('engine', 'youtube');
       this.startYoutube(ytId);
       return;
@@ -1363,15 +1580,17 @@ export class WebOSDualPlayer {
     let streamUrl = rawUrl;
     let resolvedHlsHint = false;
     let resolvedIsEmbed = false;
+    let resolvedSkipProbe = false;
     try {
-      const resolved = await this.resolvePlayableUrl(rawUrl, requestedServerType);
+      const resolved = await this.resolvePlayableUrl(rawUrl, requestedServerType, channel);
       streamUrl = (resolved && resolved.url) || rawUrl;
       resolvedHlsHint = !!(resolved && resolved.isHls);
       resolvedIsEmbed = !!(resolved && resolved.isEmbed3d);
+      resolvedSkipProbe = !!(resolved && resolved.skipProbe);
       this.fallbackEmbedUrl = (resolved && resolved.fallbackEmbedUrl) || '';
     } catch (e) {
       if (mySeq !== this.playSeq) return;
-      this.setBuffering(false);
+      this.setState(PLAYER_STATES.ERROR);
       this.emit('error', 'Không lấy được link phát: ' + (e.message || e));
       return;
     }
@@ -1380,6 +1599,7 @@ export class WebOSDualPlayer {
     if (resolvedIsEmbed) {
       this.engine = 'embed3d';
       this.currentStreamUrl = streamUrl;
+      this.setState(PLAYER_STATES.LOADING);
       this.emit('engine', 'embed3d');
       this.emit('tracksChanged');
       this.startEmbed3d(streamUrl);
@@ -1391,7 +1611,7 @@ export class WebOSDualPlayer {
     const isDirectExt = /\.(mp4|m4v|mov|mp3|aac|m4a)($|\?)/i.test(streamUrl);
     let probeBlockedCors = false;
 
-    if (!dashMode && !forcedHls && !isDirectExt && forceEngine !== 'native') {
+    if (!dashMode && !forcedHls && !isDirectExt && !resolvedSkipProbe && forceEngine !== 'native') {
       const probed = await probeAmbiguousStream(streamUrl);
       if (mySeq !== this.playSeq) return;
       if (probed) {
@@ -1417,6 +1637,7 @@ export class WebOSDualPlayer {
     this.engine = probeBlockedCors && !forceEngine && !this.currentNeedsPngUnwrap
       ? 'native'
       : this.chooseEngine(channel, streamUrl, dashMode, forceEngine);
+    this.setState(PLAYER_STATES.LOADING);
     this.emit('engine', dashMode ? 'dash' : this.engine);
 
     if (this.engine === 'native') {
@@ -1430,6 +1651,7 @@ export class WebOSDualPlayer {
     } else {
       this.startHlsJs(streamUrl, forcedHls);
     }
+    this.startLoadWatchdog(LOAD_WATCHDOG_MS);
 
     const extSubUrl = (channel && (channel.subtitleUrl || channel.subUrl)) || '';
     if (extSubUrl && (this.engine === 'hls' || this.engine === 'native')) {
@@ -1442,6 +1664,7 @@ export class WebOSDualPlayer {
 
   hideEmbedStage() {
     if (this.embedCurtainTimer) { clearTimeout(this.embedCurtainTimer); this.embedCurtainTimer = null; }
+    if (this.embedBlockedTimer) { clearTimeout(this.embedBlockedTimer); this.embedBlockedTimer = null; }
     if (this.embedIframeEl) {
       try { this.embedIframeEl.onload = null; this.embedIframeEl.src = 'about:blank'; } catch (e) {}
     }
@@ -1456,11 +1679,13 @@ export class WebOSDualPlayer {
       this.ytIframeEl.src = 'about:blank';
     }
     if (!this.embedStageEl || !this.embedIframeEl) {
-      this.setBuffering(false);
+      this.setState(PLAYER_STATES.ERROR);
       this.emit('error', 'Khung phát Embed 3D chưa sẵn sàng.');
       return;
     }
     const self = this;
+    const mySeq = this.playSeq;
+    const blockedHost = isTizenBlockedEmbedHost(embedUrl);
     this.embedStageEl.classList.remove('hidden');
     if (this.embedCurtainEl) this.embedCurtainEl.classList.remove('hidden');
     this.applyScaleMode();
@@ -1468,8 +1693,8 @@ export class WebOSDualPlayer {
     this.emit('playstate', true);
 
     const revealCurtain = function () {
-      if (self.engine !== 'embed3d') return;
-      self.setBuffering(false);
+      if (self.engine !== 'embed3d' || mySeq !== self.playSeq) return;
+      self.setState(PLAYER_STATES.PLAYING);
       if (self.embedCurtainEl) self.embedCurtainEl.classList.add('hidden');
     };
     this.embedIframeEl.onload = function () {
@@ -1477,6 +1702,13 @@ export class WebOSDualPlayer {
       self.embedCurtainTimer = setTimeout(revealCurtain, 750);
     };
     this.embedCurtainTimer = setTimeout(revealCurtain, 4500);
+    if (blockedHost) {
+      this.embedBlockedTimer = setTimeout(function () {
+        if (self.engine !== 'embed3d' || mySeq !== self.playSeq) return;
+        self.setState(PLAYER_STATES.ERROR);
+        self.emit('error', 'Máy chủ nguồn chặn phát trực tiếp trên TV LG. Hãy bấm "Chuyển sang bản ở Rạp 1–6" hoặc thử lại.');
+      }, EMBED_BLOCKED_TIMEOUT_MS);
+    }
     this.embedIframeEl.src = embedUrl;
     this.emit('qualityLabel', this.getActiveQualityShortLabel());
   }
@@ -1534,28 +1766,41 @@ export class WebOSDualPlayer {
         },
       });
       const uhdCapable = isUhdWebOsDevice();
+      const dashStream = this.currentIsDash;
       const hls = new HlsCtor({
         enableWorker: false,
         progressive: false,
         lowLatencyMode: false,
         testBandwidth: false,
-        startFragPrefetch: false,
-        maxBufferLength: isFilm4kStream ? (uhdCapable ? 12 : 10) : 14,
-        maxMaxBufferLength: isFilm4kStream ? (uhdCapable ? 24 : 20) : 28,
+        startFragPrefetch: true,
+        abrEwmaDefaultEstimate: dashStream ? 3000000 : 2500000,
+        liveSyncDurationCount: 3,
+        liveMaxLatencyDurationCount: 6,
+        maxBufferLength: isFilm4kStream ? (uhdCapable ? 12 : 10) : 16,
+        maxMaxBufferLength: isFilm4kStream ? (uhdCapable ? 24 : 20) : 30,
         backBufferLength: isFilm4kStream ? 0 : 8,
-        maxBufferSize: isFilm4kStream ? (uhdCapable ? 30 * 1000 * 1000 : 20 * 1000 * 1000) : (24 * 1000 * 1000),
+        maxBufferSize: isFilm4kStream ? (uhdCapable ? 30 * 1000 * 1000 : 20 * 1000 * 1000) : (26 * 1000 * 1000),
         frontBufferFlushThreshold: isFilm4kStream ? 18 : 28,
-        fragLoadingTimeOut: 30000,
-        fragLoadingMaxRetry: 2,
-        manifestLoadingTimeOut: 15000,
-        levelLoadingTimeOut: 15000,
+        fragLoadingTimeOut: 24000,
+        fragLoadingMaxRetry: 3,
+        manifestLoadingTimeOut: 14000,
+        levelLoadingTimeOut: 14000,
         ignorePlaylistParsingErrors: true,
         loader: CustomLoader,
       });
       this.hls = hls;
 
       hls.on(HlsCtor.Events.MANIFEST_PARSED, function () {
-        self.autoSelectVietnameseSubtitle();
+        if (dashStream && Array.isArray(hls.levels) && hls.levels.length > 1) {
+          // Prefer starting at HD 720p/1080p instead of getting stuck at SD 360p
+          let hdIdx = hls.levels.length - 1;
+          for (let li = hls.levels.length - 1; li >= 0; li--) {
+            const h = Number(hls.levels[li] && hls.levels[li].height) || 0;
+            if (h >= 720 && h <= 1080) { hdIdx = li; break; }
+          }
+          hls.startLevel = hdIdx;
+        }
+        self.applyInitialSubtitlePreference();
         v.playbackRate = self.speeds[self.speedIndex];
         v.play().catch(function () {});
         self.emit('tracksChanged');
@@ -1567,7 +1812,7 @@ export class WebOSDualPlayer {
       });
 
       hls.on(HlsCtor.Events.SUBTITLE_TRACKS_UPDATED, function () {
-        self.autoSelectVietnameseSubtitle();
+        self.applyInitialSubtitlePreference();
         self.emit('tracksChanged');
       });
 
@@ -1658,23 +1903,29 @@ export class WebOSDualPlayer {
     }
   }
 
-  autoSelectVietnameseSubtitle() {
+  applyInitialSubtitlePreference() {
     if (!this.hls || !Array.isArray(this.hls.subtitleTracks)) return;
     const tracks = this.hls.subtitleTracks;
     for (let i = 0; i < tracks.length; i++) {
       tracks[i].name = cleanSubtitleName(tracks[i].name || tracks[i].lang);
     }
-    if (this.hls.subtitleTrack < 0 && tracks.length > 0) {
-      const viIdx = tracks.findIndex(function (t) {
-        return /^vi/i.test(t.lang || '') || /phụ đề vn|việt/i.test(t.name || '');
-      });
-      if (viIdx >= 0) {
-        this.hls.subtitleTrack = viIdx;
-        try { this.hls.subtitleDisplay = true; } catch (e) {}
-      }
-    } else if (this.hls.subtitleTrack >= 0) {
+    // Never override an explicit user choice during the current playback session (Task 8)
+    if (this.userSubtitleChoiceMade) return;
+    const pref = getSavedSubtitlePref();
+    if (pref === 'off') {
+      this.hls.subtitleTrack = -1;
+      try { this.hls.subtitleDisplay = false; } catch (e) {}
+      return;
+    }
+    const pickIdx = pickPreferredSubtitleIndex(tracks, pref);
+    if (pickIdx >= 0) {
+      this.hls.subtitleTrack = pickIdx;
       try { this.hls.subtitleDisplay = true; } catch (e) {}
     }
+  }
+
+  autoSelectVietnameseSubtitle() {
+    this.applyInitialSubtitlePreference();
   }
 
   clearExternalSubtitles() {
@@ -1790,6 +2041,29 @@ export class WebOSDualPlayer {
     const dur = this.videoEl.duration;
     if (!Number.isFinite(dur) || dur <= 0) return;
     this.videoEl.currentTime = Math.max(0, Math.min(dur - 1, (this.videoEl.currentTime || 0) + deltaSec));
+  }
+
+  seekTo(targetSec, fallbackDeltaSec) {
+    const t = Math.max(0, Number(targetSec) || 0);
+    if (this.engine === 'youtube') {
+      if (fallbackDeltaSec !== undefined && Number.isFinite(Number(fallbackDeltaSec)) && (!Number.isFinite(this.videoEl.duration) || this.videoEl.duration <= 0)) {
+        this.postYtCmd({ lxbYtCmd: 'seek', delta: Number(fallbackDeltaSec) });
+      } else {
+        this.postYtCmd({ lxbYtCmd: 'seekTo', seconds: t });
+      }
+      return;
+    }
+    if (this.engine === 'embed3d') {
+      if (fallbackDeltaSec !== undefined && Number.isFinite(Number(fallbackDeltaSec))) {
+        this.postEmbedCmd('seekRel', Number(fallbackDeltaSec));
+      } else {
+        this.postEmbedCmd('seek', t);
+      }
+      return;
+    }
+    const dur = this.videoEl.duration;
+    if (!Number.isFinite(dur) || dur <= 0) return;
+    this.videoEl.currentTime = Math.max(0, Math.min(dur - 1, t));
   }
 
   seekToRatio(ratio, lastDuration, currentFillPct) {
@@ -1917,52 +2191,55 @@ export class WebOSDualPlayer {
   getSubtitleTracks() {
     if (this.engine === 'youtube') {
       return [
-        { index: -1, label: 'Tắt phụ đề', active: !this.ytCaptionsEnabled },
-        { index: 0, label: 'Bật phụ đề YouTube (VN)', active: !!this.ytCaptionsEnabled },
+        { index: -1, label: 'Tắt phụ đề', langKey: 'off', active: !this.ytCaptionsEnabled },
+        { index: 0, label: 'Bật phụ đề YouTube (VN)', langKey: 'vi', active: !!this.ytCaptionsEnabled },
       ];
     }
     if (this.engine === 'hls') {
       const hlsSubs = (this.hls && Array.isArray(this.hls.subtitleTracks)) ? this.hls.subtitleTracks : [];
       const hlsActiveIdx = (this.hls && typeof this.hls.subtitleTrack === 'number') ? this.hls.subtitleTrack : -1;
-      const items = [];
-      let anyActive = false;
-      hlsSubs.forEach(function (t, i) {
-        const active = i === hlsActiveIdx;
-        if (active) anyActive = true;
-        items.push({ index: i, label: cleanSubtitleName(t.name || t.lang || ('Phụ đề #' + (i + 1))), active: active });
-      });
-      const tt = this.videoEl && this.videoEl.textTracks;
-      if (tt && tt.length) {
-        for (let i = 0; i < tt.length; i++) {
-          const tr = tt[i];
-          if (!tr || (tr.kind && tr.kind !== 'subtitles' && tr.kind !== 'captions')) continue;
-          const lbl = cleanSubtitleName(tr.label || tr.language || ('Phụ đề #' + (i + 1)));
-          if (hlsSubs.length && i < hlsSubs.length && items.some(function (x) { return x.label === lbl; })) continue;
-          const active = !anyActive && tr.mode === 'showing';
-          if (active) anyActive = true;
-          items.push({ index: 'tt:' + i, label: lbl, active: active });
-        }
+      const extTrackEls = this.videoEl ? this.videoEl.querySelectorAll('track[data-lxb-ext="1"]') : [];
+      const extList = [];
+      for (let i = 0; i < extTrackEls.length; i++) {
+        const te = extTrackEls[i];
+        extList.push({
+          label: te.label || 'Phụ đề VN',
+          language: te.srclang || 'vi',
+          showing: !!(te.track && te.track.mode === 'showing'),
+        });
       }
-      return [{ index: -1, label: 'Tắt phụ đề', active: !anyActive }].concat(items);
+      const items = buildDeduplicatedSubtitleList(hlsSubs, hlsActiveIdx, extList);
+      const anyActive = items.some(function (x) { return x.active; });
+      return [{ index: -1, label: 'Tắt phụ đề', langKey: 'off', active: !anyActive }].concat(items);
     }
     if (this.engine === 'native' && this.videoEl && this.videoEl.textTracks && this.videoEl.textTracks.length) {
       let anyShowing = false;
       const items = [];
+      const seenLabels = {};
       for (let i = 0; i < this.videoEl.textTracks.length; i++) {
         const t = this.videoEl.textTracks[i];
         if (!t || (t.kind && t.kind !== 'subtitles' && t.kind !== 'captions')) continue;
         const active = t.mode === 'showing';
         if (active) anyShowing = true;
-        items.push({ index: i, label: cleanSubtitleName(t.label || t.language || ('Phụ đề #' + (i + 1))), active: active });
+        const baseLbl = cleanSubtitleName(t.label || t.language || ('Phụ đề #' + (i + 1)));
+        seenLabels[baseLbl] = (seenLabels[baseLbl] || 0) + 1;
+        const lbl = seenLabels[baseLbl] > 1 ? (baseLbl + ' #' + seenLabels[baseLbl]) : baseLbl;
+        items.push({ index: i, label: lbl, langKey: normalizeSubtitleLangKey(t.language, baseLbl), active: active });
       }
       if (items.length) {
-        return [{ index: -1, label: 'Tắt phụ đề', active: !anyShowing }].concat(items);
+        return [{ index: -1, label: 'Tắt phụ đề', langKey: 'off', active: !anyShowing }].concat(items);
       }
     }
-    return [{ index: -1, label: 'Tắt phụ đề', active: true }];
+    return [{ index: -1, label: 'Tắt phụ đề', langKey: 'off', active: true }];
   }
 
-  selectSubtitleTrack(idx) {
+  selectSubtitleTrack(idx, trackMeta) {
+    this.userSubtitleChoiceMade = true;
+    const prefToSave = (idx === -1 || idx === '-1')
+      ? 'off'
+      : ((trackMeta && trackMeta.langKey) ? trackMeta.langKey : 'vi');
+    saveSubtitlePref(prefToSave);
+
     if (this.engine === 'youtube') {
       this.ytCaptionsEnabled = idx >= 0;
       this.postYtCmd({ lxbYtCmd: 'setCaptions', enabled: this.ytCaptionsEnabled });
@@ -1970,34 +2247,48 @@ export class WebOSDualPlayer {
       return;
     }
     const tt = this.videoEl && this.videoEl.textTracks;
+    const extTrackEls = this.videoEl ? this.videoEl.querySelectorAll('track[data-lxb-ext="1"]') : [];
     if (this.engine === 'hls') {
-      if (typeof idx === 'string' && idx.indexOf('tt:') === 0) {
-        const nIdx = parseInt(idx.slice(3), 10);
+      if (typeof idx === 'string' && idx.indexOf('ext:') === 0) {
+        const eIdx = parseInt(idx.slice(4), 10);
         if (this.hls) {
           this.hls.subtitleTrack = -1;
           try { this.hls.subtitleDisplay = false; } catch (e) {}
         }
         if (tt) {
-          for (let i = 0; i < tt.length; i++) {
-            try { tt[i].mode = (i === nIdx) ? 'showing' : 'disabled'; } catch (e) {}
+          for (let i = 0; i < tt.length; i++) { try { tt[i].mode = 'disabled'; } catch (e) {} }
+        }
+        for (let i = 0; i < extTrackEls.length; i++) {
+          if (extTrackEls[i] && extTrackEls[i].track) {
+            try { extTrackEls[i].track.mode = (i === eIdx) ? 'showing' : 'disabled'; } catch (e) {}
           }
         }
         this.emit('tracksChanged');
         return;
       }
-      if (this.hls) {
-        this.hls.subtitleTrack = idx;
-        try { this.hls.subtitleDisplay = (idx >= 0); } catch (e) {}
-      }
-      if (tt && tt.length) {
-        for (let i = 0; i < tt.length; i++) {
-          try { tt[i].mode = (idx >= 0 && i === idx) ? 'showing' : 'disabled'; } catch (e) {}
+      // Disable external <track> elements first
+      for (let i = 0; i < extTrackEls.length; i++) {
+        if (extTrackEls[i] && extTrackEls[i].track) {
+          try { extTrackEls[i].track.mode = 'disabled'; } catch (e) {}
         }
+      }
+      if (idx < 0) {
+        if (this.hls) {
+          this.hls.subtitleTrack = -1;
+          try { this.hls.subtitleDisplay = false; } catch (e) {}
+        }
+        if (tt) {
+          for (let i = 0; i < tt.length; i++) { try { tt[i].mode = 'disabled'; } catch (e) {} }
+        }
+      } else if (this.hls) {
+        // NEVER touch videoEl.textTracks[idx] directly — hls.js manages its own textTrack index mapping!
+        this.hls.subtitleTrack = idx;
+        try { this.hls.subtitleDisplay = true; } catch (e) {}
       }
       this.emit('tracksChanged');
     } else if (this.engine === 'native' && tt) {
       for (let i = 0; i < tt.length; i++) {
-        try { tt[i].mode = (i === idx) ? 'showing' : 'disabled'; } catch (e) {}
+        try { tt[i].mode = (idx >= 0 && i === idx) ? 'showing' : 'disabled'; } catch (e) {}
       }
       this.emit('tracksChanged');
     }
@@ -2100,7 +2391,10 @@ export class WebOSDualPlayer {
     if (this.saveTimer) { clearInterval(this.saveTimer); this.saveTimer = null; }
     if (this.waitingTimer) { clearTimeout(this.waitingTimer); this.waitingTimer = null; }
     if (this.freezeTimer) { clearInterval(this.freezeTimer); this.freezeTimer = null; }
+    this.clearLoadWatchdog();
     this._bufferingActive = false;
+    this.state = PLAYER_STATES.IDLE;
+    this.playerState = PLAYER_STATES.IDLE;
     this.saveCurrentProgress();
     this.clearExternalSubtitles();
     this.currentStreamUrl = '';

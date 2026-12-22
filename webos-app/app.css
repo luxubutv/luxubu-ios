@@ -257,9 +257,89 @@ html, body {
   overflow: hidden;
 }
 .movie-poster {
+  width: auto;
+  height: auto;
   max-width: 100%;
   max-height: 100%;
+  flex: 0 0 auto;
   object-fit: contain;
+}
+/* Unified Aspect-Safe INFO QR Cards (Task 7: fixes Chrome 53/webOS square QR flex stretch!) */
+.movie-card.info-card {
+  width: calc(50% - 20px);
+  height: 360px;
+}
+.info-card .movie-poster-wrap {
+  background: #141c26;
+  padding: 14px 18px;
+}
+.info-card-inner {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.info-qr-frame {
+  width: 216px;
+  height: 216px;
+  padding: 12px;
+  border-radius: 14px;
+  background: #ffffff;
+  flex: 0 0 216px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+}
+.info-qr-img,
+.info-qr-svg,
+.info-qr-frame svg {
+  width: 192px;
+  height: 192px;
+  display: block;
+  flex: 0 0 auto;
+  object-fit: contain;
+  image-rendering: -webkit-optimize-contrast;
+  image-rendering: crisp-edges;
+  image-rendering: pixelated;
+}
+.info-text-col {
+  flex: 1;
+  min-width: 0;
+  margin-left: 24px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  text-align: left;
+}
+.info-text-title {
+  font-size: 26px;
+  font-weight: 900;
+  letter-spacing: 0.6px;
+  color: #ffffff;
+  margin-bottom: 10px;
+}
+.info-text-sub {
+  font-size: 22px;
+  font-weight: 700;
+  color: #7fd7ff;
+  margin-bottom: 10px;
+  word-break: break-word;
+}
+.info-text-hint {
+  font-size: 19px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.78);
+}
+.info-wide-img {
+  display: block;
+  flex: 0 0 auto;
+  object-fit: contain;
+  image-rendering: -webkit-optimize-contrast;
+  image-rendering: crisp-edges;
+  image-rendering: pixelated;
 }
 .movie-name {
   height: 68px;
@@ -445,6 +525,59 @@ video::cue {
 }
 .seek-flash.flash-left { left: 26%; }
 .seek-flash.flash-right { left: 74%; }
+/* Minimal Non-Focusable Bottom Seek-Only OSD (Tasks 5 & 6) */
+.mini-seek-osd {
+  position: absolute;
+  left: 160px;
+  right: 160px;
+  bottom: 54px;
+  padding: 18px 28px 20px;
+  border-radius: 18px;
+  background: rgba(10, 18, 28, 0.88);
+  border: 1.5px solid rgba(79, 195, 247, 0.58);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.65);
+  pointer-events: none;
+  z-index: 24;
+}
+.mini-seek-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 12px;
+}
+.mini-seek-delta {
+  padding: 5px 16px;
+  border-radius: 999px;
+  background: rgba(79, 195, 247, 0.22);
+  border: 1.5px solid rgba(79, 195, 247, 0.78);
+  color: #7fd7ff;
+  font-size: 24px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+}
+.mini-seek-times {
+  font-size: 25px;
+  font-weight: 800;
+  color: #ffffff;
+  font-variant-numeric: tabular-nums;
+}
+.mini-seek-sep {
+  color: rgba(255, 255, 255, 0.5);
+  margin: 0 6px;
+}
+.mini-seek-track {
+  width: 100%;
+  height: 12px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.22);
+  overflow: hidden;
+}
+.mini-seek-fill {
+  height: 100%;
+  width: 0%;
+  background: #4fc3f7;
+  border-radius: 999px;
+}
 .player-center, .player-error {
   position: absolute;
   top: 50%; left: 50%;
@@ -925,9 +1058,9 @@ video::cue {
 .ep-grid::-webkit-scrollbar { display: none; }
 .ep-card {
   width: calc(16.6666% - 14px);
+  height: 74px;
   margin: 7px;
-  min-height: 70px;
-  padding: 14px 12px;
+  padding: 12px 12px;
   border-radius: 10px;
   background: #181E2B;
   border: 2px solid rgba(110, 140, 174, 0.22);
@@ -938,16 +1071,19 @@ video::cue {
   align-items: center;
   justify-content: center;
   text-align: center;
+  overflow: hidden;
 }
 @supports (display: grid) {
   .ep-grid {
     display: grid;
     grid-template-columns: repeat(6, 1fr);
+    grid-auto-rows: 74px;
     grid-gap: 14px;
     align-content: start;
   }
   .ep-card {
     width: auto;
+    height: 74px;
     margin: 0;
   }
 }

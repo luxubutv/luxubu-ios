@@ -1,13 +1,16 @@
-// LuXuBu TV LG webOS Backend Client (v1.0.1 / Build 2):
+// LuXuBu TV LG webOS Backend Client (v1.0.3 / Build 4):
 // Primary <-> Standby auto-failover, pure-JS SHA-256 Device ID, hoisted M3U parser,
-// Film4K SWR cache + bounded concurrency queue, HH 3D & Cinema 8 (NguonC) direct + gateway resolvers,
+// Film4K SWR cache + bounded concurrency queue, HH 3D & Cinema 8 (NguonC) direct + cross-HLS + gateway resolvers,
+// short-TTL resolved stream URL cache, hardened TTL/ETag access & permission cache,
 // 8-Cinema unified search + dedicated HH 3D search, scoped libraries & per-series resume.
 
 import { normalizeClearKey } from './dash-cenc.js';
 import { getLgDeviceInfo } from './webos-bridge.js';
 import {
   cleanMovieTitle,
+  extractSeasonAndEpisode,
   isVietnameseVoiceoverOrDubbed,
+  normalizeAndSortEpisodes,
   normalizeAsciiLower,
   sanitizeSubtitle,
 } from './episode-model.js';
@@ -17,8 +20,11 @@ export { cleanMovieTitle, isVietnameseVoiceoverOrDubbed, normalizeAsciiLower, sa
 export const PRIMARY_HOST = 'luxubu-free-test.tvluxubu.workers.dev';
 export const STANDBY_HOST = 'luxubu-free-test.luxubutv.workers.dev';
 export const APP_PACKAGE = 'app.luxubu.webos';
-export const APP_VERSION_NAME = 'webOS-1.0.1';
-export const APP_VERSION_CODE = 2;
+export const APP_VERSION_NAME = 'webOS-1.0.3';
+export const APP_VERSION_CODE = 4;
+export const ACCESS_CACHE_FRESH_MS = 5 * 60 * 1000;
+export const ACCESS_CACHE_OFFLINE_GRACE_MS = 30 * 60 * 1000;
+export const RESOLVED_STREAM_TTL_MS = 3 * 60 * 1000;
 
 export function extractYoutubeId(rawUrl) {
   const s = String(rawUrl || '');
@@ -38,7 +44,7 @@ export function extractYoutubeId(rawUrl) {
   return '';
 }
 
-// Tiny pure-JS SHA-256 (works on webOS 3.0+ file:// origin where WebCrypto subtle is unavailable)
+// Tiny pure-JS SHA-256 (works on Tizen 3.0+ file:// origin where WebCrypto subtle is unavailable)
 export function sha256Hex(ascii) {
   function rr(v, a) { return (v >>> a) | (v << (32 - a)); }
   const maxWord = Math.pow(2, 32);
@@ -100,6 +106,8 @@ export function sha256Hex(ascii) {
 const STORAGE = {
   DEVICE_ID: 'lxb_webos_device_id',
   TOKEN: 'lxb_webos_token',
+  PAID_TOKEN: 'lxb_webos_paid_token',
+  SESSION_TYPE: 'lxb_webos_session_type',
   SERVER_MODE: 'lxb_webos_server_mode',
   ENGINE_PREF: 'lxb_webos_engine_pref',
   FAVORITES: 'lxb_webos_favorites_v1',
@@ -107,6 +115,7 @@ const STORAGE = {
   RESUMES: 'lxb_webos_resumes_v1',
   SERIES_RESUMES: 'lxb_webos_series_resumes_v1',
   SOURCES_META: 'lxb_webos_sources_meta_v2',
+  ACCESS_CACHE: 'lxb_webos_access_cache_v1',
   FILM4K_SWR: 'lxb_webos_film4k_swr_v1',
 };
 
@@ -147,13 +156,51 @@ export function setEnginePref(v) {
   safeSet(STORAGE.ENGINE_PREF, (v === 'hls' || v === 'native') ? v : 'auto');
 }
 
-export function getSessionToken() {
-  const t = safeGet(STORAGE.TOKEN, '');
+let standbyGuestToken = '';
+
+export function getPaidSessionToken() {
+  const t = safeGet(STORAGE.PAID_TOKEN, '');
   return /^[a-f0-9]{64}$/.test(t) ? t : '';
 }
-export function saveSessionToken(t) {
-  if (typeof t === 'string' && /^[a-f0-9]{64}$/.test(t.trim())) {
-    safeSet(STORAGE.TOKEN, t.trim());
+export function getSessionType() {
+  return safeGet(STORAGE.SESSION_TYPE, '') === 'paid' ? 'paid' : 'guest';
+}
+export function getSessionToken(host) {
+  const targetHost = host || activeHost;
+  if (targetHost === PRIMARY_HOST) {
+    const paid = getPaidSessionToken();
+    if (paid) return paid;
+  } else if (targetHost === STANDBY_HOST && standbyGuestToken && /^[a-f0-9]{64}$/.test(standbyGuestToken)) {
+    return standbyGuestToken;
+  }
+  const t = safeGet(STORAGE.TOKEN, '');
+  return /^[a-f0-9]{64}$/.test(t) ? t : getPaidSessionToken();
+}
+export function saveSessionToken(t, sessionType, host) {
+  if (typeof t !== 'string' || !/^[a-f0-9]{64}$/.test(t.trim())) return;
+  const clean = t.trim();
+  const st = String(sessionType || '').toLowerCase();
+  const isStandby = host === STANDBY_HOST;
+  if (st === 'paid') {
+    standbyGuestToken = '';
+    safeSet(STORAGE.PAID_TOKEN, clean);
+    safeSet(STORAGE.TOKEN, clean);
+    safeSet(STORAGE.SESSION_TYPE, 'paid');
+    return;
+  }
+  const hasPaid = !!getPaidSessionToken();
+  if (isStandby && hasPaid && (st === 'guest' || !st)) {
+    // Preserve persisted Paid (VIP/Standard) token on disk during Standby failover!
+    standbyGuestToken = clean;
+    return;
+  }
+  safeSet(STORAGE.TOKEN, clean);
+  if (st === 'guest') {
+    if (!isStandby) {
+      standbyGuestToken = '';
+      safeRemove(STORAGE.PAID_TOKEN);
+      safeSet(STORAGE.SESSION_TYPE, 'guest');
+    }
   }
 }
 
@@ -181,7 +228,51 @@ let sourcesCatalogRev = '';
 let sourcesEtag = '';
 let authorizedMovieProviders = {};
 let authorizedSourceIds = {};
-let sourceTickets = {};
+let hasFetchedSources = false;
+let sourceTickets = {}; // sourceId -> signed url
+let cachedSourcesList = [];
+let lastAccessSnapshot = null;
+
+// Short-TTL resolved stream URL cache (Task 3 & Task 1: avoids redundant resolution on Highlights/Ok.ru/HH3D/Cinema 8)
+const resolvedStreamCache = {};
+const resolvedStreamLru = [];
+const RESOLVED_STREAM_CACHE_MAX = 64;
+
+export function getCachedResolvedStream(key) {
+  const k = String(key || '').trim();
+  if (!k) return null;
+  const entry = resolvedStreamCache[k];
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    delete resolvedStreamCache[k];
+    return null;
+  }
+  const idx = resolvedStreamLru.indexOf(k);
+  if (idx >= 0) {
+    resolvedStreamLru.splice(idx, 1);
+    resolvedStreamLru.push(k);
+  }
+  return entry.value;
+}
+
+export function setCachedResolvedStream(key, value, ttlMs) {
+  const k = String(key || '').trim();
+  if (!k || !value) return;
+  const ttl = (typeof ttlMs === 'number' && ttlMs > 0) ? ttlMs : RESOLVED_STREAM_TTL_MS;
+  resolvedStreamCache[k] = { value: value, expiresAt: Date.now() + ttl };
+  const idx = resolvedStreamLru.indexOf(k);
+  if (idx >= 0) resolvedStreamLru.splice(idx, 1);
+  resolvedStreamLru.push(k);
+  while (resolvedStreamLru.length > RESOLVED_STREAM_CACHE_MAX) {
+    const oldest = resolvedStreamLru.shift();
+    if (oldest) delete resolvedStreamCache[oldest];
+  }
+}
+
+export function clearResolvedStreamCache() {
+  Object.keys(resolvedStreamCache).forEach(function (k) { delete resolvedStreamCache[k]; });
+  resolvedStreamLru.length = 0;
+}
 
 function normalizeOriginUrl(raw) {
   const s = String(raw || '').trim().replace(/\/+$/, '');
@@ -242,11 +333,104 @@ hydratePersistedSourcesMeta();
 export function clearAllowance(clearToken) {
   authorizedMovieProviders = {};
   authorizedSourceIds = {};
+  hasFetchedSources = true;
   sourceTickets = {};
+  cachedSourcesList = [];
+  lastAccessSnapshot = null;
   sourcesCatalogRev = '';
   sourcesEtag = '';
-  if (clearToken) safeRemove(STORAGE.TOKEN);
+  safeRemove(STORAGE.ACCESS_CACHE);
+  if (clearToken) {
+    standbyGuestToken = '';
+    safeRemove(STORAGE.TOKEN);
+    safeRemove(STORAGE.PAID_TOKEN);
+    safeRemove(STORAGE.SESSION_TYPE);
+  }
   persistSourcesMeta();
+}
+
+export function saveCachedAccessSnapshot(access, sources) {
+  try {
+    const list = Array.isArray(sources) ? sources : cachedSourcesList;
+    if (access && typeof access === 'object') lastAccessSnapshot = access;
+    if (Array.isArray(sources) && sources.length) cachedSourcesList = sources.slice();
+    if (!lastAccessSnapshot || !lastAccessSnapshot.ok || !list.length) return;
+    safeSet(STORAGE.ACCESS_CACHE, JSON.stringify({
+      access: lastAccessSnapshot,
+      sources: list,
+      authorizedMovieProviders: authorizedMovieProviders,
+      authorizedSourceIds: authorizedSourceIds,
+      sourceTickets: sourceTickets,
+      etag: sourcesEtag,
+      catalogRev: sourcesCatalogRev,
+      savedAt: Date.now(),
+    }));
+  } catch (e) {}
+}
+
+export function loadCachedAccessSnapshot(maxAgeMs) {
+  const limit = (typeof maxAgeMs === 'number' && maxAgeMs > 0) ? maxAgeMs : ACCESS_CACHE_OFFLINE_GRACE_MS;
+  try {
+    const raw = safeGet(STORAGE.ACCESS_CACHE, '');
+    if (!raw) return null;
+    const snap = JSON.parse(raw);
+    if (!snap || typeof snap !== 'object' || !snap.access || !Array.isArray(snap.sources) || !snap.sources.length) return null;
+    const age = Date.now() - (Number(snap.savedAt) || 0);
+    if (age < 0 || age > limit) return null;
+    return Object.assign({}, snap, { ageMs: age, isFresh: age <= ACCESS_CACHE_FRESH_MS });
+  } catch (e) {
+    return null;
+  }
+}
+
+export function hydrateAuthorizedFromSnapshot(snap) {
+  if (!snap || !snap.access || !Array.isArray(snap.sources) || !snap.sources.length) return false;
+  authorizedMovieProviders = (snap.authorizedMovieProviders && typeof snap.authorizedMovieProviders === 'object')
+    ? Object.assign({}, snap.authorizedMovieProviders)
+    : {};
+  authorizedSourceIds = (snap.authorizedSourceIds && typeof snap.authorizedSourceIds === 'object')
+    ? Object.assign({}, snap.authorizedSourceIds)
+    : {};
+  sourceTickets = (snap.sourceTickets && typeof snap.sourceTickets === 'object')
+    ? Object.assign({}, snap.sourceTickets)
+    : {};
+  cachedSourcesList = snap.sources.slice();
+  lastAccessSnapshot = snap.access;
+  if (typeof snap.etag === 'string' && snap.etag) sourcesEtag = snap.etag;
+  if (typeof snap.catalogRev === 'string' && snap.catalogRev) sourcesCatalogRev = snap.catalogRev;
+  hasFetchedSources = true;
+  return true;
+}
+
+export function getCachedSourcesList() { return cachedSourcesList.slice(); }
+
+export function classifyAccessError(errOrData) {
+  if (!errOrData) return 'Không thể xác thực quyền truy cập. Vui lòng thử lại.';
+  const rawMsg = typeof errOrData === 'string'
+    ? errOrData
+    : String((errOrData && errOrData.message) || (errOrData && errOrData.error) || '');
+  const code = String((errOrData && (errOrData.reason || errOrData.code || errOrData.status)) || '').toLowerCase();
+  const low = normalizeAsciiLower(rawMsg + ' ' + code);
+
+  if (low.indexOf('network') >= 0 || low.indexOf('timeout') >= 0 || low.indexOf('offline') >= 0 || low.indexOf('khong ket noi') >= 0) {
+    return 'Không có kết nối mạng hoặc máy chủ đang bận. Vui lòng kiểm tra Wi-Fi/LAN trên TV.';
+  }
+  if (low.indexOf('het han') >= 0 || low.indexOf('expired') >= 0) {
+    return rawMsg || 'Mã kích hoạt đã hết hạn. Vui lòng gia hạn hoặc nhập mã mới.';
+  }
+  if (low.indexOf('thu hoi') >= 0 || low.indexOf('vo hieu') >= 0 || low.indexOf('revoked') >= 0 || low.indexOf('disabled') >= 0 || low.indexOf('bi khoa') >= 0) {
+    return rawMsg || 'Mã kích hoạt đã bị thu hồi hoặc tạm khóa.';
+  }
+  if (low.indexOf('gioi han') >= 0 || low.indexOf('thiet bi') >= 0 || low.indexOf('device_limit') >= 0 || low.indexOf('max device') >= 0) {
+    return rawMsg || 'Mã kích hoạt đã đạt giới hạn số thiết bị.';
+  }
+  if (low.indexOf('khong hop le') >= 0 || low.indexOf('khong dung') >= 0 || low.indexOf('invalid') >= 0 || low.indexOf('not found') >= 0) {
+    return rawMsg || 'Mã kích hoạt không đúng. Vui lòng kiểm tra lại.';
+  }
+  if (low.indexOf('quyen') >= 0 || low.indexOf('vip') >= 0 || low.indexOf('restricted') >= 0 || low.indexOf('forbidden') >= 0) {
+    return rawMsg || 'Nguồn này đang bị giới hạn hoặc yêu cầu mã kích hoạt cao hơn.';
+  }
+  return rawMsg || 'Không thể xác thực mã kích hoạt lúc này.';
 }
 
 export function getActiveHost() { return activeHost; }
@@ -256,11 +440,29 @@ export function getHh3dSites() { return hh3dSites.slice(); }
 export function getSourcesCatalogRev() { return sourcesCatalogRev; }
 export function getSourcesEtag() { return sourcesEtag; }
 export function getSourceTicketUrl(sourceId) { return sourceTickets[sourceId] || ''; }
-export function getAuthorizedMovieProviders() { return Object.keys(authorizedMovieProviders); }
+export function hasAuthorizedSourcesLoaded() { return hasFetchedSources; }
+export function getAuthorizedMovieProviders() { return hasFetchedSources ? Object.keys(authorizedMovieProviders) : []; }
+export function isMovieProviderAuthorized(prov) {
+  if (!prov || !hasFetchedSources) return false;
+  return !!authorizedMovieProviders[prov];
+}
 export function isSourceAuthorized(sourceId) {
-  const keys = Object.keys(authorizedSourceIds);
-  if (!keys.length) return true;
+  if (!sourceId || !hasFetchedSources) return false;
   return !!authorizedSourceIds[sourceId];
+}
+export function isChannelAuthorized(ch, fallbackSourceId) {
+  if (!hasFetchedSources || !ch) return false;
+  if (ch.searchProvider) return !!authorizedMovieProviders[ch.searchProvider];
+  const rawUrl = String(ch.url || '');
+  const epUrl = String(ch.episodesUrl || '');
+  if (ch.isHh3d || isHh3dWatchUrl(rawUrl)) return !!authorizedSourceIds['movie-hh3d-test'];
+  if (ch.isNguonc || isNguoncWatchUrl(rawUrl)) return !!authorizedSourceIds['movie-nguonc-test'] || !!authorizedMovieProviders['nguonc'];
+  if (rawUrl.indexOf('film4k') >= 0 || epUrl.indexOf('movie-film4k') >= 0) {
+    return !!authorizedSourceIds['movie-film4k-test'] || !!authorizedMovieProviders['film4k'];
+  }
+  const sid = String(ch.sourceId || fallbackSourceId || '');
+  if (sid) return !!authorizedSourceIds[sid];
+  return false;
 }
 
 export function isBackendHost(host) {
@@ -333,7 +535,7 @@ export async function forceRefreshToken() {
   return getSessionToken();
 }
 
-function buildAccessPayload(action, code, skipUpdate) {
+function buildAccessPayload(action, code, skipUpdate, fresh, tokenOverride) {
   const info = getLgDeviceInfo();
   const payload = {
     action: action === 'activate' ? 'activate' : 'check',
@@ -348,18 +550,21 @@ function buildAccessPayload(action, code, skipUpdate) {
     deviceFirmware: info.firmware || 'webOS TV',
   };
   if (skipUpdate) payload.skipUpdate = true;
+  if (fresh) payload.fresh = true;
   if (code) payload.code = String(code).trim();
-  const tok = getSessionToken();
+  const tok = tokenOverride !== undefined ? tokenOverride : getSessionToken();
   if (tok) payload.token = tok;
   return JSON.stringify(payload);
 }
 
-export async function postAccess(action, code, skipUpdate) {
-  const body = buildAccessPayload(action, code, skipUpdate);
+export async function postAccess(action, code, skipUpdate, fresh) {
   const hosts = candidateHosts();
   let lastErr = null;
   for (let i = 0; i < hosts.length; i++) {
     const host = hosts[i];
+    // For Standby check, prefer sending Paid token first so synced paid bindings stay VIP/Standard.
+    const sendTok = host === STANDBY_HOST ? (getPaidSessionToken() || getSessionToken(host)) : getSessionToken(host);
+    const body = buildAccessPayload(action, code, skipUpdate, !!fresh, sendTok);
     try {
       const res = await httpRequest('POST', 'https://' + host + '/getlink/access-api.php', {
         body: body,
@@ -370,8 +575,33 @@ export async function postAccess(action, code, skipUpdate) {
       try { data = JSON.parse(res.text); } catch (e) {}
       if (data && typeof data === 'object' && (res.status === 200 || data.message)) {
         markSuccess(host);
-        if (data.token) saveSessionToken(data.token);
-        if (data.ok === false) clearAllowance(false);
+        if (data.token) saveSessionToken(data.token, data.sessionType, host);
+        else if (data.ok === true && String(data.sessionType || '').toLowerCase() === 'paid' && sendTok) {
+          saveSessionToken(sendTok, 'paid', host);
+        } else if (data.ok === true && String(data.sessionType || '').toLowerCase() === 'guest' && host === PRIMARY_HOST) {
+          standbyGuestToken = '';
+          safeRemove(STORAGE.PAID_TOKEN);
+          safeSet(STORAGE.SESSION_TYPE, 'guest');
+        }
+        if (data.ok === false) {
+          const explicitRevokeOrExpire = data.revoked === true
+            || /h[eế]t\s*h[aạ]n|thu\s*h[oồ]i|v[oô]\s*hi[eệ]u|b[iị]\s*kh[oó]a|expired|revoked/i.test(String(data.message || '') + ' ' + String(data.reason || ''));
+          if (action !== 'activate' && host === PRIMARY_HOST) {
+            safeRemove(STORAGE.PAID_TOKEN);
+            safeSet(STORAGE.SESSION_TYPE, 'guest');
+            clearAllowance(false);
+          } else if (action !== 'activate' && host === STANDBY_HOST) {
+            // Standby non-destructive guard: do NOT wipe a valid paid user's allowance on Standby
+            // unless Standby explicitly confirms revocation/expiry (Standby D1 sync may lag after activation).
+            if (explicitRevokeOrExpire || !getPaidSessionToken()) {
+              clearAllowance(false);
+            }
+          } else if (action === 'activate') {
+            // Failed activation attempt should NOT wipe an existing valid session!
+          }
+        } else if (data.ok === true) {
+          lastAccessSnapshot = data;
+        }
         return data;
       }
       if (host === PRIMARY_HOST) markPrimaryFailed();
@@ -383,20 +613,21 @@ export async function postAccess(action, code, skipUpdate) {
   throw lastErr || new Error('Không kết nối được máy chủ LuXuBu TV.');
 }
 
-async function refreshTokenOnHost(host) {
+async function refreshTokenOnHost(host, fresh) {
   try {
+    const sendTok = host === STANDBY_HOST ? (getPaidSessionToken() || getSessionToken(host)) : getSessionToken(host);
     const res = await httpRequest('POST', 'https://' + host + '/getlink/access-api.php', {
-      body: buildAccessPayload('check', '', true),
+      body: buildAccessPayload('check', '', true, !!fresh, sendTok),
       headers: { 'Content-Type': 'application/json' },
       timeout: 10000,
     });
     const d = JSON.parse(res.text);
     if (d && d.ok && d.token) {
-      saveSessionToken(d.token);
+      saveSessionToken(d.token, d.sessionType, host);
       return d.token;
     }
   } catch (e) {}
-  return getSessionToken();
+  return getSessionToken(host);
 }
 
 export function applyHh3dConfig(cfg) {
@@ -444,21 +675,31 @@ export function applyNguoncConfig(cfg) {
   }
 }
 
-export async function fetchSources() {
+export async function fetchSources(forceFresh) {
   const deviceId = getOrCreateDeviceId();
   const hosts = candidateHosts();
   let lastErr = null;
   for (let i = 0; i < hosts.length; i++) {
     const host = hosts[i];
-    const url = 'https://' + host + '/getlink/sources.php?sportsBackend=1&movieFull=1&youtube=1&embed3d=1';
+    const url = 'https://' + host + '/getlink/sources.php?sportsBackend=1&movieFull=1&youtube=1&embed3d=1' + (forceFresh ? '&fresh=1' : '');
     try {
-      let tok = getSessionToken();
+      let tok = getSessionToken(host);
+      const reqHeaders = { 'X-Device': deviceId, 'X-Access-Token': tok };
+      if (!forceFresh && sourcesEtag && cachedSourcesList.length > 0) {
+        reqHeaders['If-None-Match'] = sourcesEtag;
+      }
       let res = await httpRequest('GET', url, {
-        headers: { 'X-Device': deviceId, 'X-Access-Token': tok },
+        headers: reqHeaders,
         timeout: 15000,
       });
+      if (res.status === 304 && cachedSourcesList.length > 0) {
+        markSuccess(host);
+        hasFetchedSources = true;
+        saveCachedAccessSnapshot(lastAccessSnapshot, cachedSourcesList);
+        return cachedSourcesList.slice();
+      }
       if ((res.status === 401 || res.status === 403) && res.text.trim().startsWith('{')) {
-        tok = await refreshTokenOnHost(host);
+        tok = await refreshTokenOnHost(host, !!forceFresh);
         res = await httpRequest('GET', url, {
           headers: { 'X-Device': deviceId, 'X-Access-Token': tok },
           timeout: 15000,
@@ -562,8 +803,11 @@ export async function fetchSources() {
           });
           authorizedMovieProviders = nextAuthorized;
           authorizedSourceIds = nextSourceIds;
+          hasFetchedSources = true;
           sourceTickets = nextTickets;
+          cachedSourcesList = mapped.slice();
           persistSourcesMeta();
+          saveCachedAccessSnapshot(lastAccessSnapshot, mapped);
           return mapped;
         }
       }
@@ -592,7 +836,7 @@ export async function fetchBackendText(rawUrl, expectM3u) {
     const host = hosts[i];
     const target = 'https://' + host + pq;
     try {
-      let tok = getSessionToken();
+      let tok = getSessionToken(host);
       let res = await httpRequest('GET', target, {
         headers: { 'X-Device': deviceId, 'X-Access-Token': tok },
         timeout: 18000,
@@ -997,7 +1241,7 @@ async function fetchGatewayJson(urlBuilder) {
     const host = hosts[i];
     const target = urlBuilder(host);
     try {
-      let tok = getSessionToken();
+      let tok = getSessionToken(host);
       let res = await httpRequest('GET', target, {
         headers: { 'X-Device': deviceId, 'X-Access-Token': tok },
         timeout: 16000,
@@ -1059,18 +1303,7 @@ function buildHh3dEpIdentityKey(num, lowerPath, label) {
 }
 
 function sortEpisodesByNumberAsc(eps) {
-  if (!Array.isArray(eps) || eps.length <= 1) return eps;
-  return eps.slice().sort(function (a, b) {
-    const na = extractHh3dEpNum(a.name);
-    const nb = extractHh3dEpNum(b.name);
-    const ah = na >= 0, bh = nb >= 0;
-    if (ah && bh && na !== nb) return na - nb;
-    if (ah !== bh) return ah ? -1 : 1;
-    const ad = isVietnameseVoiceoverOrDubbed(a.name);
-    const bd = isVietnameseVoiceoverOrDubbed(b.name);
-    if (ad !== bd) return ad ? -1 : 1;
-    return String(a.name || '').localeCompare(String(b.name || ''));
-  });
+  return normalizeAndSortEpisodes(eps, { dedupe: true });
 }
 
 export function pickPreferredServerType(servers, requestedType) {
@@ -1082,6 +1315,7 @@ export function pickPreferredServerType(servers, requestedType) {
       const t = String(servers[i].type || '');
       if (t.toLowerCase() === lowReq) return t;
     }
+    // Match composite svN:type fallback across episodes on Halim sites
     const colon = req.indexOf(':');
     if (colon > 0 && colon + 1 < req.length) {
       const baseType = req.slice(colon + 1).toLowerCase();
@@ -1092,6 +1326,7 @@ export function pickPreferredServerType(servers, requestedType) {
         }
       }
     }
+    // Match NguonC emb:<serverLabel>|<embedUrl> by server label across episodes
     if (req.indexOf('emb:') === 0) {
       const bar = req.indexOf('|');
       const prefLabel = bar > 4 ? req.slice(4, bar).toLowerCase() : '';
@@ -1102,12 +1337,14 @@ export function pickPreferredServerType(servers, requestedType) {
         }
       }
     } else {
+      // Match plain server label (e.g. from Episode Picker tab)
       for (let i = 0; i < servers.length; i++) {
         const lbl = String(servers[i].label || '').toLowerCase();
         if (lbl === lowReq) return String(servers[i].type || req);
       }
     }
   }
+  // Default priority: Vietnamese Voiceover (Thuyết minh) / Dubbed (Lồng tiếng) first
   for (let i = 0; i < servers.length; i++) {
     const t = String(servers[i].type || '');
     const lbl = String(servers[i].label || '');
@@ -1204,8 +1441,7 @@ function parseHh3dEpisodesHtml(siteId, html, finalUrl) {
     }
   }
 
-  const sorted = sortEpisodesByNumberAsc(rawEps);
-  const episodes = sorted.map(function (it, i) {
+  const rawMapped = rawEps.map(function (it, i) {
     return {
       id: 'hh3d-' + i,
       name: it.name,
@@ -1215,6 +1451,7 @@ function parseHh3dEpisodesHtml(siteId, html, finalUrl) {
       siteId: siteId,
     };
   });
+  const episodes = normalizeAndSortEpisodes(rawMapped, { dedupe: true });
 
   return {
     ok: episodes.length > 0,
@@ -1247,6 +1484,7 @@ export async function fetchHh3dEpisodes(watchUrl) {
     directErr = e;
   }
 
+  // Masked Worker gateway fallback (/getlink/hh3d-fallback.php)
   const data = await fetchGatewayJson(function (host) {
     return buildHh3dFallbackUrl(host, 'episodes', siteId, movieUrl, '');
   });
@@ -1432,6 +1670,10 @@ async function resolveHh3dEmbedDirect(epUrl, requestedType) {
     }
   }
 
+  const urlHint = extractHh3dEpisodeHintFromUrl(finalUrl);
+  const chosenSrvObj = servers.find(function (s) { return s.type === chosenType; });
+  const preferDub = isVietnameseVoiceoverOrDubbed((chosenSrvObj && chosenSrvObj.label) || chosenType);
+
   return {
     ok: !!embedUrl,
     epUrl: finalUrl,
@@ -1439,6 +1681,10 @@ async function resolveHh3dEmbedDirect(epUrl, requestedType) {
     m3u8Url: '',
     pageMode: !embedUrl,
     selectedType: chosenType,
+    movieSlug: urlHint.slug,
+    epNum: urlHint.epNum,
+    epName: chapterSt || '',
+    preferDub: preferDub,
     servers: servers,
     viaFallback: false,
   };
@@ -1464,19 +1710,27 @@ export async function resolveHh3dEmbed(rawEpUrl, requestedType) {
     directErr = e;
   }
 
+  // Fallback via masked Worker gateway (/getlink/hh3d-fallback.php)
   try {
     const data = await fetchGatewayJson(function (host) {
       return buildHh3dFallbackUrl(host, 'resolve', siteId, epUrl, requestedType || '');
     });
     if (data && typeof data === 'object') {
       const servers = Array.isArray(data.servers) ? data.servers : [];
+      const urlHint = extractHh3dEpisodeHintFromUrl(data.epUrl || epUrl);
+      const selType = data.selectedType || requestedType || '';
+      const chosenSrvObj = servers.find(function (s) { return s.type === selType; });
       return {
         ok: !!(data.embedUrl || data.m3u8Url),
         epUrl: data.epUrl || epUrl,
         embedUrl: data.embedUrl || '',
         m3u8Url: data.m3u8Url || data.m3u8 || '',
         pageMode: !data.embedUrl && !data.m3u8Url,
-        selectedType: data.selectedType || requestedType || '',
+        selectedType: selType,
+        movieSlug: urlHint.slug,
+        epNum: urlHint.epNum,
+        epName: '',
+        preferDub: isVietnameseVoiceoverOrDubbed((chosenSrvObj && chosenSrvObj.label) || selType),
         servers: servers,
         viaFallback: true,
       };
@@ -1584,6 +1838,9 @@ export async function fetchNguoncEpisodes(watchUrl) {
     }
   }
 
+  const normalizedEpisodes = normalizeAndSortEpisodes(episodes, { dedupe: true });
+
+  // Persist entire movie map in movie-keyed LRU (handles 350+ eps without evicting Ep 1/2/3!)
   putNguoncMovieCache(slug, {
     title: title,
     poster: poster,
@@ -1591,7 +1848,7 @@ export async function fetchNguoncEpisodes(watchUrl) {
     at: Date.now(),
   });
 
-  if (!episodes.length) {
+  if (!normalizedEpisodes.length) {
     throw new Error('Phim chưa có tập phát trên Rạp 8.');
   }
 
@@ -1601,8 +1858,8 @@ export async function fetchNguoncEpisodes(watchUrl) {
     poster: poster,
     isNguonc: true,
     viaFallback: viaFallback,
-    episodes: episodes,
-    firstUrl: episodes[0].url,
+    episodes: normalizedEpisodes,
+    firstUrl: normalizedEpisodes[0].url,
   };
 }
 
@@ -1646,12 +1903,23 @@ export async function resolveNguoncEmbed(rawEpUrl, requestedType) {
   const chosenToken = pickPreferredServerType(svList, effectivePref);
   let chosenObj = svList.find(function (x) { return x.type === chosenToken; }) || svList[0];
 
+  // If the selected server has no direct m3u8, check if an alternate server with matching audio provides one
+  if (chosenObj && !chosenObj.m3u8) {
+    const wantDub = isVietnameseVoiceoverOrDubbed(chosenObj.label || effectivePref);
+    const altM3u8 = svList.find(function (x) {
+      return x.m3u8 && isVietnameseVoiceoverOrDubbed(x.label) === wantDub;
+    }) || svList.find(function (x) { return !!x.m3u8; });
+    if (altM3u8 && !requestedType) chosenObj = altM3u8;
+  }
+
   let embedUrl = (chosenObj && chosenObj.embed) || '';
   let m3u8Url = (chosenObj && chosenObj.m3u8) || '';
   if (!embedUrl && chosenToken.indexOf('emb:') === 0) {
     const bar = chosenToken.indexOf('|');
     if (bar > 4) embedUrl = chosenToken.slice(bar + 1).trim();
   }
+
+  const epMeta = extractSeasonAndEpisode(epKey.replace(/-/g, ' '), 0);
 
   return {
     ok: !!(m3u8Url || embedUrl),
@@ -1660,11 +1928,17 @@ export async function resolveNguoncEmbed(rawEpUrl, requestedType) {
     m3u8Url: m3u8Url,
     pageMode: !embedUrl && !m3u8Url,
     selectedType: chosenObj ? chosenObj.type : chosenToken,
+    movieTitle: (cached && cached.title) || slug.replace(/-/g, ' '),
+    movieSlug: slug,
+    epNum: epMeta.epNum,
+    epName: epKey,
+    preferDub: isVietnameseVoiceoverOrDubbed((chosenObj && chosenObj.label) || effectivePref),
     servers: svList.map(function (x) { return { type: x.type, label: x.label, embed: x.embed, m3u8: x.m3u8 }; }),
     viaFallback: viaFallback,
   };
 }
 
+// Fast best-effort direct .m3u8 extractor from embed URL (gives smooth native HLS.js on TV whenever CORS allows!)
 export async function tryExtractDirectM3u8FromEmbed(embedUrl) {
   const s = String(embedUrl || '').trim();
   if (!s || !/^https?:\/\//i.test(s)) return '';
@@ -1678,6 +1952,297 @@ export async function tryExtractDirectM3u8FromEmbed(embedUrl) {
     }
   } catch (e) {}
   return '';
+}
+
+// MARK: - Task 1: Direct-HLS Cross-Source Fallback Resolver for Tizen TV
+// On Samsung Tizen (file:// origin), streamfree.vip (HH 3D) returns HTTP 400 without site Referer and
+// embed*.streamc.xyz (Cinema 8) returns HTTP 403 without Referer + uses ES2020 JS incompatible with Tizen < 6.0.
+// This resolver algorithmically matches the movie title/slug & episode number against CORS-enabled direct-HLS
+// catalogs (KKPhim phimapi.com + OPhim ophim1.com) so HH 3D & Cinema 8 play natively on HLS.js & AVPlay!
+
+const CROSS_HLS_BLOCKED_EMBED_RE = /(?:^|\.)(?:streamfree\.vip|streamc\.xyz|hydrax\.net|abyss\.to|short\.ink)$/i;
+const crossHlsMovieCache = {};
+const crossHlsMovieLru = [];
+const CROSS_HLS_MOVIE_CACHE_MAX = 32;
+const CROSS_HLS_MOVIE_TTL_MS = 30 * 60 * 1000;
+
+export function isTizenBlockedEmbedHost(embedUrl) {
+  try {
+    const host = new URL(String(embedUrl || '')).hostname.toLowerCase();
+    return CROSS_HLS_BLOCKED_EMBED_RE.test(host);
+  } catch (e) {
+    return false;
+  }
+}
+
+export function extractHh3dEpisodeHintFromUrl(epUrl) {
+  let slug = '';
+  let epNum = -1;
+  try {
+    const p = new URL(String(epUrl || '')).pathname.toLowerCase();
+    const parts = p.split('/').filter(Boolean);
+    for (let i = 0; i < parts.length; i++) {
+      const seg = parts[i].replace(/\.html$/i, '');
+      const tm = /(?:^|-)tap-0*(\d+(?:\.\d+)?)(?:-|$)/i.exec(seg);
+      if (tm && tm[1]) {
+        const n = Number(tm[1]);
+        if (Number.isFinite(n)) epNum = n;
+      }
+      if (!slug && seg.indexOf('xem-phim-') === 0) {
+        slug = seg.replace(/^xem-phim-/, '').replace(/-tap-\d+.*$/, '').replace(/-sv\d+$/, '');
+      } else if (!slug && seg.indexOf('watch-') === 0) {
+        slug = seg.replace(/^watch-/, '').replace(/-tap-\d+.*$/, '').replace(/-sv\d+$/, '');
+      } else if (!slug && i === 0 && seg.indexOf('tap-') !== 0) {
+        slug = seg.replace(/-tap-\d+.*$/, '').replace(/-sv\d+$/, '');
+      }
+    }
+  } catch (e) {}
+  return { slug: slug, epNum: epNum };
+}
+
+export function stripEpisodeProgressForSearch(rawTitle) {
+  let s = cleanMovieTitle(rawTitle || '');
+  let prev = '';
+  let guard = 0;
+  while (s !== prev && guard < 5) {
+    prev = s;
+    guard++;
+    // Strip HH 3D / M3U progress suffixes like "(Tập 172/180 [4K])", "(Full 38/38)", "[Tập 45]", "(4K)"
+    s = s.replace(/\s*\(\s*(?:t[aậ]p\b|ep\b|full\b|ho[aà]n\s*t[aấ]t|4k\b|2k\b|hd\b|fhd\b|vietsub|thuy[eế]t\s*minh|l[oồ]ng\s*ti[eế]ng)[^)]*\)\s*$/i, '').trim();
+    s = s.replace(/\s*\[\s*(?:t[aậ]p\b|ep\b|full\b|ho[aà]n\s*t[aấ]t|4k\b|2k\b|hd\b|fhd\b|vietsub|thuy[eế]t\s*minh|l[oồ]ng\s*ti[eế]ng)[^\]]*\]\s*$/i, '').trim();
+    s = s.replace(/\s*[-–—|·]\s*t[aậ]p\s*\d+(?:\s*\/\s*\d+)?.*$/i, '').trim();
+  }
+  return s || cleanMovieTitle(rawTitle || '');
+}
+
+export function scoreCrossTitleMatch(queryTitle, candName, candOrigin) {
+  const q = normalizeVi(stripEpisodeProgressForSearch(queryTitle || ''));
+  if (!q) return 0;
+  const cands = [
+    normalizeVi(stripEpisodeProgressForSearch(candName || '')),
+    normalizeVi(stripEpisodeProgressForSearch(candOrigin || '')),
+  ].filter(Boolean);
+  let best = 0;
+  const qTokens = q.split(' ').filter(function (t) { return t.length > 0; });
+  for (let i = 0; i < cands.length; i++) {
+    const c = cands[i];
+    if (!c) continue;
+    if (c === q) return 100;
+    if (c.indexOf(q) === 0 || q.indexOf(c) === 0) {
+      const lenRatio = Math.min(c.length, q.length) / Math.max(c.length, q.length);
+      if (lenRatio >= 0.6) best = Math.max(best, Math.round(78 + lenRatio * 18));
+    }
+    const cTokens = c.split(' ').filter(function (t) { return t.length > 0; });
+    if (qTokens.length && cTokens.length) {
+      let inter = 0;
+      for (let qi = 0; qi < qTokens.length; qi++) {
+        if (cTokens.indexOf(qTokens[qi]) >= 0) inter++;
+      }
+      const coverageQ = inter / qTokens.length;
+      const jaccard = inter / (qTokens.length + cTokens.length - inter);
+      if (coverageQ >= 0.8 && jaccard >= 0.55) {
+        best = Math.max(best, Math.round(64 + jaccard * 32));
+      }
+    }
+  }
+  return best;
+}
+
+function putCrossHlsMovieCache(key, value) {
+  if (!key) return;
+  crossHlsMovieCache[key] = { value: value, expiresAt: Date.now() + CROSS_HLS_MOVIE_TTL_MS };
+  const idx = crossHlsMovieLru.indexOf(key);
+  if (idx >= 0) crossHlsMovieLru.splice(idx, 1);
+  crossHlsMovieLru.push(key);
+  while (crossHlsMovieLru.length > CROSS_HLS_MOVIE_CACHE_MAX) {
+    const oldest = crossHlsMovieLru.shift();
+    if (oldest) delete crossHlsMovieCache[oldest];
+  }
+}
+
+function getCrossHlsMovieCache(key) {
+  const entry = crossHlsMovieCache[key];
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    delete crossHlsMovieCache[key];
+    return null;
+  }
+  return entry.value;
+}
+
+function extractPhimApiEpisodes(detailObj, providerLabel) {
+  const out = [];
+  const groups = Array.isArray(detailObj && detailObj.episodes) ? detailObj.episodes : [];
+  for (let i = 0; i < groups.length; i++) {
+    const g = groups[i] || {};
+    const srvName = sanitizeSubtitle(String(g.server_name || ('Server ' + (i + 1))));
+    const items = Array.isArray(g.server_data) ? g.server_data : [];
+    for (let j = 0; j < items.length; j++) {
+      const it = items[j] || {};
+      const m3u8 = String(it.link_m3u8 || '').trim();
+      if (!/^https?:\/\//i.test(m3u8)) continue;
+      const name = String(it.name || it.slug || ('Tập ' + (j + 1)));
+      const meta = extractSeasonAndEpisode(name, j);
+      out.push({
+        name: name,
+        slug: String(it.slug || '').toLowerCase(),
+        server: srvName,
+        isDub: isVietnameseVoiceoverOrDubbed(srvName),
+        url: m3u8,
+        epNum: meta.epNum,
+        isFull: meta.isFull,
+        providerLabel: providerLabel,
+      });
+    }
+  }
+  return out;
+}
+
+export function pickMatchedDirectHlsEpisode(catalogEps, opts) {
+  if (!Array.isArray(catalogEps) || !catalogEps.length) return null;
+  const wantNum = (opts && typeof opts.epNum === 'number' && opts.epNum >= 0) ? opts.epNum : -1;
+  const wantNameNorm = normalizeAsciiLower((opts && opts.epName) || '');
+  const preferDub = !!(opts && opts.preferDub);
+
+  let matches = [];
+  if (wantNum >= 0) {
+    matches = catalogEps.filter(function (e) {
+      return e.epNum >= 0 && Math.abs(e.epNum - wantNum) < 0.001;
+    });
+  }
+  if (!matches.length && wantNameNorm) {
+    matches = catalogEps.filter(function (e) {
+      const en = normalizeAsciiLower(e.name);
+      return en === wantNameNorm || e.slug === wantNameNorm || (wantNameNorm.indexOf('full') >= 0 && e.isFull);
+    });
+  }
+  if (!matches.length && wantNum < 0 && catalogEps.length <= 4) {
+    // Single movie ("Full")
+    matches = catalogEps.filter(function (e) { return e.isFull; });
+    if (!matches.length) matches = [catalogEps[0]];
+  }
+  if (!matches.length) return null;
+
+  matches.sort(function (a, b) {
+    const aPref = (a.isDub === preferDub) ? 0 : 1;
+    const bPref = (b.isDub === preferDub) ? 0 : 1;
+    if (aPref !== bPref) return aPref - bPref;
+    return a.isDub === b.isDub ? 0 : (a.isDub ? -1 : 1);
+  });
+
+  const best = matches[0];
+  return {
+    url: best.url,
+    serverLabel: best.server,
+    providerLabel: best.providerLabel,
+    matchedEpName: best.name,
+    alternates: matches.slice(1).map(function (x) { return { url: x.url, serverLabel: x.server, providerLabel: x.providerLabel }; }),
+  };
+}
+
+export async function resolveDirectHlsFallbackForEmbed(opts) {
+  opts = opts || {};
+  const reqFn = typeof opts.httpFn === 'function' ? opts.httpFn : httpRequest;
+  const cleanTitle = stripEpisodeProgressForSearch(opts.title || '');
+  const rawSlug = String(opts.slug || '').trim().toLowerCase().replace(/[^a-z0-9-]/g, '');
+  const epMeta = extractSeasonAndEpisode(opts.epName || '', 0);
+  const wantNum = (typeof opts.epNum === 'number' && opts.epNum >= 0) ? opts.epNum : epMeta.epNum;
+  const preferDub = !!opts.preferDub;
+
+  const movieCacheKey = normalizeVi(cleanTitle) || rawSlug;
+  if (!movieCacheKey) return null;
+
+  const epCacheKey = 'emb_hls:' + movieCacheKey + '|ep:' + wantNum + '|dub:' + (preferDub ? '1' : '0');
+  const cachedEp = getCachedResolvedStream(epCacheKey);
+  if (cachedEp && cachedEp.url) return cachedEp;
+
+  let catalogEps = getCrossHlsMovieCache(movieCacheKey);
+
+  if (!catalogEps) {
+    const fetchJson = async function (url, timeoutMs) {
+      try {
+        const r = await reqFn('GET', url, { timeout: timeoutMs || 5500 });
+        if (r && r.status >= 200 && r.status < 300 && r.text) return JSON.parse(r.text);
+      } catch (e) {}
+      return null;
+    };
+
+    const collected = [];
+    // Phase 1: Fast direct slug lookup (exact hit for Cinema 8 / NguonC slugs!)
+    if (rawSlug) {
+      const directPair = await Promise.all([
+        fetchJson('https://phimapi.com/phim/' + encodeURIComponent(rawSlug), 4500),
+        fetchJson('https://ophim1.com/phim/' + encodeURIComponent(rawSlug), 4500),
+      ]);
+      if (directPair[0] && directPair[0].status !== false) {
+        const eps = extractPhimApiEpisodes(directPair[0], 'KKPhim HLS');
+        for (let i = 0; i < eps.length; i++) collected.push(eps[i]);
+      }
+      if (directPair[1] && directPair[1].status !== false) {
+        const eps = extractPhimApiEpisodes(directPair[1], 'OPhim HLS');
+        for (let i = 0; i < eps.length; i++) collected.push(eps[i]);
+      }
+    }
+
+    // Phase 2: Algorithmic title search across KKPhim + OPhim (works for HH 3D & differently-slugged Cinema 8 titles!)
+    if (!collected.length && cleanTitle) {
+      const encQ = encodeURIComponent(cleanTitle);
+      const searchPair = await Promise.all([
+        fetchJson('https://phimapi.com/v1/api/tim-kiem?keyword=' + encQ + '&limit=8', 5000),
+        fetchJson('https://ophim1.com/v1/api/tim-kiem?keyword=' + encQ, 5000),
+      ]);
+
+      const pickBestCandidate = function (items, apiBase, label) {
+        if (!Array.isArray(items) || !items.length) return null;
+        let bestItem = null;
+        let bestScore = 0;
+        for (let i = 0; i < items.length; i++) {
+          const it = items[i];
+          if (!it || !it.slug) continue;
+          const sc = scoreCrossTitleMatch(cleanTitle, it.name || it.title || '', it.origin_name || '');
+          if (sc > bestScore) {
+            bestScore = sc;
+            bestItem = it;
+          }
+        }
+        return (bestItem && bestScore >= 65) ? { slug: String(bestItem.slug).trim(), apiBase: apiBase, label: label, score: bestScore } : null;
+      };
+
+      const kkItems = (searchPair[0] && searchPair[0].data && searchPair[0].data.items) || [];
+      const opItems = (searchPair[1] && searchPair[1].data && searchPair[1].data.items) || [];
+      const candidates = [
+        pickBestCandidate(kkItems, 'https://phimapi.com/phim/', 'KKPhim HLS'),
+        pickBestCandidate(opItems, 'https://ophim1.com/phim/', 'OPhim HLS'),
+      ].filter(Boolean);
+
+      if (candidates.length) {
+        const details = await Promise.all(candidates.map(function (c) {
+          return fetchJson(c.apiBase + encodeURIComponent(c.slug), 5500).then(function (d) {
+            return d ? extractPhimApiEpisodes(d, c.label) : [];
+          });
+        }));
+        for (let i = 0; i < details.length; i++) {
+          for (let j = 0; j < details[i].length; j++) collected.push(details[i][j]);
+        }
+      }
+    }
+
+    catalogEps = collected;
+    if (catalogEps.length) {
+      putCrossHlsMovieCache(movieCacheKey, catalogEps);
+    }
+  }
+
+  const picked = pickMatchedDirectHlsEpisode(catalogEps, {
+    epNum: wantNum,
+    epName: opts.epName || '',
+    preferDub: preferDub,
+  });
+  if (picked && picked.url) {
+    setCachedResolvedStream(epCacheKey, picked, RESOLVED_STREAM_TTL_MS);
+    return picked;
+  }
+  return null;
 }
 
 function parseHh3dSearchHtml(siteId, siteName, origin, html) {
@@ -1804,6 +2369,7 @@ export async function searchHh3dMovies(query, siteFilter, localChannels) {
     }
   }
 
+  // Merge/fallback with local HH 3D M3U catalog matches (important on Smart TVs when a 3D site blocks CORS)
   if (Array.isArray(localChannels) && localChannels.length) {
     const nq = normalizeVi(q);
     for (let i = 0; i < localChannels.length; i++) {
@@ -1838,7 +2404,7 @@ const FILM4K_SWR_FRESH_MS = 15 * 60 * 1000;
 const FILM4K_SWR_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const FILM4K_CACHE_STORAGE_KEY = 'https://luxubu-swr.local/film4k-playlist.m3u';
 let f4kWatchCache = {};
-let f4kMemorySwr = null;
+let f4kMemorySwr = null; // { text, rev, at }
 
 async function readFilm4kSwrCache() {
   if (f4kMemorySwr && f4kMemorySwr.text) return f4kMemorySwr;
@@ -1887,11 +2453,13 @@ async function writeFilm4kSwrCache(text, rev) {
       return;
     }
   } catch (e) {}
+  // Safe localStorage fallback with size guard so we never blow 5MB quota
   if (text.length <= 1800000) {
     safeSet(STORAGE.FILM4K_SWR, JSON.stringify(entry));
   }
 }
 
+// Bounded non-dropping concurrency worker pool (replaces 78-XHR burst on Smart TVs!)
 export async function runBoundedQueue(tasks, maxConcurrency) {
   const limit = Math.max(1, Math.min(Number(maxConcurrency) || 5, tasks.length || 1));
   const results = new Array(tasks.length);
@@ -1962,6 +2530,7 @@ export async function fetchFilm4kPlaylist(sourceUrl) {
     return { key: g[0], label: label, path: g[2], cap: cap, pagesCount: pagesCount, pages: new Array(pagesCount) };
   });
 
+  // Flatten all page fetches into a bounded concurrency queue (concurrency 5, never drops a page!)
   const jobs = [];
   for (let gi = 0; gi < groupSpecs.length; gi++) {
     const spec = groupSpecs[gi];
@@ -2079,7 +2648,8 @@ export async function fetchFilm4kWatch(slug, forceFresh) {
       });
     }
   }
-  const entry = { title: title, poster: poster, episodes: episodes, links: links, firstUrl: firstUrl, at: Date.now() };
+  const sortedF4kEps = normalizeAndSortEpisodes(episodes, { dedupe: true });
+  const entry = { title: title, poster: poster, episodes: sortedF4kEps, links: links, firstUrl: firstUrl, at: Date.now() };
   f4kWatchCache[key] = entry;
   return entry;
 }
@@ -2094,6 +2664,7 @@ export async function fetchPlaylistForSource(source, opts) {
     if (cached && cached.text && (nowMs - cached.at) < FILM4K_SWR_MAX_AGE_MS && revMatches) {
       sendSourceStatsPing(source.url, cached.text.length, 'film4k');
       if ((nowMs - cached.at) >= FILM4K_SWR_FRESH_MS) {
+        // Stale-while-revalidate in background without blocking TV UI
         fetchBackendText(source.url, true).then(function (freshText) {
           writeFilm4kSwrCache(freshText, sourcesCatalogRev);
         }).catch(function () {});
@@ -2158,11 +2729,12 @@ export async function fetchEpisodes(episodesUrl) {
       }
     }
   }
+  const normalizedEpisodes = normalizeAndSortEpisodes(episodes, { dedupe: true });
   return {
     title: cleanMovieTitle(obj.title || obj.name || 'Danh sách tập'),
     poster: obj.poster || '',
-    episodes: episodes,
-    firstUrl: obj.first || (episodes[0] ? episodes[0].url : ''),
+    episodes: normalizedEpisodes,
+    firstUrl: obj.first || (normalizedEpisodes[0] ? normalizedEpisodes[0].url : ''),
   };
 }
 
@@ -2356,6 +2928,7 @@ async function searchSingleCinema(provider, q, page) {
     } catch (e) {}
   }
 
+  // hihi, np, cobe (and film4k fallback) via authenticated backend /getlink/extra-search.php
   const text = await fetchBackendText('https://' + activeHost + '/getlink/extra-search.php?provider=' + encodeURIComponent(provider) + '&q=' + encQ + '&page=' + p, false);
   const d = JSON.parse(text);
   const list = Array.isArray(d && d.items) ? d.items : [];
@@ -2375,16 +2948,14 @@ export async function searchAllCinemas(query, scope, page, fallbackLocalChannels
   if (!q) return { items: [], more: false, errors: [] };
   const p = Math.max(1, Number(page) || 1);
   const allTargets = ['film4k', 'kk', 'mam', 'vs', 'hihi', 'np', 'cobe', 'nguonc'];
-  const allowedKeys = Object.keys(authorizedMovieProviders);
+  if (!hasFetchedSources) return { items: [], more: false, errors: [] };
   let rawTargets;
   if (Array.isArray(scope)) rawTargets = scope.slice();
   else if (!scope || scope === 'all') rawTargets = allTargets;
   else if (scope === 'rap1_6') rawTargets = ['kk', 'mam', 'vs', 'hihi', 'np', 'cobe'];
   else rawTargets = [scope];
 
-  const targets = allowedKeys.length
-    ? rawTargets.filter(function (prov) { return !!authorizedMovieProviders[prov]; })
-    : rawTargets;
+  const targets = rawTargets.filter(function (prov) { return !!authorizedMovieProviders[prov]; });
   if (!targets.length) return { items: [], more: false, errors: [] };
 
   const settled = await Promise.all(targets.map(function (prov) {
@@ -2425,8 +2996,7 @@ export async function prepareSearchedMovie(ch) {
   const prov = String((ch && ch.searchProvider) || '');
   const slug = String((ch && ch.searchSlug) || '');
   if (!prov || !slug) throw new Error('Thiếu thông tin phim');
-  const allowedKeys = Object.keys(authorizedMovieProviders);
-  if (allowedKeys.length && !authorizedMovieProviders[prov]) {
+  if (!hasFetchedSources || !authorizedMovieProviders[prov]) {
     throw new Error('Nguồn phim này đang ẩn hoặc yêu cầu mã kích hoạt cao hơn.');
   }
 
@@ -2455,12 +3025,13 @@ export async function prepareSearchedMovie(ch) {
         eps.push({ id: 'kk-' + i + '-' + j, name: epName, server: srv, url: u });
       }
     }
-    if (!eps.length) throw new Error('Phim chưa có link phát trên Rạp 1.');
+    const sortedEps = normalizeAndSortEpisodes(eps, { dedupe: true });
+    if (!sortedEps.length) throw new Error('Phim chưa có link phát trên Rạp 1.');
     return {
       title: cleanMovieTitle((d && d.movie && d.movie.name) || ch.name),
       poster: (d && d.movie && (d.movie.poster_url || d.movie.thumb_url)) || ch.logo,
-      episodes: eps,
-      firstUrl: eps[0].url,
+      episodes: sortedEps,
+      firstUrl: sortedEps[0].url,
     };
   }
 
@@ -2509,8 +3080,9 @@ export async function prepareSearchedMovie(ch) {
       }
       if (eps.length >= 2) break;
     }
-    if (!eps.length) throw new Error('Phim chưa có link M3U8 trên Rạp 2.');
-    return { title: cleanMovieTitle(ch.name), poster: ch.logo, episodes: eps, firstUrl: eps[0].url };
+    const sortedMam = normalizeAndSortEpisodes(eps, { dedupe: true });
+    if (!sortedMam.length) throw new Error('Phim chưa có link M3U8 trên Rạp 2.');
+    return { title: cleanMovieTitle(ch.name), poster: ch.logo, episodes: sortedMam, firstUrl: sortedMam[0].url };
   }
 
   if (prov === 'vs') {
@@ -2526,10 +3098,12 @@ export async function prepareSearchedMovie(ch) {
     if (!eps.length && obj && obj.first) {
       eps.push({ id: 'vs-0', name: 'Full', server: 'Server 1', url: obj.first });
     }
-    if (!eps.length) throw new Error('Phim chưa có link phát trên Rạp 3.');
-    return { title: cleanMovieTitle(obj.title || ch.name), poster: obj.poster || ch.logo, episodes: eps, firstUrl: obj.first || eps[0].url };
+    const sortedVs = normalizeAndSortEpisodes(eps, { dedupe: true });
+    if (!sortedVs.length) throw new Error('Phim chưa có link phát trên Rạp 3.');
+    return { title: cleanMovieTitle(obj.title || ch.name), poster: obj.poster || ch.logo, episodes: sortedVs, firstUrl: obj.first || sortedVs[0].url };
   }
 
+  // hihi, np, cobe via /getlink/extra-movie.php
   const text = await fetchBackendText('https://' + activeHost + '/getlink/extra-movie.php?provider=' + encodeURIComponent(prov) + '&slug=' + encodeURIComponent(slug), false);
   const obj = JSON.parse(text);
   const eps = [];
@@ -2542,8 +3116,9 @@ export async function prepareSearchedMovie(ch) {
   if (!eps.length && obj && obj.first) {
     eps.push({ id: prov + '-0', name: 'Full', server: 'Server 1', url: obj.first });
   }
-  if (!eps.length) throw new Error('Phim chưa có tập phát trên ' + cinemaShortLabel(prov) + '.');
-  return { title: cleanMovieTitle(obj.title || ch.name), poster: obj.poster || ch.logo, episodes: eps, firstUrl: obj.first || eps[0].url };
+  const sortedExtra = normalizeAndSortEpisodes(eps, { dedupe: true });
+  if (!sortedExtra.length) throw new Error('Phim chưa có tập phát trên ' + cinemaShortLabel(prov) + '.');
+  return { title: cleanMovieTitle(obj.title || ch.name), poster: obj.poster || ch.logo, episodes: sortedExtra, firstUrl: obj.first || sortedExtra[0].url };
 }
 
 export async function searchYoutubeCatalog(source, query) {
@@ -2586,6 +3161,14 @@ export async function searchYoutubeCatalog(source, query) {
       isInfoCard: false,
     };
   }).filter(function (x) { return !!x.url; });
+}
+
+export async function searchMovies(source, query) {
+  const q = String(query || '').trim();
+  if (!q) return [];
+  const scope = (source && source.movieProvider) ? source.movieProvider : 'all';
+  const res = await searchAllCinemas(q, scope, 1);
+  return res.items;
 }
 
 export async function checkWebosUpdate() {

@@ -1,11 +1,30 @@
-// Shared Episode Picker Model & Label Sanitizer (Android APK v1.0.15 Cinema 8 100% Parity).
+// Shared Episode Normalizer, Natural Sorter & Picker Model (v1.0.8 — ALL Cinemas + HH 3D).
 // Pure functions — zero DOM dependencies, Chrome 53+/56+ safe, directly unit-testable.
 
 const TRAILING_DOMAIN_RE = /(?:\s*[-–—|·/:•]\s*|\s*[\[(]\s*)(?:https?:\/\/)?(?:www\.)?(?:nguonphim\d*\.[a-z0-9.-]+|film4k\.[a-z0-9.-]+|phim\.nguonc\.com|nguonc\.[a-z0-9.-]+|kkphim\.[a-z0-9.-]+|ophim\.[a-z0-9.-]+|vsmov\.[a-z0-9.-]+|mamphim\.[a-z0-9.-]+|hihi[a-z0-9.-]*\.[a-z]{2,}|cobephim\.[a-z0-9.-]+)(?:\s*[\])])?\s*$/i;
 const TRAILING_TAG_RE = /\s*(?:[\[(]\s*(?:vietsub|thuy[eế]t\s*minh|l[oồ]ng\s*ti[eế]ng|full\s*hd|hd|4k|fhd|cam|raw|engsub|ph[uụ]\s*[dđ][eề])\s*[\])]|[-–—|·]\s*ch[oọ]n\s*t[aậ]p)\s*$/i;
 const FORBIDDEN_SUBTITLE_RE = /(?:r[aạ]p\s*phim\s*9\s*(?:[·\-–—|:]\s*|\(\s*)?nguonc\s*\)?|r[aạ]p\s*9\s*(?:[·\-–—|:]\s*|\(\s*)?nguonc\s*\)?|ngu[oồ]n\s*phim|nguonc)/gi;
-const SEASON_RE = /(?:ph[aầ]n|season|ss|m[uù]a|\bp)\s*(\d+)/i;
-const EP_NUM_RE = /(?:t[aậ]p|ep(?:isode)?\.?|#)\s*0*(\d+(?:\.\d+)?)|\b0*(\d+(?:\.\d+)?)\b/i;
+
+// Unicode-safe Season pattern: NEVER uses ASCII `\b` (which wrongly matched `p` at the end of Vietnamese `Tập`!)
+const SEASON_EXPLICIT_RE = /(?:^|[\s\-–—·|(\[/])(?:ph[aầ]n|season|ss|m[uù]a)\s*0*(\d+)(?=$|[\s\-–—·|)\]/:.,])/i;
+const SEASON_SHORT_P_RE = /(?:^|[\s\-–—·|(\[/])p\s*0*(\d+)(?=\s*(?:[·\-–—|:/]|t[aậ]p|ep(?:isode)?\b|$))/i;
+const SXXEXX_RE = /(?:^|[\s\-–—·|(\[/])s0*(\d{1,2})\s*e0*(\d+(?:\.\d+)?)(?:\s*[-–—]\s*e?0*(\d+(?:\.\d+)?))?/i;
+
+// Strip resolution/codec/tag brackets like [4K], [1080p], (HD), [Vietsub] before episode number extraction
+const EP_NOISE_BRACKET_RE = /[\[(]\s*(?:4k|2k|8k|2160p|1440p|1080p|720p|480p|360p|uhd|fhd|hd|sd|cam|raw|hdr|sdr|10bit|60fps|vietsub|thuy[eế]t\s*minh|l[oồ]ng\s*ti[eế]ng|sub|tm|lt|sv\s*\d+|server\s*\d+|end|full|m[oớ]i)\s*[\])]/gi;
+const EP_NOISE_TOKEN_RE = /(?:^|[\s\-–—·|])(?:4k|2k|2160p|1440p|1080p|720p|480p|360p|uhd|fhd)(?=$|[\s\-–—·|])/gi;
+
+// Explicit episode keyword (Tập / Tap / Ep / Episode / #) supporting optional range e.g. "Tập 5-6" or decimal "Tập 10.5"
+const EP_KEYWORD_RE = /(?:^|[\s\-–—·|(\[/])(?:t[aậ]p|tap|ep(?:isode)?\.?|#)\s*0*(\d+(?:\.\d+)?)(?:\s*[-–—]\s*0*(\d+(?:\.\d+)?))?/i;
+// Standalone range or number e.g. "5-6", "05", "10.5", "172"
+const EP_RANGE_NUM_RE = /(?:^|[\s\-–—·|(\[/])0*(\d+(?:\.\d+)?)\s*[-–—]\s*0*(\d+(?:\.\d+)?)(?=$|[\s·|)\]/])/i;
+const EP_BARE_NUM_RE = /(?:^|[\s\-–—·|(\[/])0*(\d+(?:\.\d+)?)(?=$|[\s\-–—·|)\]/])/i;
+
+// Specials & extras (sorted consistently after all numbered episodes)
+const TRAILER_RE = /(?:^|[\s\-–—·|(\[/])(?:trailer|teaser|preview|nh[aá]\s*h[aà]ng|gi[oớ]i\s*thi[eệ]u)(?=$|[\s\-–—·|)\]/])/i;
+const SPECIAL_EP_RE = /(?:^|[\s\-–—·|(\[/])(?:t[aậ]p\s*[dđ][aặ]c\s*bi[eệ]t|[dđ][aặ]c\s*bi[eệ]t|special|ova|oad|sp\d*|ngo[aạ]i\s*truy[eệ]n|extra|bonus|h[aậ]u\s*tr[uư][oờ]ng)(?=$|[\s\-–—·|)\]/])/i;
+const FULL_EP_RE = /(?:^|[\s\-–—·|(\[/])(?:full|tr[oọ]n\s*b[oộ]|b[aả]n\s*[dđ][aầ]y\s*[dđ][uủ])(?=$|[\s\-–—·|)\]/])/i;
+
 const VOICEOVER_PHRASE_RE = /(?:thuyet\s*minh|long\s*tieng|dubbed)/i;
 const VOICEOVER_TOKEN_RE = /(?:^|[^a-z0-9])(?:tm|lt|dub)(?:[^a-z0-9]|$)/i;
 const VOICEOVER_SUFFIX_RE = /(?:^|[^a-z])(?:tik|pro|vip(?:4k|2k|1080p?|720p?|hd|fhd|uhd)?|sv\d*|hd|fhd|uhd|4k|2k|1080p?|720p?)tm(?:$|[_-]|v\d|\d)/i;
@@ -34,9 +53,7 @@ export function sanitizeSubtitle(raw) {
   if (!s) return '';
   s = s.replace(FORBIDDEN_SUBTITLE_RE, ' ');
   s = s.replace(/(?:https?:\/\/)?(?:www\.)?(?:nguonphim\d*\.[a-z0-9.-]+|film4k\.[a-z0-9.-]+|phim\.nguonc\.com|nguonc\.[a-z0-9.-]+)/gi, ' ');
-  // Collapse empty brackets left behind after stripping provider names
   s = s.replace(/\(\s*\)|\[\s*\]/g, ' ');
-  // Collapse duplicate/stray separators (·, -, –, —, |, •)
   s = s.replace(/\s*([·\-–—|•])\s*(?:[·\-–—|•]\s*)+/g, ' · ');
   s = s.replace(/\s+/g, ' ').trim();
   s = s.replace(/^[\s·\-–—|•/:]+|[\s·\-–—|•/:]+$/g, '').trim();
@@ -90,30 +107,93 @@ export function serverPriorityRank(serverLabel) {
 
 export function extractSeasonAndEpisode(name, fallbackIdx) {
   const raw = String(name || '').trim();
+  const isTrailer = TRAILER_RE.test(raw);
+  const isSpecialWord = SPECIAL_EP_RE.test(raw);
+
+  // Clean noise brackets/resolution tags first so "[4K]" or "(1080p)" is never parsed as an episode number
+  let work = raw.replace(EP_NOISE_BRACKET_RE, ' ');
+  work = work.replace(EP_NOISE_TOKEN_RE, ' ');
+  work = work.replace(/\s+/g, ' ').trim();
+
   let season = 1;
-  const sm = SEASON_RE.exec(raw);
-  if (sm && sm[1]) {
-    const sn = Number(sm[1]);
-    if (Number.isFinite(sn) && sn >= 1 && sn <= 99) season = sn;
-  }
-  const strippedSeason = sm ? raw.replace(sm[0], ' ') : raw;
   let epNum = -1;
-  const em = EP_NUM_RE.exec(strippedSeason);
-  if (em) {
-    const val = Number(em[1] !== undefined ? em[1] : em[2]);
-    if (Number.isFinite(val)) epNum = val;
+  let epRangeEnd = -1;
+
+  // 1. S02E05 pattern
+  const seM = SXXEXX_RE.exec(work);
+  if (seM) {
+    const sn = Number(seM[1]);
+    const en = Number(seM[2]);
+    if (Number.isFinite(sn) && sn >= 1 && sn <= 99) season = sn;
+    if (Number.isFinite(en)) epNum = en;
+    if (seM[3] !== undefined) {
+      const ee = Number(seM[3]);
+      if (Number.isFinite(ee) && ee >= en) epRangeEnd = ee;
+    }
+  } else {
+    // 2. Explicit season token ("Phần 2", "Season 2", "P2 · Tập 1") — NEVER matches inside "Tập"!
+    const sm = SEASON_EXPLICIT_RE.exec(work) || SEASON_SHORT_P_RE.exec(work);
+    let stripped = work;
+    if (sm && sm[1]) {
+      const sn = Number(sm[1]);
+      if (Number.isFinite(sn) && sn >= 1 && sn <= 99) season = sn;
+      stripped = (work.slice(0, sm.index) + ' ' + work.slice(sm.index + sm[0].length)).replace(/\s+/g, ' ').trim();
+    }
+
+    // 3. Episode number extraction
+    const kwM = EP_KEYWORD_RE.exec(stripped);
+    if (kwM) {
+      const n1 = Number(kwM[1]);
+      if (Number.isFinite(n1)) epNum = n1;
+      if (kwM[2] !== undefined) {
+        const n2 = Number(kwM[2]);
+        if (Number.isFinite(n2) && n2 >= n1) epRangeEnd = n2;
+      }
+    } else if (!isTrailer && !isSpecialWord) {
+      const rgM = EP_RANGE_NUM_RE.exec(stripped);
+      if (rgM) {
+        const n1 = Number(rgM[1]);
+        const n2 = Number(rgM[2]);
+        if (Number.isFinite(n1)) epNum = n1;
+        if (Number.isFinite(n2) && n2 >= n1) epRangeEnd = n2;
+      } else {
+        const bm = EP_BARE_NUM_RE.exec(stripped);
+        if (bm) {
+          const n1 = Number(bm[1]);
+          if (Number.isFinite(n1)) epNum = n1;
+        }
+      }
+    } else if (isSpecialWord) {
+      // Allow optional special numbering like "OVA 2" or "Special 1"
+      const bm = EP_BARE_NUM_RE.exec(stripped);
+      if (bm) {
+        const n1 = Number(bm[1]);
+        if (Number.isFinite(n1)) epNum = n1;
+      }
+    }
   }
+
+  const isFull = FULL_EP_RE.test(work) && epNum < 0 && !isTrailer && !isSpecialWord;
+  // specialRank: 0 = regular numbered episode, 1 = Full, 2 = Special/OVA/Extra, 3 = Trailer/Preview, 4 = other unnumbered
+  let specialRank = 0;
+  if (isTrailer) specialRank = 3;
+  else if (isSpecialWord) specialRank = 2;
+  else if (isFull) specialRank = 1;
+  else if (epNum < 0) specialRank = 4;
+
   return {
     season: season,
     epNum: epNum,
-    isFull: /\bfull\b|\btr[oọ]n\s*b[oộ]\b/i.test(raw) && epNum < 0,
+    epRangeEnd: epRangeEnd,
+    isFull: isFull,
+    isSpecial: specialRank > 0,
+    specialRank: specialRank,
     fallbackIdx: fallbackIdx || 0,
   };
 }
 
 export function cleanEpisodeCardLabel(rawName, season, epNum, hasMultiSeason) {
   let s = sanitizeSubtitle(rawName || '');
-  // Strip repeated server/audio tags from card label (server pill already shows audio/server)
   s = s.replace(/\s*[\[(]\s*(?:vietsub|thuy[eế]t\s*minh|l[oồ]ng\s*ti[eế]ng|sub|tm|lt|server\s*\d+|sv\s*\d+|ngu[oồ]n\s*phim|nguonc|hd|fhd|full\s*hd)\s*[\])]/gi, '');
   s = s.replace(/\s*[·\-–—|]\s*(?:vietsub|thuy[eế]t\s*minh|l[oồ]ng\s*ti[eế]ng|server\s*\d+|sv\s*\d+|ngu[oồ]n\s*phim|nguonc)\s*$/gi, '');
   s = s.replace(/\s+/g, ' ').replace(/^[\s·\-–—|•]+|[\s·\-–—|•]+$/g, '').trim();
@@ -122,12 +202,12 @@ export function cleanEpisodeCardLabel(rawName, season, epNum, hasMultiSeason) {
     if (epNum >= 0) s = 'Tập ' + epNum;
     else return 'Tập 1';
   }
-  if (/^\d+(?:\.\d+)?$/.test(s)) {
-    s = 'Tập ' + s;
+  if (/^\d+(?:\.\d+)?(?:\s*[-–—]\s*\d+(?:\.\d+)?)?$/.test(s)) {
+    s = 'Tập ' + s.replace(/\s*[-–—]\s*/, '-');
   } else if (/^full$/i.test(s)) {
     s = 'Full';
   }
-  if (hasMultiSeason && season > 1 && !SEASON_RE.test(s)) {
+  if (hasMultiSeason && season > 1 && !SEASON_EXPLICIT_RE.test(s) && !SEASON_SHORT_P_RE.test(s)) {
     s = 'P' + season + ' · ' + s;
   }
   return s;
@@ -142,13 +222,109 @@ export function formatMmSs(sec) {
   return h > 0 ? (h + ':' + pad(m) + ':' + pad(r)) : (pad(m) + ':' + pad(r));
 }
 
-function compareEpisodesAsc(a, b) {
-  if (a.season !== b.season) return a.season - b.season;
-  const aHas = a.epNum >= 0;
-  const bHas = b.epNum >= 0;
-  if (aHas && bHas && a.epNum !== b.epNum) return a.epNum - b.epNum;
+export function compareEpisodesAsc(a, b) {
+  const aRank = typeof a.specialRank === 'number' ? a.specialRank : (a.epNum >= 0 ? 0 : 4);
+  const bRank = typeof b.specialRank === 'number' ? b.specialRank : (b.epNum >= 0 ? 0 : 4);
+  if (aRank !== bRank) return aRank - bRank;
+
+  const aSeason = Number(a.season) || 1;
+  const bSeason = Number(b.season) || 1;
+  if (aSeason !== bSeason) return aSeason - bSeason;
+
+  const aNum = typeof a.epNum === 'number' ? a.epNum : -1;
+  const bNum = typeof b.epNum === 'number' ? b.epNum : -1;
+  const aHas = aNum >= 0;
+  const bHas = bNum >= 0;
+  if (aHas && bHas && aNum !== bNum) return aNum - bNum;
   if (aHas !== bHas) return aHas ? -1 : 1;
-  return a.origIndex - b.origIndex;
+
+  const aEnd = typeof a.epRangeEnd === 'number' ? a.epRangeEnd : -1;
+  const bEnd = typeof b.epRangeEnd === 'number' ? b.epRangeEnd : -1;
+  if (aEnd !== bEnd) return aEnd - bEnd;
+
+  const aIdx = typeof a.origIndex === 'number' ? a.origIndex : 0;
+  const bIdx = typeof b.origIndex === 'number' ? b.origIndex : 0;
+  return aIdx - bIdx;
+}
+
+function buildEpDedupeKey(meta, rawName) {
+  if (meta.specialRank === 0 && meta.epNum >= 0) {
+    const nKey = Math.abs(meta.epNum - Math.round(meta.epNum)) < 0.0001 ? String(Math.round(meta.epNum)) : String(meta.epNum);
+    const rKey = meta.epRangeEnd >= 0 ? ('-' + meta.epRangeEnd) : '';
+    return 's' + meta.season + ':n:' + nKey + rKey;
+  }
+  return 's' + meta.season + ':sp' + meta.specialRank + ':' + normalizeAsciiLower(rawName);
+}
+
+// Single shared normalizer + deduplicator + natural ascending sorter used by ALL cinemas & HH 3D
+export function normalizeAndSortEpisodes(rawEpisodes, opts) {
+  opts = opts || {};
+  const list = Array.isArray(rawEpisodes) ? rawEpisodes : [];
+  if (!list.length) return [];
+  const dedupePerServer = opts.dedupe !== false;
+
+  const seenByServer = {};
+  const enriched = [];
+
+  for (let i = 0; i < list.length; i++) {
+    const ep = list[i];
+    if (!ep || !ep.url) continue;
+    const rawName = String(ep.name || '').trim();
+    const meta = extractSeasonAndEpisode(rawName, i);
+    const srvRaw = ep.server || opts.defaultServer || 'Server 1';
+    const srvKey = normalizeAsciiLower(normalizeServerGroupLabel(srvRaw)) || 'server-1';
+
+    if (dedupePerServer) {
+      const dKey = srvKey + '|' + buildEpDedupeKey(meta, rawName);
+      if (seenByServer[dKey] !== undefined) {
+        // Keep the better candidate if the existing one has no m3u8/embed or is non-dubbed while new one has m3u8
+        const prevIdx = seenByServer[dKey];
+        const prevItem = enriched[prevIdx];
+        const newHasM3u8 = !!ep.m3u8;
+        const prevHasM3u8 = !!(prevItem && prevItem.ep && prevItem.ep.m3u8);
+        if (newHasM3u8 && !prevHasM3u8) {
+          enriched[prevIdx] = {
+            ep: ep,
+            season: meta.season,
+            epNum: meta.epNum,
+            epRangeEnd: meta.epRangeEnd,
+            specialRank: meta.specialRank,
+            isSpecial: meta.isSpecial,
+            isFull: meta.isFull,
+            origIndex: i,
+          };
+        }
+        continue;
+      }
+      seenByServer[dKey] = enriched.length;
+    }
+
+    enriched.push({
+      ep: ep,
+      season: meta.season,
+      epNum: meta.epNum,
+      epRangeEnd: meta.epRangeEnd,
+      specialRank: meta.specialRank,
+      isSpecial: meta.isSpecial,
+      isFull: meta.isFull,
+      origIndex: i,
+    });
+  }
+
+  enriched.sort(compareEpisodesAsc);
+  return enriched.map(function (x) { return x.ep; });
+}
+
+// Find true highest numbered episode index inside a sorted tab (ignores trailing OVA/Trailer!)
+export function findLatestEpisodeIndex(episodes) {
+  if (!Array.isArray(episodes) || !episodes.length) return -1;
+  let bestIdx = -1;
+  for (let i = 0; i < episodes.length; i++) {
+    const ep = episodes[i];
+    const rank = typeof ep.specialRank === 'number' ? ep.specialRank : (ep.epNum >= 0 ? 0 : 4);
+    if (rank === 0 && ep.epNum >= 0) bestIdx = i;
+  }
+  return bestIdx >= 0 ? bestIdx : (episodes.length - 1);
 }
 
 export function buildEpisodePickerModel(ch, detail, seriesResume, opts) {
@@ -160,7 +336,6 @@ export function buildEpisodePickerModel(ch, detail, seriesResume, opts) {
   const title = cleanMovieTitle(rawTitle);
   const rawEps = Array.isArray(detail && detail.episodes) ? detail.episodes : [];
 
-  // Detect multi-season across all episodes
   const parsed = [];
   const seasonsSeen = {};
   for (let i = 0; i < rawEps.length; i++) {
@@ -178,6 +353,9 @@ export function buildEpisodePickerModel(ch, detail, seriesResume, opts) {
       server: srvNorm,
       season: meta.season,
       epNum: meta.epNum,
+      epRangeEnd: meta.epRangeEnd,
+      specialRank: meta.specialRank,
+      isSpecial: meta.isSpecial,
       isFull: meta.isFull,
       origIndex: i,
     });
@@ -185,9 +363,10 @@ export function buildEpisodePickerModel(ch, detail, seriesResume, opts) {
   const seasonList = Object.keys(seasonsSeen).map(Number).sort(function (a, b) { return a - b; });
   const hasMultiSeason = seasonList.length > 1;
 
-  // Group episodes by normalized server key
+  // Group episodes by normalized server key, deduplicating per server tab
   const serverBuckets = {};
   const serverOrder = [];
+  const seenInTab = {};
   for (let i = 0; i < parsed.length; i++) {
     const item = parsed[i];
     const key = normalizeAsciiLower(item.server) || 'server-1';
@@ -200,8 +379,23 @@ export function buildEpisodePickerModel(ch, detail, seriesResume, opts) {
         episodes: [],
       };
       serverOrder.push(key);
+      seenInTab[key] = {};
     }
+    const dedupeKey = buildEpDedupeKey(item, item.raw.name || '');
+    if (seenInTab[key][dedupeKey] !== undefined) {
+      // Keep direct m3u8 if the new duplicate has one and the earlier one did not
+      const prevPos = seenInTab[key][dedupeKey];
+      const prevEp = serverBuckets[key].episodes[prevPos];
+      if (item.raw.m3u8 && prevEp && !prevEp.m3u8) {
+        prevEp.m3u8 = item.raw.m3u8;
+        prevEp.embed = item.raw.embed || prevEp.embed;
+        prevEp.url = item.url;
+      }
+      continue;
+    }
+
     const cardLabel = cleanEpisodeCardLabel(item.raw.name, item.season, item.epNum, hasMultiSeason);
+    seenInTab[key][dedupeKey] = serverBuckets[key].episodes.length;
     serverBuckets[key].episodes.push({
       id: item.id,
       name: cardLabel,
@@ -211,6 +405,9 @@ export function buildEpisodePickerModel(ch, detail, seriesResume, opts) {
       serverRaw: item.serverRaw,
       season: item.season,
       epNum: item.epNum,
+      epRangeEnd: item.epRangeEnd,
+      specialRank: item.specialRank,
+      isSpecial: item.isSpecial,
       origIndex: item.origIndex,
       epKey: item.raw.epKey || '',
       embed: item.raw.embed || '',
@@ -224,6 +421,7 @@ export function buildEpisodePickerModel(ch, detail, seriesResume, opts) {
   const serverTabs = serverOrder.map(function (k) {
     const b = serverBuckets[k];
     b.episodes.sort(compareEpisodesAsc);
+    b.latestIndex = findLatestEpisodeIndex(b.episodes);
     return b;
   });
   serverTabs.sort(function (a, b) {
@@ -295,6 +493,10 @@ export function buildEpisodePickerModel(ch, detail, seriesResume, opts) {
     resumeMatch: resumeMatch,
     buildSubtitle: buildSubtitle,
     subtitle: buildSubtitle(activeServerKey),
+    getLatestIndex: function (tabKey) {
+      const tab = serverTabs.find(function (t) { return t.key === tabKey; }) || serverTabs[0];
+      return tab ? tab.latestIndex : -1;
+    },
     showJumpLatest: function (tabKey) {
       const tab = serverTabs.find(function (t) { return t.key === tabKey; }) || serverTabs[0];
       return !!(tab && tab.episodes.length > 24);

@@ -9,8 +9,8 @@ const WEBOS_DIR = __dirname;
 const ROOT = path.resolve(WEBOS_DIR, '..');
 const STAGE_DIR = path.join(WEBOS_DIR, 'stage');
 const DIST_DIR = path.join(WEBOS_DIR, 'dist');
-const VERSION_NAME = (process.env.WEBOS_VER || '1.0.1').trim();
-const BUILD_NUM = Math.max(1, Number(process.env.WEBOS_BUILD || 2) || 2);
+const VERSION_NAME = (process.env.WEBOS_VER || '1.0.3').trim();
+const BUILD_NUM = Math.max(1, Number(process.env.WEBOS_BUILD || 4) || 4);
 const STAGE_ONLY = process.argv.includes('--stage-only');
 const FORBIDDEN_RE = /volam|tinhlagi/i;
 

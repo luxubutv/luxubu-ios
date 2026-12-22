@@ -82,6 +82,17 @@
 
       <div id="player-seek-flash" class="seek-flash hidden"></div>
 
+      <!-- MINIMAL NON-FOCUSABLE SEEK-ONLY OSD (LEFT/RIGHT when full controls are hidden) -->
+      <div id="player-mini-seek" class="mini-seek-osd hidden" aria-hidden="true">
+        <div class="mini-seek-top">
+          <span id="mini-seek-delta" class="mini-seek-delta">+15s ↻</span>
+          <span class="mini-seek-times"><span id="mini-seek-cur">00:00</span> <span class="mini-seek-sep">/</span> <span id="mini-seek-dur">00:00</span></span>
+        </div>
+        <div class="mini-seek-track">
+          <div id="mini-seek-fill" class="mini-seek-fill"></div>
+        </div>
+      </div>
+
       <div id="player-buffering" class="player-center hidden">
         <div class="spinner"></div>
         <p id="player-status-text">Đang kết nối luồng phát...</p>
@@ -128,9 +139,9 @@
         <div id="p-center-controls" class="osd-center">
           <div class="osd-center-row">
             <button id="btn-p-prev" class="center-btn focusable" data-zone="osd-center" title="Trước"><span class="cb-ico">⏮</span><span class="cb-lbl">Trước</span></button>
-            <button id="btn-p-rw" class="center-btn focusable" data-zone="osd-center" title="Tua lùi 10 giây"><span class="cb-ico">↺</span><span class="cb-lbl">10s</span></button>
+            <button id="btn-p-rw" class="center-btn focusable" data-zone="osd-center" title="Tua lùi 15 giây"><span class="cb-ico">↺</span><span class="cb-lbl">15s</span></button>
             <button id="btn-p-play" class="center-btn center-btn-play focusable" data-zone="osd-center" title="Phát / Tạm dừng"><span class="cb-ico">⏸</span></button>
-            <button id="btn-p-ff" class="center-btn focusable" data-zone="osd-center" title="Tua tới 10 giây"><span class="cb-ico">↻</span><span class="cb-lbl">10s</span></button>
+            <button id="btn-p-ff" class="center-btn focusable" data-zone="osd-center" title="Tua tới 15 giây"><span class="cb-ico">↻</span><span class="cb-lbl">15s</span></button>
             <button id="btn-p-next" class="center-btn focusable" data-zone="osd-center" title="Sau"><span class="cb-ico">⏭</span><span class="cb-lbl">Sau</span></button>
           </div>
         </div>
