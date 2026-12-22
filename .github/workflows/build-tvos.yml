@@ -24,9 +24,15 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install XcodeGen & ldid
+      - name: Install prebuilt XcodeGen (fast, no Homebrew build)
         run: |
-          brew install xcodegen ldid
+          set -e
+          curl -fsSL -L https://github.com/yonaskolb/XcodeGen/releases/download/2.42.0/xcodegen.zip -o /tmp/xcodegen.zip
+          unzip -qo /tmp/xcodegen.zip -d /tmp/xcodegen-dist
+          sudo cp /tmp/xcodegen-dist/xcodegen/bin/xcodegen /usr/local/bin/xcodegen
+          sudo mkdir -p /usr/local/share/xcodegen
+          sudo cp -R /tmp/xcodegen-dist/xcodegen/share/xcodegen/* /usr/local/share/xcodegen/
+          xcodegen --version
 
       - name: Generate Xcode Project
         working-directory: apple-app
@@ -64,7 +70,7 @@ jobs:
           mkdir -p dist/stage-tvos/Payload
           cp -R build-tvos/Build/Products/Release-appletvos/LuXuBuTV.app dist/stage-tvos/Payload/
           rm -rf dist/stage-tvos/Payload/LuXuBuTV.app/_CodeSignature
-          ldid -Sentitlements-trollstore.plist dist/stage-tvos/Payload/LuXuBuTV.app/LuXuBuTV
+          codesign --force --sign - --entitlements entitlements-trollstore.plist dist/stage-tvos/Payload/LuXuBuTV.app/LuXuBuTV
           (cd dist/stage-tvos && zip -qry ../LuXuBuTV-AppleTV.ipa Payload)
           shasum -a 256 dist/LuXuBuTV-AppleTV.ipa > dist/LuXuBuTV-tvos.sha256
           ls -lh dist/LuXuBuTV-AppleTV.ipa
