@@ -270,7 +270,7 @@ struct TvEpisodesSheetView: View {
 
                         Spacer()
 
-                        if currentEpisodes.count > SeriesPickerModel.jumpLatestThreshold, let lastEp = currentEpisodes.last {
+                        if currentEpisodes.count > SeriesPickerModel.jumpLatestThreshold, let lastEp = currentServer?.latestNumberedEpisode {
                             Button {
                                 withAnimation(.easeInOut(duration: 0.35)) {
                                     proxy.scrollTo(lastEp.id, anchor: .bottom)
@@ -366,7 +366,7 @@ struct TvEpisodesSheetView: View {
                                         .lineLimit(2)
                                         .minimumScaleFactor(0.8)
                                         .multilineTextAlignment(.center)
-                                        .frame(maxWidth: .infinity, minHeight: 74)
+                                        .frame(maxWidth: .infinity, minHeight: 74, maxHeight: 74)
                                         .padding(.horizontal, 12)
                                         .padding(.vertical, 10)
                                 }

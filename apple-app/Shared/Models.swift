@@ -16,6 +16,7 @@ public struct AccessResponse: Decodable, Sendable {
     public let policyRevision: String?
     public let catalogRevision: String?
     public let accessStatus: String?
+    public let reason: String?
     public let homeTitle: String?
     public let message: String?
     public let announcement: AnnouncementPayload?

@@ -9,13 +9,13 @@ on:
   workflow_dispatch:
     inputs:
       version_name:
-        description: 'Version Name (vd: 1.0.5)'
+        description: 'Version Name (vd: 1.0.7)'
         required: true
-        default: '1.0.5'
+        default: '1.0.7'
       build_number:
-        description: 'Build Number (vd: 6)'
+        description: 'Build Number (vd: 8)'
         required: true
-        default: '6'
+        default: '8'
 
 jobs:
   build-tvos:
@@ -36,8 +36,8 @@ jobs:
       - name: Build LuXuBuTV.app (Release appletvos arm64)
         working-directory: apple-app
         env:
-          VER_NAME: ${{ github.event.inputs.version_name || '1.0.5' }}
-          BUILD_NUM: ${{ github.event.inputs.build_number || '6' }}
+          VER_NAME: ${{ github.event.inputs.version_name || '1.0.7' }}
+          BUILD_NUM: ${{ github.event.inputs.build_number || '8' }}
         run: |
           xcodebuild \
             -project LuXuBuTV.xcodeproj \

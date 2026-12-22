@@ -44,6 +44,8 @@ public actor BackendClient {
     private var nguoncTicketUrl: String = ""
     private var lastNguoncPingAt: Date = .distantPast
     private var sessionToken: String
+    private var paidSessionToken: String
+    private var standbyGuestToken: String = ""
 
     private static let mamDataRe = try! NSRegularExpression(pattern: #"const\s+data\s*=\s*(\{[\s\S]*?\});"#)
     private static let mamSeasonRe = try! NSRegularExpression(pattern: #"jw-season-label[^>]*data-number="(\d+)""#)
@@ -62,6 +64,11 @@ public actor BackendClient {
         }
         self.activeHost = Self.primaryHost
         self.sessionToken = KeychainStore.shared.loadSessionToken()
+        self.paidSessionToken = KeychainStore.shared.loadPaidSessionToken()
+        if self.paidSessionToken.isEmpty && KeychainStore.shared.sessionType == "paid" && self.sessionToken.count == 64 {
+            self.paidSessionToken = self.sessionToken
+            KeychainStore.shared.savePaidSessionToken(self.sessionToken)
+        }
         self.film4kOrigin = KeychainStore.shared.persistedFilm4kOrigin
         self.film4kGroupNames = KeychainStore.shared.persistedFilm4kGroupNames
         self.film4kDisplayLimits = KeychainStore.shared.persistedFilm4kDisplayLimits
@@ -88,10 +95,50 @@ public actor BackendClient {
     public func currentFilm4kOrigin() -> String { film4kOrigin }
     public func currentFilm4kGroupNames() -> [String: String] { film4kGroupNames }
     public func currentFilm4kDisplayLimits() -> [String: Int] { film4kDisplayLimits }
-    public func currentToken() -> String { sessionToken }
+    public func currentToken() -> String { tokenForHost(activeHost) }
+
+    private func tokenForHost(_ host: String) -> String {
+        if host == Self.primaryHost {
+            return !paidSessionToken.isEmpty ? paidSessionToken : sessionToken
+        }
+        if host == Self.standbyHost && standbyGuestToken.count == 64 {
+            return standbyGuestToken
+        }
+        return !sessionToken.isEmpty ? sessionToken : paidSessionToken
+    }
+
+    private func persistSessionToken(_ rawToken: String, sessionType: String?, host: String) {
+        let clean = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard clean.count == 64 else { return }
+        let st = (sessionType ?? "").lowercased()
+        let isStandby = (host == Self.standbyHost)
+        if st == "paid" {
+            standbyGuestToken = ""
+            paidSessionToken = clean
+            sessionToken = clean
+            KeychainStore.shared.savePaidSessionToken(clean)
+            KeychainStore.shared.saveSessionToken(clean)
+            KeychainStore.shared.sessionType = "paid"
+            return
+        }
+        if isStandby && !paidSessionToken.isEmpty && (st == "guest" || st.isEmpty) {
+            // Bug #4 fix: NEVER overwrite a persisted Paid (VIP/Standard) token on disk with a Standby guest token.
+            standbyGuestToken = clean
+            return
+        }
+        sessionToken = clean
+        KeychainStore.shared.saveSessionToken(clean)
+        if st == "guest" && !isStandby {
+            standbyGuestToken = ""
+            paidSessionToken = ""
+            KeychainStore.shared.clearPaidSessionToken()
+            KeychainStore.shared.sessionType = "guest"
+        }
+    }
 
     public func clearAllowance() {
-        hasFetchedSources = false
+        // Strict fail-closed: keep hasFetchedSources = true with empty allowance sets
+        hasFetchedSources = true
         authorizedSourceIds = []
         authorizedMovieProviders = []
         hh3dTicketUrl = ""
@@ -115,7 +162,7 @@ public actor BackendClient {
     }
 
     public func isSourceAllowed(sourceId: String, movieProvider: String = "") -> Bool {
-        guard hasFetchedSources else { return true }
+        guard hasFetchedSources else { return false }
         let lid = sourceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if !lid.isEmpty && authorizedSourceIds.contains(lid) {
             return true
@@ -160,7 +207,7 @@ public actor BackendClient {
         retryPrimaryAfter = Date().addingTimeInterval(60)
     }
 
-    private func buildAccessPayload(action: String, code: String?, token: String?, skipUpdate: Bool) -> [String: Any] {
+    private func buildAccessPayload(action: String, code: String?, token: String?, skipUpdate: Bool, fresh: Bool = false) -> [String: Any] {
         let deviceId = KeychainStore.shared.getOrCreateDeviceId()
         #if os(tvOS)
         var modelName = "AppleTV"
@@ -197,6 +244,7 @@ public actor BackendClient {
         dict["iosVersionCode"] = Self.appVersionCode
         #endif
         if skipUpdate { dict["skipUpdate"] = true }
+        if fresh { dict["fresh"] = true }
         if let c = code?.trimmingCharacters(in: .whitespacesAndNewlines), !c.isEmpty {
             dict["code"] = c
         }
@@ -224,13 +272,15 @@ public actor BackendClient {
 
     // MARK: - Access & Activation
 
-    public func postAccess(action: String = "check", code: String? = nil, skipUpdate: Bool = false) async throws -> AccessResponse {
-        let payload = buildAccessPayload(action: action, code: code, token: sessionToken, skipUpdate: skipUpdate)
-        let bodyData = try JSONSerialization.data(withJSONObject: payload)
+    public func postAccess(action: String = "check", code: String? = nil, skipUpdate: Bool = false, fresh: Bool = false) async throws -> AccessResponse {
         var lastError: Error?
 
         for host in candidateHosts() {
             guard let url = URL(string: "https://\(host)/getlink/access-api.php") else { continue }
+            // On Standby check, prefer sending paidSessionToken first so synced VIP/Standard bindings stay active.
+            let sendTok = (host == Self.standbyHost && !paidSessionToken.isEmpty) ? paidSessionToken : tokenForHost(host)
+            let payload = buildAccessPayload(action: action, code: code, token: sendTok, skipUpdate: skipUpdate, fresh: fresh)
+            let bodyData = try JSONSerialization.data(withJSONObject: payload)
             var req = URLRequest(url: url)
             req.httpMethod = "POST"
             req.httpBody = bodyData
@@ -257,8 +307,19 @@ public actor BackendClient {
                 let decoded = try JSONDecoder().decode(AccessResponse.self, from: data)
                 markSuccess(host)
                 if let tok = decoded.token, tok.count == 64 {
-                    sessionToken = tok
-                    KeychainStore.shared.saveSessionToken(tok)
+                    persistSessionToken(tok, sessionType: decoded.sessionType, host: host)
+                } else if decoded.ok, (decoded.sessionType ?? "").lowercased() == "paid", sendTok.count == 64 {
+                    persistSessionToken(sendTok, sessionType: "paid", host: host)
+                } else if decoded.ok, (decoded.sessionType ?? "").lowercased() == "guest", host == Self.primaryHost {
+                    standbyGuestToken = ""
+                    paidSessionToken = ""
+                    KeychainStore.shared.clearPaidSessionToken()
+                    KeychainStore.shared.sessionType = "guest"
+                }
+                if !decoded.ok && action != "activate" && host == Self.primaryHost {
+                    paidSessionToken = ""
+                    KeychainStore.shared.clearPaidSessionToken()
+                    KeychainStore.shared.sessionType = "guest"
                 }
                 if let rev = decoded.catalogRevision, !rev.isEmpty {
                     await updateCatalogRevision(rev)
@@ -274,21 +335,20 @@ public actor BackendClient {
 
     // MARK: - Sources
 
-    public func fetchSources() async throws -> [SourceItem] {
+    public func fetchSources(fresh: Bool = false) async throws -> [SourceItem] {
         let deviceId = KeychainStore.shared.getOrCreateDeviceId()
         var lastError: Error?
 
         // Pass &embed3d=1 on BOTH iOS and tvOS (Android APK v1.0.15 parity)
-        let sourcesQuery = "sportsBackend=1&movieFull=1&youtube=1&embed3d=1"
+        let sourcesQuery = "sportsBackend=1&movieFull=1&youtube=1&embed3d=1" + (fresh ? "&fresh=1" : "")
 
         for host in candidateHosts() {
             guard let url = URL(string: "https://\(host)/getlink/sources.php?\(sourcesQuery)") else { continue }
             do {
-                var (data, http) = try await executeAuthedGet(url: url, deviceId: deviceId, token: sessionToken)
+                let hostTok = tokenForHost(host)
+                var (data, http) = try await executeAuthedGet(url: url, deviceId: deviceId, token: hostTok)
                 if (http.statusCode == 401 || http.statusCode == 403), isJsonError(data) {
-                    if let refreshed = await refreshTokenOnHost(host) {
-                        sessionToken = refreshed
-                        KeychainStore.shared.saveSessionToken(refreshed)
+                    if let refreshed = await refreshTokenOnHost(host, fresh: fresh) {
                         (data, http) = try await executeAuthedGet(url: url, deviceId: deviceId, token: refreshed)
                     } else {
                         // Genuine activation/permission denial from server: do NOT falsely fail over to Standby.
@@ -628,9 +688,7 @@ public actor BackendClient {
 
     public func forceRefreshToken() async -> String? {
         for host in candidateHosts() {
-            if let fresh = await refreshTokenOnHost(host) {
-                sessionToken = fresh
-                KeychainStore.shared.saveSessionToken(fresh)
+            if let fresh = await refreshTokenOnHost(host, fresh: false) {
                 markSuccess(host)
                 return fresh
             }
@@ -655,10 +713,9 @@ public actor BackendClient {
         } else {
             requested = [normScope]
         }
-        // Strictly respect Admin hide/show & 3-tier key permissions from sources.php!
-        let targets: [String] = hasFetchedSources
-            ? requested.filter { authorizedMovieProviders.contains($0) }
-            : requested
+        // Strictly fail-closed: respect Admin hide/show & 3-tier key permissions from sources.php!
+        guard hasFetchedSources else { return CinemaSearchResponse(items: [], hasMore: false, failedProviders: []) }
+        let targets: [String] = requested.filter { authorizedMovieProviders.contains($0) }
         guard !targets.isEmpty else { return CinemaSearchResponse(items: [], hasMore: false, failedProviders: []) }
 
         var perProvider = Array(repeating: (rows: [ChannelItem](), more: false, ok: false, prov: ""), count: targets.count)
@@ -882,13 +939,13 @@ public actor BackendClient {
         let slug = ch.searchSlug.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prov.isEmpty, !slug.isEmpty else { throw URLError(.badURL) }
         if prov == "hh3d" {
-            if hasFetchedSources && !authorizedSourceIds.contains("movie-hh3d-test") {
+            if !hasFetchedSources || !authorizedSourceIds.contains("movie-hh3d-test") {
                 throw URLError(.noPermissionsToReadFile)
             }
             let watchUrl = ch.episodesUrl ?? ch.url
             return try await fetchEpisodes(episodesUrl: watchUrl)
         }
-        if hasFetchedSources && !authorizedMovieProviders.contains(prov) {
+        if !hasFetchedSources || !authorizedMovieProviders.contains(prov) {
             throw URLError(.noPermissionsToReadFile)
         }
 
@@ -1124,11 +1181,10 @@ public actor BackendClient {
         for host in candidateHosts() {
             guard let target = URL(string: "https://\(host)\(pathAndQuery)") else { continue }
             do {
-                var (data, http) = try await executeAuthedGet(url: target, deviceId: deviceId, token: sessionToken)
+                let hostTok = tokenForHost(host)
+                var (data, http) = try await executeAuthedGet(url: target, deviceId: deviceId, token: hostTok)
                 if (http.statusCode == 401 || http.statusCode == 403), isJsonError(data) {
-                    if let refreshed = await refreshTokenOnHost(host) {
-                        sessionToken = refreshed
-                        KeychainStore.shared.saveSessionToken(refreshed)
+                    if let refreshed = await refreshTokenOnHost(host, fresh: false) {
                         (data, http) = try await executeAuthedGet(url: target, deviceId: deviceId, token: refreshed)
                     }
                 }
@@ -1166,9 +1222,10 @@ public actor BackendClient {
         return (data, http)
     }
 
-    private func refreshTokenOnHost(_ host: String) async -> String? {
+    private func refreshTokenOnHost(_ host: String, fresh: Bool = false) async -> String? {
         guard let url = URL(string: "https://\(host)/getlink/access-api.php") else { return nil }
-        let payload = buildAccessPayload(action: "check", code: nil, token: sessionToken, skipUpdate: true)
+        let sendTok = (host == Self.standbyHost && !paidSessionToken.isEmpty) ? paidSessionToken : tokenForHost(host)
+        let payload = buildAccessPayload(action: "check", code: nil, token: sendTok, skipUpdate: true, fresh: fresh)
         guard let body = try? JSONSerialization.data(withJSONObject: payload) else { return nil }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -1181,8 +1238,12 @@ public actor BackendClient {
               decoded.ok else {
             return nil
         }
-        if let t = decoded.token, t.count == 64 { return t }
-        return sessionToken.count == 64 ? sessionToken : nil
+        if let t = decoded.token, t.count == 64 {
+            persistSessionToken(t, sessionType: decoded.sessionType, host: host)
+            return t
+        }
+        let fallbackTok = tokenForHost(host)
+        return fallbackTok.count == 64 ? fallbackTok : nil
     }
 
     private func sendFilm4kStatsPing(sourceUrl: String, bytes: Int) async {

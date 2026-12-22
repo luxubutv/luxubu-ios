@@ -75,8 +75,10 @@ struct TvCatalogView: View {
     @State private var activeWatchDetail: TvActiveWatchDetailItem? = nil
     @State private var activePlayback: TvPlaybackRequest? = nil
 
-    private let specialWatched = "PHIM ĐÃ XEM"
-    private let specialFav = "PHIM YÊU THÍCH"
+    private let sidebarSearch = "🔍 TÌM KIẾM"
+    private let sidebarInfo = "ℹ INFO"
+    private let specialFav = "★ YÊU THÍCH"
+    private let specialWatched = "🕘 ĐÃ XEM"
 
     private let gridColumns = [
         GridItem(.adaptive(minimum: 270, maximum: 340), spacing: 26)
@@ -483,18 +485,25 @@ struct TvCatalogView: View {
         }
     }
 
+    private static func isLegacySystemGroup(_ grp: String) -> Bool {
+        let up = grp.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if up.isEmpty { return true }
+        return up.contains("LUXUBU TV")
+            || up == "PHIM YÊU THÍCH"
+            || up == "PHIM ĐÃ XEM"
+            || up == "★ YÊU THÍCH"
+            || up == "🕘 ĐÃ XEM"
+            || up == "ℹ INFO"
+            || up == "INFO"
+            || up.contains("TÌM PHIM")
+            || up.contains("TÌM VIDEO")
+            || up.contains("TÌM KIẾM")
+    }
+
     private var allCategories: [String] {
-        var list = parsed?.groups ?? []
-        if source.isHh3d {
-            // Put PHIM YÊU THÍCH FIRST in HH 3D (Android v1.0.15 parity)
-            list.removeAll { $0 == specialFav || $0 == specialWatched }
-            list.insert(specialFav, at: 0)
-            list.append(specialWatched)
-        } else if source.isMovie {
-            if !list.contains(specialWatched) { list.append(specialWatched) }
-            if !list.contains(specialFav) { list.append(specialFav) }
-        }
-        return list
+        let raw = parsed?.groups ?? []
+        let regular = raw.filter { !Self.isLegacySystemGroup($0) }
+        return [sidebarSearch, sidebarInfo, specialFav, specialWatched] + regular
     }
 
     private var categorySidebar: some View {
@@ -503,7 +512,11 @@ struct TvCatalogView: View {
                 ForEach(allCategories, id: \.self) { grp in
                     let isSelected = (grp == selectedGroup)
                     Button {
-                        selectedGroup = grp
+                        if grp == sidebarSearch {
+                            isSearchFocused = true
+                        } else {
+                            selectedGroup = grp
+                        }
                     } label: {
                         HStack {
                             Text(grp)
@@ -521,6 +534,29 @@ struct TvCatalogView: View {
             .padding(.vertical, 10)
             .padding(.horizontal, 10)
         }
+    }
+
+    private var resolvedInfoCards: [ChannelItem] {
+        let existing = (parsed?.channels ?? []).filter { $0.isInfoCard }
+        if !existing.isEmpty { return existing }
+        return [
+            ChannelItem(
+                id: "info-telegram-default",
+                name: "Telegram @chiaseungdung",
+                url: "https://t.me/chiaseungdung",
+                logo: "",
+                group: sidebarInfo,
+                isInfoCard: true
+            ),
+            ChannelItem(
+                id: "info-download-default",
+                name: "TẢI APP MỚI NHẤT",
+                url: "https://tvluxubu.pages.dev/",
+                logo: "",
+                group: sidebarInfo,
+                isInfoCard: true
+            )
+        ]
     }
 
     private static func normalizeSearch(_ s: String) -> String {
@@ -541,7 +577,10 @@ struct TvCatalogView: View {
             }
         }
 
-        // Strictly isolated per-cinema bucketed Recents & Favorites!
+        // Standardized system sections: INFO, Favorites, Recents
+        if selectedGroup == sidebarInfo {
+            return resolvedInfoCards
+        }
         if selectedGroup == specialWatched {
             return appState.recents(forSource: source).map { $0.toChannelItem() }
         }
@@ -582,36 +621,40 @@ struct TvCatalogView: View {
                         Button {
                             handleChannelTap(ch)
                         } label: {
-                            VStack(spacing: 10) {
-                                ZStack(alignment: .topLeading) {
-                                    TvPosterImage(urlString: ch.logo, contentMode: .fit)
-                                        .frame(maxWidth: .infinity)
-                                        .aspectRatio(16/9, contentMode: .fit)
-                                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            if ch.isInfoCard {
+                                TvInfoCardView(channel: ch)
+                            } else {
+                                VStack(spacing: 10) {
+                                    ZStack(alignment: .topLeading) {
+                                        TvPosterImage(urlString: ch.logo, contentMode: .fit)
+                                            .frame(maxWidth: .infinity)
+                                            .aspectRatio(16/9, contentMode: .fit)
+                                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 
-                                    if !cleanBadge.isEmpty {
-                                        Text(cleanBadge)
-                                            .font(.caption2.weight(.bold))
-                                            .foregroundColor(.white)
-                                            .lineLimit(1)
-                                            .padding(.horizontal, 10)
-                                            .padding(.vertical, 5)
-                                            .background(Color.black.opacity(0.78))
-                                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                                            .padding(8)
+                                        if !cleanBadge.isEmpty {
+                                            Text(cleanBadge)
+                                                .font(.caption2.weight(.bold))
+                                                .foregroundColor(.white)
+                                                .lineLimit(1)
+                                                .padding(.horizontal, 10)
+                                                .padding(.vertical, 5)
+                                                .background(Color.black.opacity(0.78))
+                                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                                .padding(8)
+                                        }
                                     }
-                                }
-                                .padding(.top, 12)
-                                .padding(.horizontal, 12)
-
-                                Text(SubtitleSanitizer.cleanMovieTitle(ch.name))
-                                    .font(.callout.weight(.semibold))
-                                    .foregroundColor(.white.opacity(0.96))
-                                    .multilineTextAlignment(.center)
-                                    .lineLimit(2)
-                                    .frame(maxWidth: .infinity, minHeight: 58, alignment: .center)
+                                    .padding(.top, 12)
                                     .padding(.horizontal, 12)
-                                    .padding(.bottom, 12)
+
+                                    Text(SubtitleSanitizer.cleanMovieTitle(ch.name))
+                                        .font(.callout.weight(.semibold))
+                                        .foregroundColor(.white.opacity(0.96))
+                                        .multilineTextAlignment(.center)
+                                        .lineLimit(2)
+                                        .frame(maxWidth: .infinity, minHeight: 58, alignment: .center)
+                                        .padding(.horizontal, 12)
+                                        .padding(.bottom, 12)
+                                }
                             }
                         }
                         .buttonStyle(TvFocusCardStyle(cornerRadius: 18))
@@ -692,10 +735,10 @@ struct TvCatalogView: View {
             let result = try await BackendClient.shared.fetchPlaylist(source: source, forceFresh: forceFresh)
             parsed = result
             if selectedGroup.isEmpty || !allCategories.contains(selectedGroup) {
-                if let firstContent = result.groups.first(where: { !$0.uppercased().contains("LUXUBU TV") && $0 != specialFav && $0 != specialWatched }) {
+                if let firstContent = allCategories.first(where: { !Self.isLegacySystemGroup($0) }) {
                     selectedGroup = firstContent
                 } else {
-                    selectedGroup = result.groups.first ?? allCategories.first ?? ""
+                    selectedGroup = allCategories.first ?? ""
                 }
             }
         } catch {

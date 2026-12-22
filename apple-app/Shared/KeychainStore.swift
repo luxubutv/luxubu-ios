@@ -15,10 +15,12 @@ public final class KeychainStore: @unchecked Sendable {
     #endif
     private let deviceIdAccount = "device_id_sha256"
     private let tokenAccount = "access_token"
+    private let paidTokenAccount = "paid_access_token"
     private let defaults = UserDefaults.standard
     private let lock = NSLock()
 
     private let kServerMode = "lxb_server_mode"
+    private let kSessionType = "lxb_session_type"
     private let kFavorites = "lxb_favorites_v1"
     private let kResumes = "lxb_resumes_v1"
     private let kSeriesResumes = "lxb_series_resumes_v1"
@@ -91,7 +93,50 @@ public final class KeychainStore: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         deleteKeychain(account: tokenAccount)
+        deleteKeychain(account: paidTokenAccount)
         defaults.removeObject(forKey: "lxb_token_fallback")
+        defaults.removeObject(forKey: "lxb_paid_token_fallback")
+        defaults.removeObject(forKey: kSessionType)
+    }
+
+    public func loadPaidSessionToken() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        if let k = readKeychainString(account: paidTokenAccount), isHex64(k) {
+            return k
+        }
+        let d = defaults.string(forKey: "lxb_paid_token_fallback") ?? ""
+        return isHex64(d) ? d : ""
+    }
+
+    public func savePaidSessionToken(_ token: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isHex64(trimmed) {
+            saveKeychainString(trimmed, account: paidTokenAccount)
+            defaults.set(trimmed, forKey: "lxb_paid_token_fallback")
+        }
+    }
+
+    public func clearPaidSessionToken() {
+        lock.lock()
+        defer { lock.unlock() }
+        deleteKeychain(account: paidTokenAccount)
+        defaults.removeObject(forKey: "lxb_paid_token_fallback")
+    }
+
+    public var sessionType: String {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return defaults.string(forKey: kSessionType) ?? ""
+        }
+        set {
+            lock.lock()
+            defer { lock.unlock() }
+            defaults.set(newValue, forKey: kSessionType)
+        }
     }
 
     public var serverMode: ServerMode {

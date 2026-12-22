@@ -24,18 +24,97 @@ final class TvAppState: ObservableObject {
     private var heartbeatTask: Task<Void, Never>? = nil
     private var lastAccessCheckAt: Date = .distantPast
     private var lastAccessSignature: String = ""
+    private var accessSeq: Int = 0
+    private var isCheckingAccess: Bool = false
+
+    private static let accessSnapKey = "lxb_tvos_access_snap_v1"
+    private static let accessFreshTtlSec: TimeInterval = 300   // 5 minutes warm start
+    private static let accessGraceTtlSec: TimeInterval = 1800  // 30 minutes offline grace
+
+    private struct CachedAccessSnapshot: Codable {
+        let savedAt: TimeInterval
+        let homeTitle: String
+        let tierLabel: String
+        let licenseExpiryLabel: String
+        let accessSignature: String
+        let sources: [SourceItem]
+    }
 
     @Published var favorites: [FavoriteRecord] = KeychainStore.shared.loadFavorites()
     @Published var recents: [FavoriteRecord] = KeychainStore.shared.loadRecent()
 
-    func bootstrap() async {
-        isLoading = true
+    private func loadCachedSnapshot() -> (snap: CachedAccessSnapshot, isFresh: Bool)? {
+        guard let data = UserDefaults.standard.data(forKey: Self.accessSnapKey),
+              let snap = try? JSONDecoder().decode(CachedAccessSnapshot.self, from: data),
+              !snap.sources.isEmpty else {
+            return nil
+        }
+        let age = Date().timeIntervalSince1970 - snap.savedAt
+        guard age >= 0 && age <= Self.accessGraceTtlSec else { return nil }
+        return (snap, age <= Self.accessFreshTtlSec)
+    }
+
+    private func saveCachedSnapshot(sources: [SourceItem]) {
+        guard !sources.isEmpty else { return }
+        let snap = CachedAccessSnapshot(
+            savedAt: Date().timeIntervalSince1970,
+            homeTitle: homeTitle,
+            tierLabel: tierLabel,
+            licenseExpiryLabel: licenseExpiryLabel,
+            accessSignature: lastAccessSignature,
+            sources: sources
+        )
+        if let data = try? JSONEncoder().encode(snap) {
+            UserDefaults.standard.set(data, forKey: Self.accessSnapKey)
+        }
+    }
+
+    private func clearCachedSnapshot() {
+        UserDefaults.standard.removeObject(forKey: Self.accessSnapKey)
+    }
+
+    public static func classifyAccessError(_ access: AccessResponse) -> String {
+        if let msg = access.message, !msg.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return msg
+        }
+        let reason = (access.reason ?? "").lowercased()
+        if reason.contains("expired") { return "Mã kích hoạt đã hết hạn. Vui lòng gia hạn hoặc nhập mã mới." }
+        if reason.contains("revoked") { return "Mã kích hoạt đã bị thu hồi bởi quản trị viên." }
+        if reason.contains("device_limit") || reason.contains("limit") { return "Mã đã đạt giới hạn số thiết bị cho phép." }
+        if reason.contains("invalid") || reason.contains("not_found") { return "Mã kích hoạt không đúng. Vui lòng kiểm tra lại." }
+        if reason.contains("forbidden") { return "Thiết bị hoặc nguồn phát đang bị giới hạn quyền truy cập." }
+        return "Vui lòng nhập mã kích hoạt."
+    }
+
+    func bootstrap(forceFresh: Bool = false) async {
+        accessSeq += 1
+        let mySeq = accessSeq
         errorMessage = nil
         accessRevokedBanner = nil
         LocalProxyServer.shared.startIfNeeded()
 
+        let cached = !forceFresh ? loadCachedSnapshot() : nil
+        var hydratedEarly = false
+        if let cached, cached.isFresh {
+            hydratedEarly = true
+            homeTitle = cached.snap.homeTitle
+            tierLabel = cached.snap.tierLabel
+            licenseExpiryLabel = cached.snap.licenseExpiryLabel
+            lastAccessSignature = cached.snap.accessSignature
+            sources = cached.snap.sources
+            needsActivation = false
+            isLoading = false
+            startHeartbeatLoop()
+        } else {
+            isLoading = true
+        }
+
+        isCheckingAccess = true
+        defer { isCheckingAccess = false }
+
         do {
-            let access = try await BackendClient.shared.postAccess(action: "check", skipUpdate: skippedUpdateThisSession)
+            let access = try await BackendClient.shared.postAccess(action: "check", skipUpdate: skippedUpdateThisSession, fresh: true)
+            guard mySeq == accessSeq else { return }
             lastAccessCheckAt = Date()
             activeHost = await BackendClient.shared.currentActiveHost()
             applyAccessResponse(access)
@@ -56,24 +135,38 @@ final class TvAppState: ObservableObject {
 
             if access.ok {
                 needsActivation = false
-                let loaded = try await BackendClient.shared.fetchSources()
+                let loaded = try await BackendClient.shared.fetchSources(fresh: true)
+                guard mySeq == accessSeq else { return }
                 sources = loaded
                 activeHost = await BackendClient.shared.currentActiveHost()
+                saveCachedSnapshot(sources: loaded)
             } else {
                 sources = []
+                clearCachedSnapshot()
                 await BackendClient.shared.clearAllowance()
                 needsActivation = true
-                activationMessage = access.message ?? "Vui lòng nhập mã kích hoạt."
+                activationMessage = Self.classifyAccessError(access)
             }
         } catch {
-            errorMessage = "Không kết nối được máy chủ LuXuBu TV. Kiểm tra mạng và thử lại."
+            guard mySeq == accessSeq else { return }
+            if !hydratedEarly, let cached {
+                homeTitle = cached.snap.homeTitle
+                tierLabel = cached.snap.tierLabel
+                licenseExpiryLabel = cached.snap.licenseExpiryLabel
+                lastAccessSignature = cached.snap.accessSignature
+                sources = cached.snap.sources
+                needsActivation = false
+                startHeartbeatLoop()
+            } else if !hydratedEarly {
+                errorMessage = "Không kết nối được máy chủ LuXuBu TV. Kiểm tra mạng và thử lại."
+            }
         }
         isLoading = false
     }
 
     func activate(code: String) async -> (ok: Bool, message: String) {
         do {
-            let res = try await BackendClient.shared.postAccess(action: "activate", code: code, skipUpdate: skippedUpdateThisSession)
+            let res = try await BackendClient.shared.postAccess(action: "activate", code: code, skipUpdate: skippedUpdateThisSession, fresh: true)
             lastAccessCheckAt = Date()
             activeHost = await BackendClient.shared.currentActiveHost()
             applyAccessResponse(res)
@@ -83,7 +176,7 @@ final class TvAppState: ObservableObject {
                 accessRevokedBanner = nil
                 await BackendClient.shared.invalidateAllCaches()
                 startHeartbeatLoop()
-                let loaded = try await BackendClient.shared.fetchSources()
+                let loaded = try await BackendClient.shared.fetchSources(fresh: true)
                 sources = loaded
                 return (true, res.message ?? "Kích hoạt thành công!")
             }
@@ -115,7 +208,7 @@ final class TvAppState: ObservableObject {
         heartbeatTask?.cancel()
         heartbeatTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 900_000_000_000) // 15 minutes
+                try? await Task.sleep(nanoseconds: 180_000_000_000) // 3 minutes
                 if Task.isCancelled { break }
                 await self?.performHeartbeatCheck()
             }
@@ -125,7 +218,7 @@ final class TvAppState: ObservableObject {
     func handleReturnToForeground() {
         LocalProxyServer.shared.ensureRunning()
         guard !isLoading else { return }
-        if Date().timeIntervalSince(lastAccessCheckAt) >= 240 {
+        if Date().timeIntervalSince(lastAccessCheckAt) >= 30 {
             Task { [weak self] in
                 await self?.performHeartbeatCheck()
             }
@@ -137,8 +230,14 @@ final class TvAppState: ObservableObject {
     }
 
     private func performHeartbeatCheck() async {
+        guard !isCheckingAccess else { return }
+        accessSeq += 1
+        let mySeq = accessSeq
+        isCheckingAccess = true
+        defer { isCheckingAccess = false }
         do {
-            let access = try await BackendClient.shared.postAccess(action: "check", skipUpdate: true)
+            let access = try await BackendClient.shared.postAccess(action: "check", skipUpdate: true, fresh: true)
+            guard mySeq == accessSeq else { return }
             lastAccessCheckAt = Date()
             activeHost = await BackendClient.shared.currentActiveHost()
             applyAccessResponse(access)
@@ -154,16 +253,21 @@ final class TvAppState: ObservableObject {
 
             if !access.ok {
                 sources = []
+                clearCachedSnapshot()
                 await BackendClient.shared.clearAllowance()
                 needsActivation = true
-                activationMessage = access.message ?? "Mã kích hoạt đã hết hạn hoặc bị thu hồi."
+                activationMessage = Self.classifyAccessError(access)
             } else {
                 needsActivation = false
                 if changed || sources.isEmpty {
-                    if let loaded = try? await BackendClient.shared.fetchSources() {
+                    if let loaded = try? await BackendClient.shared.fetchSources(fresh: true) {
+                        guard mySeq == accessSeq else { return }
                         sources = loaded
                         activeHost = await BackendClient.shared.currentActiveHost()
+                        saveCachedSnapshot(sources: loaded)
                     }
+                } else {
+                    saveCachedSnapshot(sources: sources)
                 }
             }
         } catch {
@@ -195,12 +299,22 @@ final class TvAppState: ObservableObject {
 
     func favorites(forSource source: SourceItem) -> [FavoriteRecord] {
         let bucket = KeychainStore.shared.cinemaBucket(for: source.id, channel: nil)
-        return favorites.filter { KeychainStore.shared.cinemaBucket(for: $0) == bucket }
+        return favorites.filter { rec in
+            guard KeychainStore.shared.cinemaBucket(for: rec) == bucket else { return false }
+            return rec.searchProvider.isEmpty
+                ? isSourceAllowed(sourceId: rec.sourceId, movieProvider: "")
+                : isSourceAllowed(sourceId: "", movieProvider: rec.searchProvider)
+        }
     }
 
     func recents(forSource source: SourceItem) -> [FavoriteRecord] {
         let bucket = KeychainStore.shared.cinemaBucket(for: source.id, channel: nil)
-        return recents.filter { KeychainStore.shared.cinemaBucket(for: $0) == bucket }
+        return recents.filter { rec in
+            guard KeychainStore.shared.cinemaBucket(for: rec) == bucket else { return false }
+            return rec.searchProvider.isEmpty
+                ? isSourceAllowed(sourceId: rec.sourceId, movieProvider: "")
+                : isSourceAllowed(sourceId: "", movieProvider: rec.searchProvider)
+        }
     }
 
     func toggleFavorite(_ channel: ChannelItem, sourceId: String) -> Bool {

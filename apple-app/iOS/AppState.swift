@@ -35,7 +35,7 @@ final class AppState: ObservableObject {
         LocalProxyServer.shared.startIfNeeded()
 
         do {
-            let access = try await BackendClient.shared.postAccess(action: "check", skipUpdate: skippedUpdateThisSession)
+            let access = try await BackendClient.shared.postAccess(action: "check", skipUpdate: skippedUpdateThisSession, fresh: true)
             lastAccessCheckAt = Date()
             activeHost = await BackendClient.shared.currentActiveHost()
             applyAccessResponse(access)
@@ -55,7 +55,7 @@ final class AppState: ObservableObject {
 
             if access.ok {
                 needsActivation = false
-                let loaded = try await BackendClient.shared.fetchSources()
+                let loaded = try await BackendClient.shared.fetchSources(fresh: true)
                 sources = loaded
                 activeHost = await BackendClient.shared.currentActiveHost()
             } else {
@@ -72,7 +72,7 @@ final class AppState: ObservableObject {
 
     func activate(code: String) async -> (ok: Bool, message: String) {
         do {
-            let res = try await BackendClient.shared.postAccess(action: "activate", code: code, skipUpdate: skippedUpdateThisSession)
+            let res = try await BackendClient.shared.postAccess(action: "activate", code: code, skipUpdate: skippedUpdateThisSession, fresh: true)
             lastAccessCheckAt = Date()
             activeHost = await BackendClient.shared.currentActiveHost()
             applyAccessResponse(res)
@@ -83,7 +83,7 @@ final class AppState: ObservableObject {
                 // Clear stale playlist & allowance caches on re-activation so new VIP tier applies immediately
                 await BackendClient.shared.invalidateAllCaches()
                 startHeartbeatLoop()
-                let loaded = try await BackendClient.shared.fetchSources()
+                let loaded = try await BackendClient.shared.fetchSources(fresh: true)
                 sources = loaded
                 return (true, res.message ?? "Kích hoạt thành công!")
             }
@@ -115,7 +115,7 @@ final class AppState: ObservableObject {
         heartbeatTask?.cancel()
         heartbeatTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 900_000_000_000) // 15 minutes
+                try? await Task.sleep(nanoseconds: 180_000_000_000) // 3 minutes
                 if Task.isCancelled { break }
                 await self?.performHeartbeatCheck()
             }
@@ -125,7 +125,7 @@ final class AppState: ObservableObject {
     func handleReturnToForeground() {
         LocalProxyServer.shared.ensureRunning()
         guard !isLoading else { return }
-        if Date().timeIntervalSince(lastAccessCheckAt) >= 240 {
+        if Date().timeIntervalSince(lastAccessCheckAt) >= 30 {
             Task { [weak self] in
                 await self?.performHeartbeatCheck()
             }
@@ -138,7 +138,7 @@ final class AppState: ObservableObject {
 
     private func performHeartbeatCheck() async {
         do {
-            let access = try await BackendClient.shared.postAccess(action: "check", skipUpdate: true)
+            let access = try await BackendClient.shared.postAccess(action: "check", skipUpdate: true, fresh: true)
             lastAccessCheckAt = Date()
             activeHost = await BackendClient.shared.currentActiveHost()
             applyAccessResponse(access)
@@ -160,7 +160,7 @@ final class AppState: ObservableObject {
             } else {
                 needsActivation = false
                 if changed || sources.isEmpty {
-                    if let loaded = try? await BackendClient.shared.fetchSources() {
+                    if let loaded = try? await BackendClient.shared.fetchSources(fresh: true) {
                         sources = loaded
                         activeHost = await BackendClient.shared.currentActiveHost()
                     }
@@ -195,12 +195,22 @@ final class AppState: ObservableObject {
 
     func favorites(forSource source: SourceItem) -> [FavoriteRecord] {
         let bucket = KeychainStore.shared.cinemaBucket(for: source.id, channel: nil)
-        return favorites.filter { KeychainStore.shared.cinemaBucket(for: $0) == bucket }
+        return favorites.filter { rec in
+            guard KeychainStore.shared.cinemaBucket(for: rec) == bucket else { return false }
+            return rec.searchProvider.isEmpty
+                ? isSourceAllowed(sourceId: rec.sourceId, movieProvider: "")
+                : isSourceAllowed(sourceId: "", movieProvider: rec.searchProvider)
+        }
     }
 
     func recents(forSource source: SourceItem) -> [FavoriteRecord] {
         let bucket = KeychainStore.shared.cinemaBucket(for: source.id, channel: nil)
-        return recents.filter { KeychainStore.shared.cinemaBucket(for: $0) == bucket }
+        return recents.filter { rec in
+            guard KeychainStore.shared.cinemaBucket(for: rec) == bucket else { return false }
+            return rec.searchProvider.isEmpty
+                ? isSourceAllowed(sourceId: rec.sourceId, movieProvider: "")
+                : isSourceAllowed(sourceId: "", movieProvider: rec.searchProvider)
+        }
     }
 
     func toggleFavorite(_ channel: ChannelItem, sourceId: String) -> Bool {

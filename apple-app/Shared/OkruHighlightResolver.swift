@@ -20,8 +20,8 @@ public actor OkruHighlightResolver {
 
     private init() {
         let cfg = URLSessionConfiguration.default
-        cfg.timeoutIntervalForRequest = 12
-        cfg.timeoutIntervalForResource = 20
+        cfg.timeoutIntervalForRequest = 4.5
+        cfg.timeoutIntervalForResource = 8.0
         self.session = URLSession(configuration: cfg)
     }
 
@@ -48,12 +48,12 @@ public actor OkruHighlightResolver {
         return nil
     }
 
-    public func tryResolveMasterHls(okruId: String) async -> ResolvedHls? {
-        if let cached = cache[okruId], Date().timeIntervalSince(cached.fetchedAt) < 600 {
+    public func tryResolveMasterHls(okruId: String, allowEmbedFallback: Bool = true) async -> ResolvedHls? {
+        if let cached = cache[okruId], Date().timeIntervalSince(cached.fetchedAt) < 180 {
             return cached
         }
         var hlsUrl = await fetchHlsUrlFromDk(okruId: okruId)
-        if hlsUrl == nil {
+        if hlsUrl == nil && allowEmbedFallback {
             hlsUrl = await fetchHlsUrlFromEmbed(okruId: okruId)
         }
         guard let hlsUrl else {

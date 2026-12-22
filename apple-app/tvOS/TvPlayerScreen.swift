@@ -89,7 +89,12 @@ struct TvPlayerScreen: View {
                     showCinema1To6Fallback = true
                 },
                 onPrevious: { goPrevious() },
-                onNext: { goNext() }
+                onNext: { goNext() },
+                onQuickSeek: { dir in
+                    if !isLiveStream {
+                        controller.nudgeSeek(direction: dir, stepSec: TvNativePlayerController.seekQuickStepSec)
+                    }
+                }
             )
             .ignoresSafeArea()
 
@@ -106,6 +111,40 @@ struct TvPlayerScreen: View {
                 .padding(.horizontal, 36)
                 .padding(.vertical, 26)
                 .tvGlassCard(cornerRadius: 20)
+                .allowsHitTesting(false)
+            }
+
+            if let miniSeek = controller.miniSeekPreview {
+                VStack {
+                    Spacer()
+                    VStack(spacing: 10) {
+                        HStack {
+                            Text(miniSeek.label)
+                                .font(.headline.weight(.bold))
+                                .foregroundColor(TvTheme.skyBlue)
+                            Spacer()
+                            Text("\(SubtitleSanitizer.formatClock(seconds: miniSeek.target)) / \(miniSeek.duration > 0 ? SubtitleSanitizer.formatClock(seconds: miniSeek.duration) : "LIVE")")
+                                .font(.callout.weight(.semibold))
+                                .foregroundColor(.white.opacity(0.92))
+                        }
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Capsule().fill(Color.white.opacity(0.22))
+                                Capsule()
+                                    .fill(TvTheme.skyBlue)
+                                    .frame(width: max(0, min(geo.size.width, geo.size.width * CGFloat(miniSeek.progress))))
+                            }
+                        }
+                        .frame(height: 8)
+                    }
+                    .padding(.horizontal, 32)
+                    .padding(.vertical, 18)
+                    .frame(maxWidth: 780)
+                    .background(Color.black.opacity(0.84))
+                    .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(TvTheme.skyBlue.opacity(0.75), lineWidth: 2))
+                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .padding(.bottom, 54)
+                }
                 .allowsHitTesting(false)
             }
 
@@ -453,6 +492,19 @@ final class TvNativePlayerController: ObservableObject {
     @Published var isBuffering: Bool = true
     @Published var errorMessage: String? = nil
     @Published var availableQualities: [StreamQualityOption] = [.auto]
+    struct TvMiniSeekPreview: Equatable {
+        let label: String
+        let target: Double
+        let duration: Double
+        var progress: Double {
+            guard duration > 0 else { return 0 }
+            return max(0, min(1, target / duration))
+        }
+    }
+
+    static let seekQuickStepSec: Double = 15.0
+    static let seekTimelineStepSec: Double = 60.0
+
     @Published var selectedQuality: StreamQualityOption = .auto
     @Published var detectedResolutionLabel: String? = nil
     @Published var availableSubtitles: [TvSubtitleTrackOption] = []
@@ -462,12 +514,18 @@ final class TvNativePlayerController: ObservableObject {
     @Published var playbackRate: Float = 1.0
     @Published var suggestCinema1To6Fallback: Bool = false
     @Published var isEmbedFallbackSuggested: Bool = false
+    @Published var miniSeekPreview: TvMiniSeekPreview? = nil
 
     private var legibleGroup: AVMediaSelectionGroup? = nil
     private var legibleOptions: [String: AVMediaSelectionOption] = [:]
     private var audibleGroup: AVMediaSelectionGroup? = nil
     private var audibleOptions: [String: AVMediaSelectionOption] = [:]
     private var hasAppliedInitialSubtitleSelection: Bool = false
+    private var userSubtitleChoiceMade: Bool = false
+    private var pendingSeekBase: Double? = nil
+    private var pendingSeekDelta: Double = 0
+    private var seekCommitTask: Task<Void, Never>? = nil
+    private var seekHideTask: Task<Void, Never>? = nil
 
     var onEnded: (() -> Void)? = nil
 
@@ -603,6 +661,8 @@ final class TvNativePlayerController: ObservableObject {
         audibleGroup = nil
         audibleOptions = [:]
         hasAppliedInitialSubtitleSelection = false
+        userSubtitleChoiceMade = false
+        cancelMiniSeek()
         playbackRate = 1.0
         isBuffering = true
         suggestCinema1To6Fallback = false
@@ -638,6 +698,34 @@ final class TvNativePlayerController: ObservableObject {
                         ) {
                             guard !Task.isCancelled, self.currentSessionId == sid else { return }
                             self.currentReferer = ref
+                            self.currentUserAgent = Hh3dResolver.userAgent
+                            self.currentResolvedUrl = prepared.resolvedTargetUrl
+                            self.currentIsDash = prepared.isDash
+                            self.currentIsHlsHint = prepared.isPlaylistHint
+                            self.startAVPlayer(url: prepared.url)
+                            return
+                        }
+                    }
+                    // Direct-HLS Cross-Resolver fallback (phimapi.com / ophim1.com) when embed is JS-only on Apple TV
+                    let preferDub = (episodeName ?? "").lowercased().contains("thuyết minh")
+                        || (episodeName ?? "").lowercased().contains("lồng tiếng")
+                    if let crossHls = await Hh3dResolver.shared.resolveDirectHlsCrossFallback(
+                        title: title,
+                        epName: episodeName,
+                        rawItemUrl: rawUrl,
+                        preferDub: preferDub
+                    ) {
+                        guard !Task.isCancelled, self.currentSessionId == sid else { return }
+                        if let prepared = await LocalProxyServer.shared.preparePlayableURL(
+                            rawUrl: crossHls,
+                            referer: "",
+                            userAgent: Hh3dResolver.userAgent,
+                            origin: "",
+                            sessionId: sid,
+                            qualityIndex: nil
+                        ) {
+                            guard !Task.isCancelled, self.currentSessionId == sid else { return }
+                            self.currentReferer = ""
                             self.currentUserAgent = Hh3dResolver.userAgent
                             self.currentResolvedUrl = prepared.resolvedTargetUrl
                             self.currentIsDash = prepared.isDash
@@ -932,6 +1020,9 @@ final class TvNativePlayerController: ObservableObject {
                 let dur = item.duration.seconds
                 let pos = time.seconds
                 let now = Date().timeIntervalSince1970
+                if self.isBuffering && pos.isFinite && pos > 0.25 && self.player.timeControlStatus == .playing {
+                    self.isBuffering = false
+                }
                 if pos.isFinite && dur.isFinite && dur > 60 && (now - self.lastResumeSaveAt) >= 10 {
                     self.lastResumeSaveAt = now
                     self.persistResume(pos: pos, dur: dur)
@@ -1133,28 +1224,37 @@ final class TvNativePlayerController: ObservableObject {
                     ]
                     var subMap: [String: AVMediaSelectionOption] = [:]
                     var viOptionId: String? = nil
+                    var enOptionId: String? = nil
+                    var labelCounts: [String: Int] = [:]
                     for (idx, opt) in opts.enumerated() {
                         let id = "sub_\(idx)"
-                        let label = self.friendlyTrackName(opt, isSubtitle: true, index: idx)
+                        let baseLabel = self.friendlyTrackName(opt, isSubtitle: true, index: idx)
+                        let seen = (labelCounts[baseLabel] ?? 0) + 1
+                        labelCounts[baseLabel] = seen
+                        let label = seen > 1 ? "\(baseLabel) #\(seen)" : baseLabel
                         subList.append(TvSubtitleTrackOption(id: id, label: label, isOff: false))
                         subMap[id] = opt
-                        if viOptionId == nil {
-                            let lang = (opt.extendedLanguageTag ?? "").lowercased()
-                            let low = opt.displayName.lowercased()
-                            if lang.hasPrefix("vi") || low.contains("việt") || low.contains("vietnamese") || low.contains("phụ đề vn") || low == "vi" || low == "vie" {
-                                viOptionId = id
-                            }
+                        let lang = (opt.extendedLanguageTag ?? "").lowercased()
+                        let low = opt.displayName.lowercased()
+                        if viOptionId == nil && (lang.hasPrefix("vi") || low.contains("việt") || low.contains("vietnamese") || low.contains("phụ đề vn") || low == "vi" || low == "vie") {
+                            viOptionId = id
+                        } else if enOptionId == nil && (lang.hasPrefix("en") || low.contains("english") || low.contains("tiếng anh")) {
+                            enOptionId = id
                         }
                     }
                     self.legibleGroup = legGroup
                     self.legibleOptions = subMap
                     self.availableSubtitles = subList
 
-                    if !self.hasAppliedInitialSubtitleSelection {
+                    if !self.hasAppliedInitialSubtitleSelection && !self.userSubtitleChoiceMade {
                         self.hasAppliedInitialSubtitleSelection = true
-                        if disableAuto {
+                        let savedPref = UserDefaults.standard.string(forKey: "lxb_tvos_sub_pref") ?? "auto"
+                        if disableAuto || savedPref == "off" {
                             item.select(nil, in: legGroup)
                             self.selectedSubtitleId = "off"
+                        } else if savedPref == "en", let enId = enOptionId, let enOpt = subMap[enId] {
+                            item.select(enOpt, in: legGroup)
+                            self.selectedSubtitleId = enId
                         } else if let viId = viOptionId, let viOpt = subMap[viId] {
                             item.select(viOpt, in: legGroup)
                             self.selectedSubtitleId = viId
@@ -1167,7 +1267,7 @@ final class TvNativePlayerController: ObservableObject {
                     } else if let cur = item.currentMediaSelection.selectedMediaOption(in: legGroup),
                               let matchedId = subMap.first(where: { $0.value == cur })?.key {
                         self.selectedSubtitleId = matchedId
-                    } else {
+                    } else if !self.userSubtitleChoiceMade {
                         self.selectedSubtitleId = "off"
                     }
                 } else {
@@ -1210,15 +1310,20 @@ final class TvNativePlayerController: ObservableObject {
         guard let item = player.currentItem, let group = legibleGroup else {
             return "Phim / kênh này không có phụ đề rời."
         }
+        userSubtitleChoiceMade = true
         if id == "off" {
             item.select(nil, in: group)
             selectedSubtitleId = "off"
+            UserDefaults.standard.set("off", forKey: "lxb_tvos_sub_pref")
             return "Phụ đề: Đã tắt"
         }
         guard let opt = legibleOptions[id] else { return nil }
         item.select(opt, in: group)
         selectedSubtitleId = id
         let label = availableSubtitles.first(where: { $0.id == id })?.label ?? "Phụ đề"
+        let lang = (opt.extendedLanguageTag ?? "").lowercased()
+        let prefVal = (lang.hasPrefix("en") || label.lowercased().contains("english")) ? "en" : "vi"
+        UserDefaults.standard.set(prefVal, forKey: "lxb_tvos_sub_pref")
         return "Phụ đề: \(label)"
     }
 
@@ -1239,7 +1344,48 @@ final class TvNativePlayerController: ObservableObject {
         if let pObs = periodicObserver { player.removeTimeObserver(pObs); periodicObserver = nil }
     }
 
+    func nudgeSeek(direction: Int, stepSec: Double = seekQuickStepSec) {
+        guard !currentIsLive, let item = player.currentItem else { return }
+        let dur = item.duration.seconds
+        guard dur.isFinite && dur > 5 else { return }
+        let cur = player.currentTime().seconds
+        let base = pendingSeekBase ?? (cur.isFinite ? cur : 0)
+        pendingSeekBase = base
+        pendingSeekDelta += Double(direction >= 0 ? 1 : -1) * stepSec
+        let maxPos = max(0, dur - 1.0)
+        let target = max(0, min(maxPos, base + pendingSeekDelta))
+        let appliedDelta = Int((target - base).rounded())
+        let label = appliedDelta >= 0 ? "+\(appliedDelta)s ↻" : "↺ \(appliedDelta)s"
+        miniSeekPreview = TvMiniSeekPreview(label: label, target: target, duration: dur)
+
+        seekCommitTask?.cancel()
+        seekCommitTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 280_000_000)
+            guard !Task.isCancelled, let self else { return }
+            let cm = CMTime(seconds: target, preferredTimescale: 600)
+            self.player.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
+            self.pendingSeekBase = nil
+            self.pendingSeekDelta = 0
+        }
+
+        seekHideTask?.cancel()
+        seekHideTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.miniSeekPreview = nil
+        }
+    }
+
+    func cancelMiniSeek() {
+        seekCommitTask?.cancel(); seekCommitTask = nil
+        seekHideTask?.cancel(); seekHideTask = nil
+        pendingSeekBase = nil
+        pendingSeekDelta = 0
+        miniSeekPreview = nil
+    }
+
     func stopAndSave() {
+        cancelMiniSeek()
         prepareTask?.cancel()
         prepareTask = nil
         if let item = player.currentItem {
@@ -1254,6 +1400,35 @@ final class TvNativePlayerController: ObservableObject {
         audibleOptions = [:]
         player.pause()
         player.replaceCurrentItem(with: nil)
+    }
+}
+
+/// Custom AVPlayerViewController subclass that handles Siri Remote LEFT/RIGHT quick seek (±15s)
+/// when playback controls are not blocking, without popping up the full transport bar.
+final class TvSeekableAVPlayerViewController: AVPlayerViewController {
+    var onQuickSeek: ((Int) -> Void)?
+
+    private var isControlFocused: Bool {
+        guard let focused = UIScreen.main.focusedView else { return false }
+        if focused is UIControl { return true }
+        let clsName = NSStringFromClass(type(of: focused))
+        if clsName.contains("Transport") || clsName.contains("Button") || clsName.contains("Bar") || clsName.contains("Menu") || clsName.contains("Scrub") {
+            return true
+        }
+        return false
+    }
+
+    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        if !requiresLinearPlayback, !isControlFocused, let press = presses.first {
+            if press.type == .leftArrow {
+                onQuickSeek?(-1)
+                return
+            } else if press.type == .rightArrow {
+                onQuickSeek?(1)
+                return
+            }
+        }
+        super.pressesBegan(presses, with: event)
     }
 }
 
@@ -1280,27 +1455,30 @@ struct TvAVPlayerRepresentable: UIViewControllerRepresentable {
     let onOpenCinema1To6Fallback: () -> Void
     let onPrevious: () -> Void
     let onNext: () -> Void
+    let onQuickSeek: (Int) -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator()
     }
 
-    func makeUIViewController(context: Context) -> AVPlayerViewController {
-        let vc = AVPlayerViewController()
+    func makeUIViewController(context: Context) -> TvSeekableAVPlayerViewController {
+        let vc = TvSeekableAVPlayerViewController()
         vc.player = player
         vc.showsPlaybackControls = true
         vc.requiresLinearPlayback = isLiveStream
+        vc.onQuickSeek = onQuickSeek
         applyCustomMenus(to: vc, coordinator: context.coordinator)
         return vc
     }
 
-    func updateUIViewController(_ uiViewController: AVPlayerViewController, context: Context) {
+    func updateUIViewController(_ uiViewController: TvSeekableAVPlayerViewController, context: Context) {
         if uiViewController.player !== player {
             uiViewController.player = player
         }
         if uiViewController.requiresLinearPlayback != isLiveStream {
             uiViewController.requiresLinearPlayback = isLiveStream
         }
+        uiViewController.onQuickSeek = onQuickSeek
         applyCustomMenus(to: uiViewController, coordinator: context.coordinator)
     }
 

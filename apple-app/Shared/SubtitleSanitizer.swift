@@ -355,6 +355,10 @@ public struct SeriesServerGroup: Identifiable, Hashable, Sendable {
     public let firstOriginalIndex: Int
     public let episodes: [SeriesEpisodeEntry]
 
+    public var latestNumberedEpisode: SeriesEpisodeEntry? {
+        episodes.last(where: { $0.numericEp }) ?? episodes.last
+    }
+
     public init(
         rawKey: String,
         displayName: String,
@@ -480,7 +484,23 @@ public struct SeriesPickerModel: Sendable {
                 displayName = base
             }
 
-            let sortedEps = (byServer[k] ?? []).sorted(by: EpisodeOrder.entrySort)
+            let rawSortedEps = (byServer[k] ?? []).sorted(by: EpisodeOrder.entrySort)
+            var seenEpKeys = Set<String>()
+            var sortedEps: [SeriesEpisodeEntry] = []
+            for ep in rawSortedEps {
+                let dedupeKey = ep.numericEp
+                    ? "n:\(ep.season):\(ep.episodeNum)"
+                    : "x:\(ep.displayLabel.lowercased()):\(ep.url)"
+                if ep.originalIndex == safeSaved {
+                    if let existingIdx = sortedEps.firstIndex(where: { $0.numericEp == ep.numericEp && $0.season == ep.season && $0.episodeNum == ep.episodeNum }) {
+                        sortedEps[existingIdx] = ep
+                        continue
+                    }
+                }
+                if seenEpKeys.insert(dedupeKey).inserted {
+                    sortedEps.append(ep)
+                }
+            }
             if safeSaved >= 0, let found = sortedEps.first(where: { $0.originalIndex == safeSaved }) {
                 defaultServerIdx = si
                 resumeLabel = found.displayLabel
@@ -522,11 +542,19 @@ public enum EpisodeOrder {
     private static let leadingZerosIntRe = try! NSRegularExpression(pattern: #"^0+(?!$)"#)
     private static let leadingZerosNumRe = try! NSRegularExpression(pattern: #"^0+(?=\d)"#)
     private static let trailingParenRe = try! NSRegularExpression(pattern: #"\s*[\(\[]([^\(\)\[\]]+)[\)\]]\s*$"#)
+    private static let qualityTagRe = try! NSRegularExpression(
+        pattern: #"\s*[\[\(]\s*(?:4k|2k|uhd|fhd|hd|sd|1080p|720p|480p|full|raw|end|hoàn\s*tất)\s*[\]\)]"#,
+        options: [.caseInsensitive]
+    )
+    private static let extraKeywordRe = try! NSRegularExpression(
+        pattern: #"(?:^|\b)(?:trailer|teaser|pv|ova|oad|special|extra|bonus|ngoại\s*truyện|tập\s*đặc\s*biệt|đặc\s*biệt)(?:\b|$)"#,
+        options: [.caseInsensitive]
+    )
     private static let numTokenRe = try! NSRegularExpression(pattern: #"(\d+(?:\.\d+)?)"#)
 
     public static func entrySort(_ a: SeriesEpisodeEntry, _ b: SeriesEpisodeEntry) -> Bool {
-        if a.season != b.season { return a.season < b.season }
         if a.numericEp != b.numericEp { return a.numericEp }
+        if a.season != b.season { return a.season < b.season }
         if a.numericEp && a.episodeNum != b.episodeNum { return a.episodeNum < b.episodeNum }
         return a.originalIndex < b.originalIndex
     }
@@ -610,6 +638,13 @@ public enum EpisodeOrder {
     static func parseEntry(rawLabel: String, url: String, originalIndex: Int, keepSeason: Bool) -> SeriesEpisodeEntry {
         var epPart = splitEpisodeAndServer(rawLabel).ep
 
+        // Strip quality tags such as [4K], [1080p], [HD] before parsing episode numbers
+        epPart = qualityTagRe.stringByReplacingMatches(
+            in: epPart,
+            range: NSRange(location: 0, length: (epPart as NSString).length),
+            withTemplate: ""
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+
         // Strip trailing redundant server/language parentheses such as "(Vietsub)", "(Thuyết minh)", "(Server 1)"
         let epNs0 = epPart as NSString
         if let pm = trailingParenRe.firstMatch(in: epPart, range: NSRange(location: 0, length: epNs0.length)),
@@ -618,6 +653,20 @@ public enum EpisodeOrder {
             if SubtitleSanitizer.detectServerPriority(inside) <= 2 || SubtitleSanitizer.isGenericServerName(inside) {
                 epPart = epNs0.substring(to: pm.range.location).trimmingCharacters(in: .whitespacesAndNewlines)
             }
+        }
+
+        // Extras (Trailer / OVA / Special / Tập đặc biệt) always sort after numbered episodes
+        let epPartNsForExtra = epPart as NSString
+        if extraKeywordRe.firstMatch(in: epPart, range: NSRange(location: 0, length: epPartNsForExtra.length)) != nil {
+            let cleanExtra = SubtitleSanitizer.sanitizeCastSubtitle(epPart)
+            return SeriesEpisodeEntry(
+                displayLabel: cleanExtra.isEmpty ? epPart : cleanExtra,
+                originalIndex: originalIndex,
+                season: 999,
+                episodeNum: Double.greatestFiniteMagnitude,
+                numericEp: false,
+                url: url
+            )
         }
 
         var season = 1

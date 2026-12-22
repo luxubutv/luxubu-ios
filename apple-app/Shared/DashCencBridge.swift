@@ -74,7 +74,11 @@ public final class DashCencBridge: @unchecked Sendable {
     public func cachedMpd(for key: String, maxAge: TimeInterval = 1.1) -> ParsedMpd? {
         lock.lock()
         defer { lock.unlock() }
-        guard let c = mpdCache[key], Date().timeIntervalSince(c.fetchedAt) <= maxAge else {
+        guard let c = mpdCache[key] else { return nil }
+        let adaptiveTtl = c.parsed.isLive
+            ? min(3.5, max(maxAge, c.parsed.minUpdatePeriod * 0.72))
+            : max(maxAge, 15.0)
+        guard Date().timeIntervalSince(c.fetchedAt) <= adaptiveTtl else {
             return nil
         }
         return c.parsed

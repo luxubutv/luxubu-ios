@@ -1476,4 +1476,131 @@ public final class Hh3dResolver: @unchecked Sendable {
             .replacingOccurrences(of: "&gt;", with: ">")
             .replacingOccurrences(of: "&nbsp;", with: " ")
     }
+
+    // MARK: - Task 1: Direct-HLS Cross-Resolver Fallback (phimapi.com / ophim1.com) for Apple TV tvOS
+
+    private static let crossEpNumRe = try! NSRegularExpression(pattern: #"(?:tập|tap|ep|episode)?\s*0*(\d+(?:\.\d+)?)"#, options: [.caseInsensitive])
+    private static let crossUrlEpRe = try! NSRegularExpression(pattern: #"(?:tap|ep|episode)[\-_]?0*(\d+)"#, options: [.caseInsensitive])
+
+    private static func normalizeCrossTitle(_ raw: String) -> String {
+        let clean = SubtitleSanitizer.extractFallbackSearchQuery(raw)
+        return clean
+            .replacingOccurrences(of: "đ", with: "d")
+            .replacingOccurrences(of: "Đ", with: "d")
+            .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+            .lowercased()
+            .replacingOccurrences(of: #"[^a-z0-9\s]+"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func extractEpisodeNumber(epName: String?, rawUrl: String) -> Double? {
+        if let name = epName, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let cleaned = name.replacingOccurrences(of: #"\[[^\]]*\]"#, with: "", options: .regularExpression)
+            let ns = cleaned as NSString
+            if let m = crossEpNumRe.firstMatch(in: cleaned, range: NSRange(location: 0, length: ns.length)), m.numberOfRanges > 1 {
+                if let val = Double(ns.substring(with: m.range(at: 1))) { return val }
+            }
+        }
+        let nsUrl = rawUrl as NSString
+        if let m = crossUrlEpRe.firstMatch(in: rawUrl, range: NSRange(location: 0, length: nsUrl.length)), m.numberOfRanges > 1 {
+            if let val = Double(nsUrl.substring(with: m.range(at: 1))) { return val }
+        }
+        return nil
+    }
+
+    /// Resolves a direct playable `.m3u8` URL from KKPhim (`phimapi.com`) or OPhim (`ophim1.com`)
+    /// when an HH 3D or Cinema 8 (NguonC) episode only provides a browser-only JS embed on Apple TV.
+    public func resolveDirectHlsCrossFallback(
+        title: String,
+        epName: String?,
+        rawItemUrl: String,
+        preferDub: Bool = false
+    ) async -> String? {
+        let query = SubtitleSanitizer.extractFallbackSearchQuery(title)
+        let normTarget = Self.normalizeCrossTitle(query)
+        guard normTarget.count >= 2 else { return nil }
+        let wantedEp = Self.extractEpisodeNumber(epName: epName, rawUrl: rawItemUrl)
+
+        let encodedQ = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query
+        let searchEndpoints = [
+            ("https://phimapi.com/v1/api/tim-kiem?keyword=\(encodedQ)&limit=6", "https://phimapi.com/phim/"),
+            ("https://ophim1.com/v1/api/tim-kiem?keyword=\(encodedQ)&limit=6", "https://ophim1.com/phim/")
+        ]
+
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 6
+        cfg.timeoutIntervalForResource = 10
+        let crossSession = URLSession(configuration: cfg)
+
+        for (searchUrlStr, detailPrefix) in searchEndpoints {
+            guard let searchUrl = URL(string: searchUrlStr),
+                  let (sData, sResp) = try? await crossSession.data(from: searchUrl),
+                  let sHttp = sResp as? HTTPURLResponse, sHttp.statusCode == 200,
+                  let root = try? JSONSerialization.jsonObject(with: sData) as? [String: Any],
+                  let dataObj = root["data"] as? [String: Any],
+                  let items = dataObj["items"] as? [[String: Any]], !items.isEmpty else {
+                continue
+            }
+
+            // Pick best title match
+            var bestSlug: String? = nil
+            var bestScore = 0
+            for it in items {
+                guard let slug = it["slug"] as? String, !slug.isEmpty else { continue }
+                let n1 = Self.normalizeCrossTitle(it["name"] as? String ?? "")
+                let n2 = Self.normalizeCrossTitle(it["origin_name"] as? String ?? "")
+                var score = 0
+                if n1 == normTarget || n2 == normTarget { score = 100 }
+                else if n1.contains(normTarget) || normTarget.contains(n1) { score = 85 }
+                else if !n2.isEmpty && (n2.contains(normTarget) || normTarget.contains(n2)) { score = 80 }
+                if score > bestScore {
+                    bestScore = score
+                    bestSlug = slug
+                }
+            }
+            guard bestScore >= 75, let slug = bestSlug,
+                  let detailUrl = URL(string: detailPrefix + slug),
+                  let (dData, dResp) = try? await crossSession.data(from: detailUrl),
+                  let dHttp = dResp as? HTTPURLResponse, dHttp.statusCode == 200,
+                  let dRoot = try? JSONSerialization.jsonObject(with: dData) as? [String: Any],
+                  let servers = dRoot["episodes"] as? [[String: Any]] else {
+                continue
+            }
+
+            var dubCandidates: [String] = []
+            var subCandidates: [String] = []
+            for srv in servers {
+                let sName = (srv["server_name"] as? String ?? "").lowercased()
+                let isDub = sName.contains("thuyết minh") || sName.contains("thuyet minh") || sName.contains("lồng tiếng") || sName.contains("long tieng")
+                guard let epList = srv["server_data"] as? [[String: Any]] else { continue }
+                var matchedUrl: String? = nil
+                if let wanted = wantedEp {
+                    for ep in epList {
+                        let eName = ep["name"] as? String ?? ""
+                        let eSlug = ep["slug"] as? String ?? ""
+                        let m3u8 = (ep["link_m3u8"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard m3u8.hasPrefix("http") else { continue }
+                        if let eNum = Self.extractEpisodeNumber(epName: eName, rawUrl: eSlug), abs(eNum - wanted) < 0.01 {
+                            matchedUrl = m3u8
+                            break
+                        }
+                    }
+                } else {
+                    for ep in epList {
+                        let m3u8 = (ep["link_m3u8"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        if m3u8.hasPrefix("http") { matchedUrl = m3u8; break }
+                    }
+                }
+                if let m = matchedUrl {
+                    if isDub { dubCandidates.append(m) } else { subCandidates.append(m) }
+                }
+            }
+            let ordered = preferDub ? (dubCandidates + subCandidates) : (subCandidates + dubCandidates)
+            if let first = ordered.first {
+                return first
+            }
+        }
+        return nil
+    }
 }

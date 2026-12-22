@@ -1,4 +1,6 @@
 import SwiftUI
+import CoreImage
+import UIKit
 
 enum TvTheme {
     static let bgDark = Color(red: 11/255, green: 20/255, blue: 28/255)
@@ -168,5 +170,94 @@ struct TvPosterImage: View {
                 .font(.system(size: 42, weight: .semibold))
                 .foregroundColor(TvTheme.accentCyan.opacity(0.7))
         }
+    }
+}
+
+/// Crisp, aspect-safe 1:1 local QR code generator (Task 7: CIQRCodeGenerator + .interpolation(.none) + white quiet zone).
+enum TvQrCodeGenerator {
+    private static let context = CIContext()
+
+    static func generate(from text: String, scale: CGFloat = 10) -> UIImage? {
+        guard let data = text.data(using: .utf8),
+              let filter = CIFilter(name: "CIQRCodeGenerator") else {
+            return nil
+        }
+        filter.setValue(data, forKey: "inputMessage")
+        filter.setValue("M", forKey: "inputCorrectionLevel")
+        guard let output = filter.outputImage else { return nil }
+        let transformed = output.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        guard let cgImage = context.createCGImage(transformed, from: transformed.extent) else { return nil }
+        return UIImage(cgImage: cgImage)
+    }
+}
+
+/// Dedicated sharp square INFO QR card for Apple TV (prevents 16:9 horizontal stretching on square QR codes).
+struct TvInfoCardView: View {
+    let channel: ChannelItem
+
+    private var qrPayloadUrl: String {
+        let low = channel.name.lowercased()
+        if low.contains("telegram") || low.contains("chiaseungdung") {
+            return "https://t.me/chiaseungdung"
+        }
+        if channel.url.hasPrefix("https://") || channel.url.hasPrefix("http://") {
+            return channel.url
+        }
+        return "https://tvluxubu.pages.dev/"
+    }
+
+    private var subtitleText: String {
+        let low = channel.name.lowercased()
+        if low.contains("telegram") || low.contains("chiaseungdung") {
+            return "@chiaseungdung"
+        }
+        return "tvluxubu.pages.dev"
+    }
+
+    private var hintText: String {
+        let low = channel.name.lowercased()
+        if low.contains("telegram") || low.contains("chiaseungdung") {
+            return "Quét mã QR để tham gia nhóm hỗ trợ"
+        }
+        return "Quét mã QR để tải bản cập nhật mới nhất"
+    }
+
+    var body: some View {
+        HStack(spacing: 22) {
+            ZStack {
+                Color.white
+                if let qrImg = TvQrCodeGenerator.generate(from: qrPayloadUrl, scale: 12) {
+                    Image(uiImage: qrImg)
+                        .interpolation(.none)
+                        .resizable()
+                        .scaledToFit()
+                        .padding(14)
+                } else {
+                    TvPosterImage(urlString: channel.logo, contentMode: .fit)
+                        .padding(10)
+                }
+            }
+            .frame(width: 196, height: 196)
+            .aspectRatio(1, contentMode: .fit)
+            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 10) {
+                Text(SubtitleSanitizer.cleanMovieTitle(channel.name))
+                    .font(.headline.weight(.bold))
+                    .foregroundColor(.white)
+                    .lineLimit(2)
+                Text(subtitleText)
+                    .font(.callout.weight(.semibold))
+                    .foregroundColor(TvTheme.skyBlue)
+                    .lineLimit(1)
+                Text(hintText)
+                    .font(.caption)
+                    .foregroundColor(TvTheme.textSecondary)
+                    .lineLimit(2)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity, minHeight: 236, alignment: .leading)
     }
 }
