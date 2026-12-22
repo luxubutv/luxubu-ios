@@ -9,13 +9,13 @@ on:
   workflow_dispatch:
     inputs:
       version_name:
-        description: 'Version name (e.g. 1.0.1)'
+        description: 'Version name (e.g. 1.0.3)'
         required: false
-        default: '1.0.1'
+        default: '1.0.3'
       build_number:
-        description: 'Numeric build code (e.g. 2)'
+        description: 'Numeric build code (e.g. 4)'
         required: false
-        default: '2'
+        default: '4'
 
 jobs:
   build-ipk:
@@ -37,8 +37,8 @@ jobs:
 
       - name: Build and package LuXuBu TV webOS .ipk
         env:
-          WEBOS_VER: ${{ github.event.inputs.version_name || '1.0.1' }}
-          WEBOS_BUILD: ${{ github.event.inputs.build_number || '2' }}
+          WEBOS_VER: ${{ github.event.inputs.version_name || '1.0.3' }}
+          WEBOS_BUILD: ${{ github.event.inputs.build_number || '4' }}
         run: |
           node webos-app/build-ipk.mjs
           ls -lh webos-app/dist/
@@ -84,7 +84,7 @@ jobs:
       - name: Upload LG webOS IPK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: LuXuBuTV-webOS-${{ github.event.inputs.version_name || '1.0.1' }}
+          name: LuXuBuTV-webOS-${{ github.event.inputs.version_name || '1.0.3' }}
           path: |
             webos-app/dist/com.luxubu.tv_*.ipk
             webos-app/dist/LuXuBuTV.ipk
