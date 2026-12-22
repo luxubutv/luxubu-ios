@@ -2,7 +2,7 @@
 // Eliminates Chromium 56 flexbox aspect-ratio stretching on square QR PNGs and generates crisp local SVG QR codes
 // with ECC level M, >=4 module white quiet zone, integer module coordinates, and crispEdges / pixelated rendering.
 
-import qrcode from '../../src/vendor/qrcode.mjs';
+import qrcode from './qrcode-vendor.mjs';
 import { normalizeAsciiLower } from './episode-model.js';
 
 export const QR_QUIET_ZONE_MODULES = 4;
