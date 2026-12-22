@@ -1363,7 +1363,7 @@ final class TvNativePlayerController: ObservableObject {
             try? await Task.sleep(nanoseconds: 280_000_000)
             guard !Task.isCancelled, let self else { return }
             let cm = CMTime(seconds: target, preferredTimescale: 600)
-            self.player.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
+            _ = await self.player.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
             self.pendingSeekBase = nil
             self.pendingSeekDelta = 0
         }
@@ -1483,15 +1483,25 @@ struct TvAVPlayerRepresentable: UIViewControllerRepresentable {
     }
 
     private func applyCustomMenus(to vc: AVPlayerViewController, coordinator: Coordinator) {
-        let sig = availableQualities.map(\.id).joined(separator: ",")
-            + "|" + selectedQuality.id
-            + "|" + (detectedResolutionLabel ?? "")
-            + "|" + availableSubtitles.map { "\($0.id):\($0.label)" }.joined(separator: ",")
-            + "|" + selectedSubtitleId
-            + "|" + availableAudios.map { "\($0.id):\($0.label)" }.joined(separator: ",")
-            + "|" + selectedAudioId
-            + "|" + String(format: "%.2f", playbackRate)
-            + "|\(canGoPrevious)|\(canGoNext)|\(listMenuTitle)|\(suggestCinema1To6Fallback)"
+        let qIds = availableQualities.map(\.id).joined(separator: ",")
+        let subSig = availableSubtitles.map { "\($0.id):\($0.label)" }.joined(separator: ",")
+        let audSig = availableAudios.map { "\($0.id):\($0.label)" }.joined(separator: ",")
+        let rateSig = String(format: "%.2f", playbackRate)
+        let sigParts: [String] = [
+            qIds,
+            selectedQuality.id,
+            detectedResolutionLabel ?? "",
+            subSig,
+            selectedSubtitleId,
+            audSig,
+            selectedAudioId,
+            rateSig,
+            String(canGoPrevious),
+            String(canGoNext),
+            listMenuTitle,
+            String(suggestCinema1To6Fallback)
+        ]
+        let sig = sigParts.joined(separator: "|")
         guard coordinator.lastMenuSignature != sig else { return }
         coordinator.lastMenuSignature = sig
 
