@@ -19,14 +19,21 @@ on:
 
 jobs:
   build-ios:
-    runs-on: macos-26
+    runs-on: macos-15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install XcodeGen & ldid
+      - name: Install prebuilt XcodeGen & ldid (fast)
         run: |
-          brew install xcodegen ldid
+          set -e
+          curl -fsSL -L https://github.com/yonaskolb/XcodeGen/releases/download/2.42.0/xcodegen.zip -o /tmp/xcodegen.zip
+          unzip -qo /tmp/xcodegen.zip -d /tmp/xcodegen-dist
+          sudo cp /tmp/xcodegen-dist/xcodegen/bin/xcodegen /usr/local/bin/xcodegen
+          sudo mkdir -p /usr/local/share/xcodegen
+          sudo cp -R /tmp/xcodegen-dist/xcodegen/share/xcodegen/* /usr/local/share/xcodegen/
+          HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install ldid
+          xcodegen --version
 
       - name: Inject Masked X-App-Proof Shares (Ephem. CI Secret)
         working-directory: apple-app
