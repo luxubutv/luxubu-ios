@@ -288,8 +288,7 @@ public actor BackendClient {
             req.setValue("application/json", forHTTPHeaderField: "Accept")
             req.timeoutInterval = 12
             do {
-                let (data, resp) = try await session.data(for: req)
-                guard let http = resp as? HTTPURLResponse else { continue }
+                let (data, http) = try await sendSignedRequest(req)
                 if http.statusCode >= 500 || http.statusCode == 429 {
                     if host == Self.primaryHost { markPrimaryFailed() }
                     continue
@@ -1089,8 +1088,8 @@ public actor BackendClient {
         var req = URLRequest(url: targetUrl)
         req.httpMethod = "GET"
         req.timeoutInterval = 15
-        let (data, resp) = try await session.data(for: req)
-        guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+        let (data, http) = try await sendSignedRequest(req)
+        guard (200..<300).contains(http.statusCode),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let rows = obj["rows"] as? [[String: Any]] else {
             throw URLError(.badServerResponse)
@@ -1150,8 +1149,8 @@ public actor BackendClient {
             guard let url = URL(string: "https://\(host)/getlink/\(endpoint)?versionCode=\(Self.appVersionCode)") else { continue }
             var req = URLRequest(url: url)
             req.timeoutInterval = 10
-            if let (data, resp) = try? await session.data(for: req),
-               let http = resp as? HTTPURLResponse, http.statusCode == 200,
+            if let (data, http) = try? await sendSignedRequest(req),
+               http.statusCode == 200,
                let parsed = try? JSONDecoder().decode(IosUpdatePayload.self, from: data) {
                 markSuccess(host)
                 return parsed
@@ -1209,6 +1208,25 @@ public actor BackendClient {
         throw lastError ?? URLError(.cannotLoadFromNetwork)
     }
 
+    private func sendSignedRequest(_ rawReq: URLRequest, retried: Bool = false) async throws -> (Data, HTTPURLResponse) {
+        var req = rawReq
+        let devId = KeychainStore.shared.getOrCreateDeviceId()
+        AppProofSigner.shared.sign(request: &req, deviceId: devId)
+        let (data, resp) = try await session.data(for: req)
+        AppProofSigner.shared.syncFromResponse(resp)
+        guard let http = resp as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        if http.statusCode == 403 && !retried,
+           let text = String(data: data, encoding: .utf8),
+           text.contains("proof_clock_skew") {
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let srv = (obj["serverTime"] as? NSNumber)?.int64Value {
+                AppProofSigner.shared.syncServerTime(srv)
+            }
+            return try await sendSignedRequest(rawReq, retried: true)
+        }
+        return (data, http)
+    }
+
     private func executeAuthedGet(url: URL, deviceId: String, token: String) async throws -> (Data, HTTPURLResponse) {
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
@@ -1217,9 +1235,7 @@ public actor BackendClient {
         if !token.isEmpty {
             req.setValue(token, forHTTPHeaderField: "X-Access-Token")
         }
-        let (data, resp) = try await session.data(for: req)
-        guard let http = resp as? HTTPURLResponse else { throw URLError(.badServerResponse) }
-        return (data, http)
+        return try await sendSignedRequest(req)
     }
 
     private func refreshTokenOnHost(_ host: String, fresh: Bool = false) async -> String? {
@@ -1232,8 +1248,8 @@ public actor BackendClient {
         req.httpBody = body
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.timeoutInterval = 10
-        guard let (data, resp) = try? await session.data(for: req),
-              let http = resp as? HTTPURLResponse, http.statusCode == 200,
+        guard let (data, http) = try? await sendSignedRequest(req),
+              http.statusCode == 200,
               let decoded = try? JSONDecoder().decode(AccessResponse.self, from: data),
               decoded.ok else {
             return nil

@@ -9,13 +9,13 @@ on:
   workflow_dispatch:
     inputs:
       version_name:
-        description: 'Version Name (vd: 1.0.5)'
+        description: 'Version Name (vd: 1.0.7)'
         required: true
-        default: '1.0.5'
+        default: '1.0.7'
       build_number:
-        description: 'Build Number (vd: 6)'
+        description: 'Build Number (vd: 8)'
         required: true
-        default: '6'
+        default: '8'
 
 jobs:
   build-ios:
@@ -28,6 +28,41 @@ jobs:
         run: |
           brew install xcodegen ldid
 
+      - name: Inject Masked X-App-Proof Shares (Ephem. CI Secret)
+        working-directory: apple-app
+        env:
+          APP_SIGN_SECRET: ${{ secrets.IOS_SIGN_SECRET }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, os, re, secrets
+          sec = os.environ.get('APP_SIGN_SECRET', '').strip()
+          assert len(sec) == 64, 'Missing IOS_SIGN_SECRET in GitHub Actions Secrets'
+          derived = hashlib.sha256(sec.encode('utf-8')).digest()
+          sa = secrets.token_bytes(32)
+          sb = secrets.token_bytes(32)
+          salt_a = 1 + secrets.randbelow(250)
+          salt_b = 1 + secrets.randbelow(250)
+          sc = bytes(derived[i] ^ sa[i] ^ sb[i] ^ ((i * salt_a + salt_b) & 0xFF) for i in range(32))
+          fmt = lambda b: ', '.join(f'0x{x:02x}' for x in b)
+          block = (
+              '// __LXB_IOS_SHARES_BEGIN__\n'
+              '    private static let isConfigured = true\n'
+              f'    private static let saltA: UInt8 = {salt_a}\n'
+              f'    private static let saltB: UInt8 = {salt_b}\n'
+              f'    private static let shareA: [UInt8] = [{fmt(sa)}]\n'
+              f'    private static let shareB: [UInt8] = [{fmt(sb)}]\n'
+              f'    private static let shareC: [UInt8] = [{fmt(sc)}]\n'
+              '    // __LXB_IOS_SHARES_END__'
+          )
+          p = 'Shared/AppProofSigner.swift'
+          txt = open(p, encoding='utf-8').read()
+          new_txt, n = re.subn(r'// __LXB_IOS_SHARES_BEGIN__.*?// __LXB_IOS_SHARES_END__', block, txt, flags=re.S)
+          assert n == 1, 'Failed to patch IOS shares block'
+          assert sec.lower() not in new_txt.lower(), 'Raw secret leaked!'
+          open(p, 'w', encoding='utf-8').write(new_txt)
+          print('Injected masked IOS X-App-Proof shares cleanly.')
+          PY
+
       - name: Generate Xcode Project
         working-directory: apple-app
         run: |
@@ -36,8 +71,8 @@ jobs:
       - name: Build LuXuBuTV.app (Release iphoneos arm64)
         working-directory: apple-app
         env:
-          VER_NAME: ${{ github.event.inputs.version_name || '1.0.5' }}
-          BUILD_NUM: ${{ github.event.inputs.build_number || '6' }}
+          VER_NAME: ${{ github.event.inputs.version_name || '1.0.7' }}
+          BUILD_NUM: ${{ github.event.inputs.build_number || '8' }}
         run: |
           xcodebuild \
             -project LuXuBuTV.xcodeproj \
@@ -71,8 +106,10 @@ jobs:
           ls -lh dist/
           cat dist/LuXuBuTV-ios.sha256
 
-      - name: Verify Zero Upstream Leaks in Built iOS Binary
+      - name: Verify Zero Upstream Leaks & Anti-Mod Proof in Built iOS Binary
         working-directory: apple-app
+        env:
+          APP_SIGN_SECRET: ${{ secrets.IOS_SIGN_SECRET }}
         run: |
           set -e
           BIN="dist/stage/Payload/LuXuBuTV.app/LuXuBuTV"
@@ -80,16 +117,18 @@ jobs:
           P2="tinh""lagi-update"
           H1=$(strings "$BIN" | grep -ci "$P1" || true)
           H2=$(strings "$BIN" | grep -ci "$P2" || true)
-          echo "Leak scan -> legacy_brand=$H1 legacy_updater=$H2"
-          if [ "$H1" -ne 0 ] || [ "$H2" -ne 0 ]; then
-            echo "ERROR: Forbidden legacy strings detected in built iOS binary!"
+          H3=$(strings "$BIN" | grep -ci "$APP_SIGN_SECRET" || true)
+          H4=$(strings "$BIN" | grep -c "X-App-Proof" || true)
+          echo "Binary audit -> legacy_brand=$H1 legacy_updater=$H2 raw_secret_leak=$H3 x_app_proof_refs=$H4"
+          if [ "$H1" -ne 0 ] || [ "$H2" -ne 0 ] || [ "$H3" -ne 0 ] || [ "$H4" -lt 1 ]; then
+            echo "ERROR: Binary security/leak audit failed!"
             exit 1
           fi
 
       - name: Upload IPA & TIPA Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: LuXuBuTV-iOS-${{ github.event.inputs.version_name || '1.0.5' }}-b${{ github.event.inputs.build_number || '6' }}
+          name: LuXuBuTV-iOS-${{ github.event.inputs.version_name || '1.0.7' }}-b${{ github.event.inputs.build_number || '8' }}
           path: |
             apple-app/dist/LuXuBuTV.ipa
             apple-app/dist/LuXuBuTV.tipa
