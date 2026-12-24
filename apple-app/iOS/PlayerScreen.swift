@@ -1809,6 +1809,10 @@ final class NativePlayerController: ObservableObject {
     private var freezeNudgesInWindow: Int = 0
     private var consecutiveFreezeNudges: Int = 0
     private var droppedSegTimestamps: [TimeInterval] = []
+    private var embed3dFailoverTask: Task<Void, Never>?
+    private var embed3dFailoverRawUrl: String = ""
+    private var embed3dTriedServers: Set<String> = []
+    private var embed3dFailoverCount: Int = 0
 
     init() {
         player.allowsExternalPlayback = true
@@ -2199,6 +2203,13 @@ final class NativePlayerController: ObservableObject {
     }
 
     func loadEmbed3d(rawItemUrl: String, serverType: String, sid: String) async {
+        embed3dFailoverTask?.cancel()
+        embed3dFailoverTask = nil
+        if embed3dFailoverRawUrl != rawItemUrl {
+            embed3dFailoverRawUrl = rawItemUrl
+            embed3dTriedServers.removeAll()
+            embed3dFailoverCount = 0
+        }
         let isNguonc = Hh3dResolver.isNguoncEpisodeUrl(rawItemUrl)
         Task(priority: .utility) {
             if isNguonc {
@@ -2212,6 +2223,9 @@ final class NativePlayerController: ObservableObject {
             guard !Task.isCancelled, self.currentSessionId == sid else { return }
             self.embed3dServers = res.servers
             self.embed3dSelectedServer = res.selectedType
+            if !res.selectedType.isEmpty {
+                self.embed3dTriedServers.insert(res.selectedType.lowercased())
+            }
             self.embed3dReferer = res.epUrl
             self.embed3dIsNguonc = isNguonc
             self.embed3dHasFrame = false
@@ -2224,6 +2238,38 @@ final class NativePlayerController: ObservableObject {
             self.embed3dUrl = targetUrl
             self.embed3dReloadNonce += 1
             self.errorMessage = nil
+
+            // Auto-failover watchdog: if embed produces no decoded frame within 8.5s, switch to next healthy server
+            if !res.embedUrl.isEmpty && res.servers.count >= 2 && self.embed3dFailoverCount < 2 {
+                let currentSel = res.selectedType
+                let serverList = res.servers
+                self.embed3dFailoverTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 8_500_000_000)
+                    guard let self, !Task.isCancelled, self.currentSessionId == sid, !self.embed3dHasFrame else { return }
+                    let curDub = serverList.first(where: { $0.type.caseInsensitiveCompare(currentSel) == .orderedSame })
+                        .map { Hh3dResolver.isVietnameseVoiceoverOrDubbed($0.label) || Hh3dResolver.isVietnameseVoiceoverOrDubbed($0.type) } ?? true
+                    var bestSame: Hh3dServerOption?
+                    var bestSameRank = Int.max
+                    var bestAny: Hh3dServerOption?
+                    var bestAnyRank = Int.max
+                    for sv in serverList where !sv.type.isEmpty && !self.embed3dTriedServers.contains(sv.type.lowercased()) {
+                        let rank = Hh3dResolver.serverHealthRank(type: sv.type, label: sv.label)
+                        let isDub = Hh3dResolver.isVietnameseVoiceoverOrDubbed(sv.label) || Hh3dResolver.isVietnameseVoiceoverOrDubbed(sv.type)
+                        if isDub == curDub && rank < bestSameRank {
+                            bestSameRank = rank
+                            bestSame = sv
+                        }
+                        if rank < bestAnyRank {
+                            bestAnyRank = rank
+                            bestAny = sv
+                        }
+                    }
+                    guard let next = bestSame ?? bestAny else { return }
+                    self.embed3dFailoverCount += 1
+                    self.embed3dTriedServers.insert(next.type.lowercased())
+                    await self.loadEmbed3d(rawItemUrl: rawItemUrl, serverType: next.type, sid: sid)
+                }
+            }
         } catch {
             guard !Task.isCancelled, self.currentSessionId == sid else { return }
             self.isBuffering = false
@@ -2249,6 +2295,8 @@ final class NativePlayerController: ObservableObject {
         self.isBuffering = buffering || !hasFrame
         if hasFrame && !self.embed3dHasFrame {
             self.embed3dHasFrame = true
+            self.embed3dFailoverTask?.cancel()
+            self.embed3dFailoverTask = nil
         }
         if videoWidth > 0 || videoHeight > 0 {
             let badge = SubtitleSanitizer.formatResolutionBadge(width: videoWidth, height: videoHeight)
@@ -2694,6 +2742,8 @@ final class NativePlayerController: ObservableObject {
     func stopAndSave() {
         prepareTask?.cancel()
         prepareTask = nil
+        embed3dFailoverTask?.cancel()
+        embed3dFailoverTask = nil
         if embed3dUrl != nil {
             persistResume(pos: currentTime, dur: duration)
         } else if let item = player.currentItem {

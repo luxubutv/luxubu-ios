@@ -670,10 +670,58 @@ public final class Hh3dResolver: @unchecked Sendable {
                 }
             }
         }
-        if let voice = servers.first(where: { isVietnameseVoiceoverOrDubbed($0.label) || isVietnameseVoiceoverOrDubbed($0.type) }) {
-            return voice.type
+        var bestType = ""
+        var bestAudio = Int.max
+        var bestHealth = Int.max
+        for s in servers where !s.type.isEmpty {
+            let audio = (isVietnameseVoiceoverOrDubbed(s.label) || isVietnameseVoiceoverOrDubbed(s.type)) ? 0 : 1
+            let health = serverHealthRank(type: s.type, label: s.label)
+            if audio < bestAudio || (audio == bestAudio && health < bestHealth) {
+                bestAudio = audio
+                bestHealth = health
+                bestType = s.type
+            }
         }
-        return servers[0].type
+        return bestType.isEmpty ? servers[0].type : bestType
+    }
+
+    private static let v2WordRe = try! NSRegularExpression(pattern: #"(?:^|[^a-z0-9])v2(?:[^a-z0-9]|$)"#, options: .caseInsensitive)
+    private static let v1WordRe = try! NSRegularExpression(pattern: #"(?:^|[^a-z0-9])v1(?:[^a-z0-9]|$)"#, options: .caseInsensitive)
+
+    /// Scores 3D stream server reliability (lower is better):
+    ///   0 = V2 / pro servers (streamfree.vip/embed/v/ — stable HLS)
+    ///   1 = Neutral / other servers (NguonC, generic embeds)
+    ///   2 = V1 / tik* servers (streamfree.vip/embed/vt/ — TikTok CDN, frequent 404/hangs)
+    public static func serverHealthRank(type: String, label: String) -> Int {
+        var t = type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if t.hasPrefix("sv"), let colon = t.firstIndex(of: ":") {
+            t = String(t[t.index(after: colon)...])
+        }
+        let lbl = SubtitleSanitizer.foldAsciiLower(label)
+        let lns = lbl as NSString
+        if t == "pro" || t == "pro_tm" || t.hasPrefix("pro_") || t.hasPrefix("pro-")
+            || t.hasSuffix("v2") || t.hasSuffix("_v2") || t.hasSuffix("-v2")
+            || v2WordRe.firstMatch(in: lbl, range: NSRange(location: 0, length: lns.length)) != nil {
+            return 0
+        }
+        if t.hasPrefix("tik") || t == "vip4k" || t == "vip4ktm"
+            || v1WordRe.firstMatch(in: lbl, range: NSRange(location: 0, length: lns.length)) != nil {
+            return 2
+        }
+        return 1
+    }
+
+    public static func sortServersByReliability(_ servers: [Hh3dServerOption]) -> [Hh3dServerOption] {
+        guard servers.count > 1 else { return servers }
+        return servers.enumerated().sorted { a, b in
+            let aDub = (isVietnameseVoiceoverOrDubbed(a.element.label) || isVietnameseVoiceoverOrDubbed(a.element.type)) ? 0 : 1
+            let bDub = (isVietnameseVoiceoverOrDubbed(b.element.label) || isVietnameseVoiceoverOrDubbed(b.element.type)) ? 0 : 1
+            if aDub != bDub { return aDub < bDub }
+            let aRank = serverHealthRank(type: a.element.type, label: a.element.label)
+            let bRank = serverHealthRank(type: b.element.type, label: b.element.label)
+            if aRank != bRank { return aRank < bRank }
+            return a.offset < b.offset
+        }.map(\.element)
     }
 
     public func buildHalimCompositeServers(
@@ -988,15 +1036,13 @@ public final class Hh3dResolver: @unchecked Sendable {
         let playerPhp = rawPhp.isEmpty ? "\(origin)/player/player.php" : resolveRelative(origin: origin, href: rawPhp)
 
         servers = buildHalimCompositeServers(html: html, chapterSt: chapterSt, pageSvNum: svNum, baseServers: servers)
+        servers = Self.sortServersByReliability(servers)
         var chosen = Self.pickPreferredServerType(servers, requested: preferredType)
         if chosen.isEmpty { chosen = "pro" }
 
         var embedUrl = ""
         if html.contains("dox_ajax_player"), !postId.isEmpty, !chapterSt.isEmpty {
             var tryTypes: [String] = [chosen]
-            for s in servers where !tryTypes.contains(s.type) && (Self.isVietnameseVoiceoverOrDubbed(s.label) || Self.isVietnameseVoiceoverOrDubbed(s.type)) {
-                tryTypes.append(s.type)
-            }
             for s in servers where !tryTypes.contains(s.type) {
                 tryTypes.append(s.type)
             }
@@ -1053,6 +1099,20 @@ public final class Hh3dResolver: @unchecked Sendable {
     }
 
     private func resolveEmbedViaGateway(siteId: String, epUrl: String, preferredType: String) async throws -> Hh3dEmbedResolution {
+        let first = try await fetchEmbedFromGatewayOnce(siteId: siteId, epUrl: epUrl, preferredType: preferredType)
+        if preferredType.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !first.servers.isEmpty {
+            let bestType = Self.pickPreferredServerType(first.servers, requested: "")
+            if !bestType.isEmpty && bestType.caseInsensitiveCompare(first.selectedType) != .orderedSame {
+                if let better = try? await fetchEmbedFromGatewayOnce(siteId: siteId, epUrl: epUrl, preferredType: bestType),
+                   !better.embedUrl.isEmpty {
+                    return better
+                }
+            }
+        }
+        return first
+    }
+
+    private func fetchEmbedFromGatewayOnce(siteId: String, epUrl: String, preferredType: String) async throws -> Hh3dEmbedResolution {
         var cleanType = preferredType.trimmingCharacters(in: .whitespacesAndNewlines)
         let cNs = cleanType as NSString
         if let cm = Self.compositeSvTypeRe.firstMatch(in: cleanType, range: NSRange(location: 0, length: cNs.length)), cm.numberOfRanges >= 3 {
@@ -1067,11 +1127,11 @@ public final class Hh3dResolver: @unchecked Sendable {
             throw URLError(.cannotParseResponse)
         }
         let sArr = (obj["servers"] as? [[String: Any]]) ?? []
-        let servers = sArr.compactMap { s -> Hh3dServerOption? in
+        let servers = Self.sortServersByReliability(sArr.compactMap { s -> Hh3dServerOption? in
             guard let t = s["type"] as? String, !t.isEmpty else { return nil }
             return Hh3dServerOption(type: t, label: (s["label"] as? String) ?? t)
-        }
-        let emb = (obj["embedUrl"] as? String) ?? ""
+        })
+        let emb = normalizeEmbed((obj["embedUrl"] as? String) ?? "")
         let directHls = emb.lowercased().contains(".m3u8") ? emb : ((obj["m3u8"] as? String) ?? "")
         return Hh3dEmbedResolution(
             epUrl: (obj["epUrl"] as? String) ?? epUrl,
@@ -1448,7 +1508,14 @@ public final class Hh3dResolver: @unchecked Sendable {
     private func normalizeEmbed(_ raw: String) -> String {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if s.hasPrefix("//") { s = "https:" + s }
-        return (s.hasPrefix("https://") || s.hasPrefix("http://")) ? s : ""
+        guard s.hasPrefix("https://") || s.hasPrefix("http://") else { return "" }
+        let pathOnly = (s.components(separatedBy: CharacterSet(charactersIn: "?#")).first ?? s).lowercased()
+        if pathOnly.contains("/not-found") || pathOnly.hasSuffix(".jpg") || pathOnly.hasSuffix(".jpeg")
+            || pathOnly.hasSuffix(".png") || pathOnly.hasSuffix(".webp") || pathOnly.hasSuffix(".gif")
+            || pathOnly.hasSuffix(".svg") || pathOnly.hasSuffix(".ico") {
+            return ""
+        }
+        return s
     }
 
     private func resolveRelative(origin: String, href: String) -> String {
