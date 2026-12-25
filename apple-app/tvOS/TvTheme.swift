@@ -19,28 +19,23 @@ enum TvTheme {
     static let textSecondary = Color.white.opacity(0.74)
 
     static var backgroundGradient: some View {
-        ZStack {
-            bgDark.ignoresSafeArea()
-            RadialGradient(
-                gradient: Gradient(colors: [bgGlow.opacity(0.7), bgDark]),
-                center: .top,
-                startRadius: 40,
-                endRadius: 960
-            )
-            .ignoresSafeArea()
-        }
+        BrandedBackgroundView(isTv: true)
     }
 }
 
 struct TvGlassModifier: ViewModifier {
     var active: Bool = false
     var cornerRadius: CGFloat = 18
+    @ObservedObject private var branding = BrandingManager.shared
 
     func body(content: Content) -> some View {
+        let fill = branding.hasCustomBackground
+            ? (active ? Color(red: 21/255, green: 56/255, blue: 84/255).opacity(0.84) : Color(red: 14/255, green: 25/255, blue: 36/255).opacity(0.76))
+            : (active ? TvTheme.cardFillActive : TvTheme.cardFill)
         content
             .background(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(active ? TvTheme.cardFillActive : TvTheme.cardFill)
+                    .fill(fill)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
@@ -78,13 +73,17 @@ struct TvFocusCardStyle: ButtonStyle {
         let focusScale: CGFloat
         let focusBorderColor: Color
         @Environment(\.isFocused) private var isFocused
+        @ObservedObject private var branding = BrandingManager.shared
 
         var body: some View {
             let highlighted = isFocused || active
+            let fill = branding.hasCustomBackground
+                ? (highlighted ? Color(red: 21/255, green: 56/255, blue: 84/255).opacity(0.86) : Color(red: 14/255, green: 25/255, blue: 36/255).opacity(0.76))
+                : (highlighted ? TvTheme.cardFillActive : TvTheme.cardFill)
             configuration.label
                 .background(
                     RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .fill(highlighted ? TvTheme.cardFillActive : TvTheme.cardFill)
+                        .fill(fill)
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)

@@ -17,28 +17,23 @@ enum LxbTheme {
     static let textSecondary = Color.white.opacity(0.72)
 
     static var backgroundGradient: some View {
-        ZStack {
-            bgDark.ignoresSafeArea()
-            RadialGradient(
-                gradient: Gradient(colors: [bgGlow.opacity(0.65), bgDark]),
-                center: .top,
-                startRadius: 20,
-                endRadius: 520
-            )
-            .ignoresSafeArea()
-        }
+        BrandedBackgroundView(isTv: false)
     }
 }
 
 struct GlassCardModifier: ViewModifier {
     var active: Bool = false
     var cornerRadius: CGFloat = 14
+    @ObservedObject private var branding = BrandingManager.shared
 
     func body(content: Content) -> some View {
+        let baseFill = branding.hasCustomBackground
+            ? (active ? Color(red: 21/255, green: 56/255, blue: 84/255).opacity(0.84) : Color(red: 14/255, green: 25/255, blue: 36/255).opacity(0.76))
+            : (active ? LxbTheme.cardFillActive : LxbTheme.cardFill)
         content
             .background(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(active ? LxbTheme.cardFillActive : LxbTheme.cardFill)
+                    .fill(baseFill)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)

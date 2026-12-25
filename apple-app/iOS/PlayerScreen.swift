@@ -50,8 +50,7 @@ enum VideoScaleMode: Int, CaseIterable {
 
 enum PlayerPickerKind: Equatable {
     case quality
-    case subtitles
-    case audio
+    case audioSub
     case speed
 }
 
@@ -146,6 +145,8 @@ struct PlayerScreen: View {
     @State private var showEpisodePicker: Bool = false
     @State private var showCinema1To6Fallback: Bool = false
     @State private var activePicker: PlayerPickerKind? = nil
+    @State private var audioSubTab: AudioSubModalTab = .tracks
+    @ObservedObject private var subStyleStore = SubtitleStyleStore.shared
 
     // Android-mobile style auto-hiding HUD & gesture states
     @State private var controlsVisible: Bool = true
@@ -280,6 +281,23 @@ struct PlayerScreen: View {
                 .ignoresSafeArea()
 
                 gestureCatcherLayer
+            }
+
+            // 1b. Full-Viewport Letterbox-Safe Custom Subtitle Overlay (decoupled from AVPlayerLayer.videoRect!)
+            if !controller.isAirPlayCasting && controller.youtubeVideoId == nil && controller.embed3dUrl == nil {
+                ViewportSubtitleOverlayView(
+                    lines: controller.activeSubtitleLines,
+                    showSamplePreview: (activePicker == .audioSub && audioSubTab == .customize),
+                    isTv: false,
+                    hudRaisedPadding: (controlsVisible && !isLocked && activePicker == nil) ? 84 : 0
+                )
+            } else if activePicker == .audioSub && audioSubTab == .customize {
+                ViewportSubtitleOverlayView(
+                    lines: [],
+                    showSamplePreview: true,
+                    isTv: false,
+                    hudRaisedPadding: 0
+                )
             }
 
             // 2. Double-tap ±10s seek visual ripple feedback
@@ -519,10 +537,45 @@ struct PlayerScreen: View {
                 .transition(.opacity)
             }
 
-            // 7. In-Player Glass Picker Modal (Resolution, Subtitles, Audio/Server, Speed)
+            // 7. In-Player Glass Picker Modal (Resolution, Unified 2-Tab Audio & Sub, Speed)
             if let picker = activePicker {
-                pickerOverlay(for: picker)
+                if picker == .audioSub {
+                    AudioSubModalView(
+                        isTv: false,
+                        isEmbed3dServerPicker: controller.embed3dUrl != nil,
+                        audioTracks: controller.unifiedAudioTrackItems,
+                        selectedAudioId: controller.selectedAudioTrackId,
+                        subtitleTracks: controller.unifiedSubtitleTrackItems,
+                        selectedSubtitleId: controller.selectedSubtitleTrackId,
+                        initialTab: audioSubTab,
+                        onSelectAudio: { trackId in
+                            if let track = controller.availableAudioTracks.first(where: { $0.id == trackId }) {
+                                controller.selectAudioTrack(track)
+                                showToast(controller.embed3dUrl != nil ? "Đang chuyển: \(track.label)" : "Âm thanh: \(track.label)")
+                            }
+                        },
+                        onSelectSubtitle: { subId in
+                            if controller.youtubeVideoId != nil {
+                                let enable = (subId != "off")
+                                controller.setYoutubeCaptions(enabled: enable)
+                                showToast(enable ? "Phụ đề YouTube: Bật" : "Phụ đề YouTube: Tắt")
+                            } else {
+                                let label = controller.selectSubtitleById(subId)
+                                showToast("Phụ đề: \(label)")
+                            }
+                        },
+                        onTabChanged: { tab in
+                            audioSubTab = tab
+                        },
+                        onClose: {
+                            closePicker()
+                        }
+                    )
                     .transition(.opacity)
+                } else {
+                    pickerOverlay(for: picker)
+                        .transition(.opacity)
+                }
             }
 
             // 8. Brief action toast
@@ -591,6 +644,15 @@ struct PlayerScreen: View {
         }
         .onChange(of: showEpisodePicker) { open in
             if open { hideWorkItem?.cancel() } else { scheduleAutoHide() }
+        }
+        .onChange(of: controller.airPlayStatusToast) { msg in
+            if let msg, !msg.isEmpty {
+                showToast(msg)
+                controller.airPlayStatusToast = nil
+            }
+        }
+        .onChange(of: subStyleStore.style.delayMs) { _ in
+            controller.refreshActiveSubtitleLinesNow()
         }
         .onChange(of: activePicker) { picker in
             if picker != nil { hideWorkItem?.cancel() } else { scheduleAutoHide() }
@@ -1036,49 +1098,22 @@ struct PlayerScreen: View {
                             .lxbGlassCard(active: controller.selectedQuality.id != "auto", cornerRadius: 10)
                         }
 
-                        // 2. Subtitles (Phụ đề / Phụ đề VN)
-                        if showSubtitlesButton {
-                            Button {
-                                if controller.youtubeVideoId != nil {
-                                    let next = !controller.youtubeCaptionsEnabled
-                                    controller.setYoutubeCaptions(enabled: next)
-                                    showToast(next ? "Phụ đề YouTube: Bật" : "Phụ đề YouTube: Tắt")
-                                    showControlsAndResetTimer()
-                                } else {
-                                    openPicker(.subtitles)
-                                }
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "captions.bubble")
-                                        .font(.system(size: 12, weight: .bold))
-                                    Text(subtitleButtonLabel)
-                                        .font(.caption.weight(.bold))
-                                        .lineLimit(1)
-                                }
-                                .foregroundColor(isSubtitlesActive ? LxbTheme.accentCyan : .white)
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 7)
-                                .lxbGlassCard(active: isSubtitlesActive, cornerRadius: 10)
+                        // 2. Unified Android-Parity "Âm thanh & Sub" Button (merges Phụ đề + Âm thanh into ONE compact control)
+                        Button {
+                            audioSubTab = .tracks
+                            openPicker(.audioSub)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: controller.embed3dUrl != nil ? "server.rack" : "captions.bubble.fill")
+                                    .font(.system(size: 12, weight: .bold))
+                                Text("Âm thanh & Sub")
+                                    .font(.caption.weight(.bold))
+                                    .lineLimit(1)
                             }
-                        }
-
-                        // 3. Audio Track / Embed3D Server
-                        if controller.youtubeVideoId == nil && !controller.availableAudioTracks.isEmpty {
-                            Button {
-                                openPicker(.audio)
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: controller.embed3dUrl != nil ? "server.rack" : "speaker.wave.2.fill")
-                                        .font(.system(size: 12, weight: .bold))
-                                    Text(controller.embed3dUrl != nil ? "Server" : "Âm thanh")
-                                        .font(.caption.weight(.bold))
-                                        .lineLimit(1)
-                                }
-                                .foregroundColor(.white)
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 7)
-                                .lxbGlassCard(cornerRadius: 10)
-                            }
+                            .foregroundColor(isAudioSubHighlighted ? LxbTheme.accentCyan : .white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .lxbGlassCard(active: isAudioSubHighlighted, cornerRadius: 10)
                         }
 
                         // 4. Playback Speed (1×)
@@ -1146,21 +1181,9 @@ struct PlayerScreen: View {
         )
     }
 
-    private var showSubtitlesButton: Bool {
-        if controller.youtubeVideoId != nil { return true }
-        return controller.availableSubtitleTracks.count > 1
-    }
-
-    private var isSubtitlesActive: Bool {
+    private var isAudioSubHighlighted: Bool {
         if controller.youtubeVideoId != nil { return controller.youtubeCaptionsEnabled }
         return controller.selectedSubtitleTrackId != "off"
-    }
-
-    private var subtitleButtonLabel: String {
-        if controller.youtubeVideoId != nil {
-            return controller.youtubeCaptionsEnabled ? "Phụ đề: Bật" : "Phụ đề"
-        }
-        return controller.selectedSubtitleTrackId == "off" ? "Phụ đề" : "Phụ đề VN"
     }
 
     // MARK: - In-Player Glass Picker Modal
@@ -1230,23 +1253,8 @@ struct PlayerScreen: View {
                                     .padding(.horizontal, 8)
                             }
 
-                        case .subtitles:
-                            ForEach(controller.availableSubtitleTracks) { sub in
-                                pickerRow(title: sub.label, selected: sub.id == controller.selectedSubtitleTrackId) {
-                                    controller.selectSubtitleTrack(sub)
-                                    closePicker()
-                                    showToast("Phụ đề: \(sub.label)")
-                                }
-                            }
-
-                        case .audio:
-                            ForEach(controller.availableAudioTracks) { track in
-                                pickerRow(title: track.label, selected: track.id == controller.selectedAudioTrackId) {
-                                    controller.selectAudioTrack(track)
-                                    closePicker()
-                                    showToast(controller.embed3dUrl != nil ? "Đang chuyển: \(track.label)" : "Âm thanh: \(track.label)")
-                                }
-                            }
+                        case .audioSub:
+                            EmptyView()
 
                         case .speed:
                             ForEach(speedOptions, id: \.rate) { item in
@@ -1271,8 +1279,7 @@ struct PlayerScreen: View {
     private func pickerTitle(for kind: PlayerPickerKind) -> String {
         switch kind {
         case .quality: return "Chọn độ phân giải"
-        case .subtitles: return "Chọn phụ đề"
-        case .audio: return controller.embed3dUrl != nil ? "Chọn máy chủ / bản âm thanh" : "Chọn nguồn âm thanh"
+        case .audioSub: return "Âm thanh & Sub"
         case .speed: return "Tốc độ phát"
         }
     }
@@ -1744,6 +1751,23 @@ final class NativePlayerController: ObservableObject {
     @Published var selectedAudioTrackId: String = ""
     @Published var availableSubtitleTracks: [MediaTrackOption] = []
     @Published var selectedSubtitleTrackId: String = "off"
+    @Published var activeSubtitleLines: [String] = []
+    @Published var isAirPlayCasting: Bool = false
+    @Published var airPlayStatusToast: String? = nil
+
+    var unifiedAudioTrackItems: [AudioSubTrackItem] {
+        availableAudioTracks.map { AudioSubTrackItem(id: $0.id, label: $0.label) }
+    }
+
+    var unifiedSubtitleTrackItems: [AudioSubTrackItem] {
+        if youtubeVideoId != nil {
+            return [
+                AudioSubTrackItem(id: "off", label: "Tắt phụ đề"),
+                AudioSubTrackItem(id: "yt_on", label: "Bật phụ đề YouTube")
+            ]
+        }
+        return availableSubtitleTracks.map { AudioSubTrackItem(id: $0.id, label: $0.label) }
+    }
 
     var onEnded: (() -> Void)? = nil
 
@@ -1764,11 +1788,31 @@ final class NativePlayerController: ObservableObject {
 
     private var statusObs: NSKeyValueObservation?
     private var timeControlObs: NSKeyValueObservation?
+    private var externalPlaybackObs: NSKeyValueObservation?
     private var endObserver: NSObjectProtocol?
     private var qualitiesObserver: NSObjectProtocol?
+    private var subtitlesObserver: NSObjectProtocol?
+    private var routeChangeObserver: NSObjectProtocol?
     private var periodicObserver: Any?
     private var audioSelectionGroup: AVMediaSelectionGroup? = nil
     private var legibleSelectionGroup: AVMediaSelectionGroup? = nil
+    private var legibleOutput: AVPlayerItemLegibleOutput? = nil
+    private var legibleDelegate: SuppressingLegibleOutputDelegate? = nil
+
+    // Custom viewport-anchored external subtitle state (Cinema 3 & Cinema 7 letterbox fix + ±0.5s delay)
+    private var externalSubTracks: [ExternalSubtitleTrack] = []
+    private var activeExternalCues: [SubtitleCue] = []
+    private var legibleFallbackLines: [String] = []
+    private var subtitleLoadTask: Task<Void, Never>? = nil
+    private var userSubtitleChoiceMade: Bool = false
+    private var hasAppliedInitialSubtitleSelection: Bool = false
+    private var lastWatchdogTickAt: TimeInterval = 0
+
+    // AirPlay Video + Audio Casting State
+    private var isUsingAirPlayUrl: Bool = false
+    private var airPlaySwitchTask: Task<Void, Never>? = nil
+    private var lastAirPlayDeviceName: String = ""
+    private var airPlaySwitchNonce: Int = 0
 
     private var currentSessionId: String = ""
     private var currentRawUrl: String = ""
@@ -1831,12 +1875,48 @@ final class NativePlayerController: ObservableObject {
                 self.availableQualities = list
             }
         }
+
+        subtitlesObserver = NotificationCenter.default.addObserver(
+            forName: LocalProxyServer.subtitlesDetectedNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let sid = note.userInfo?["sid"] as? String,
+                  let tracks = note.userInfo?["subtitles"] as? [ExternalSubtitleTrack] else { return }
+            Task { @MainActor in
+                guard let self, sid == self.currentSessionId, !tracks.isEmpty else { return }
+                self.applyDetectedExternalSubtitles(tracks)
+            }
+        }
+
+        externalPlaybackObs = player.observe(\.isExternalPlaybackActive, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor in
+                self?.evaluateAirPlayRouteState()
+            }
+        }
+
+        routeChangeObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.evaluateAirPlayRouteState()
+            }
+        }
     }
 
     deinit {
         if let qObs = qualitiesObserver {
             NotificationCenter.default.removeObserver(qObs)
         }
+        if let sObs = subtitlesObserver {
+            NotificationCenter.default.removeObserver(sObs)
+        }
+        if let rObs = routeChangeObserver {
+            NotificationCenter.default.removeObserver(rObs)
+        }
+        externalPlaybackObs?.invalidate()
     }
 
     func resetEmbed3dServerSelection() {
@@ -1893,8 +1973,20 @@ final class NativePlayerController: ObservableObject {
         selectedAudioTrackId = ""
         availableSubtitleTracks = []
         selectedSubtitleTrackId = "off"
+        activeSubtitleLines = []
+        externalSubTracks = []
+        activeExternalCues = []
+        legibleFallbackLines = []
+        subtitleLoadTask?.cancel()
+        subtitleLoadTask = nil
+        userSubtitleChoiceMade = false
+        hasAppliedInitialSubtitleSelection = false
         audioSelectionGroup = nil
         legibleSelectionGroup = nil
+        isUsingAirPlayUrl = false
+        airPlaySwitchTask?.cancel()
+        airPlaySwitchTask = nil
+        ensureLongFormVideoAudioSession()
         currentTime = 0
         duration = 0
         isPlaying = false
@@ -1956,6 +2048,38 @@ final class NativePlayerController: ObservableObject {
 
         prepareTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            // If AirPlay route is already active when starting a new episode/movie, start directly on AirPlay-reachable URL!
+            if self.currentAirPlayOutputName() != nil {
+                let apRoute = await LocalProxyServer.shared.prepareAirPlayPlayableURL(
+                    rawUrl: rawUrl,
+                    resolvedUrl: rawUrl,
+                    referer: referer,
+                    userAgent: userAgent,
+                    origin: origin,
+                    manifestType: manifestType,
+                    clearKeyHex: clearKeyHex,
+                    isDash: manifestType.lowercased() == "mpd" || manifestType.lowercased() == "dash" || !clearKeyHex.isEmpty,
+                    sessionId: sid,
+                    qualityIndex: nil
+                )
+                guard !Task.isCancelled, self.currentSessionId == sid else { return }
+                switch apRoute {
+                case .directHttps(let u):
+                    self.currentResolvedUrl = rawUrl
+                    self.isUsingAirPlayUrl = true
+                    self.isAirPlayCasting = true
+                    self.startAVPlayer(url: u, forAirPlay: true)
+                    return
+                case .lanBridge(let u):
+                    self.currentResolvedUrl = rawUrl
+                    self.isUsingAirPlayUrl = true
+                    self.isAirPlayCasting = true
+                    self.startAVPlayer(url: u, forAirPlay: true)
+                    return
+                case .needsWifi:
+                    self.airPlayStatusToast = "Kết nối cùng Wi-Fi với TV để phát AirPlay nguồn này."
+                }
+            }
             guard let prepared = await LocalProxyServer.shared.preparePlayableURL(
                 rawUrl: rawUrl,
                 referer: referer,
@@ -1975,7 +2099,8 @@ final class NativePlayerController: ObservableObject {
             self.currentResolvedUrl = prepared.resolvedTargetUrl
             self.currentIsDash = prepared.isDash
             self.currentIsHlsHint = prepared.isPlaylistHint
-            self.startAVPlayer(url: prepared.url)
+            self.isUsingAirPlayUrl = false
+            self.startAVPlayer(url: prepared.url, forAirPlay: false)
         }
     }
 
@@ -2112,9 +2237,298 @@ final class NativePlayerController: ObservableObject {
     }
 
     func selectSubtitleTrack(_ track: MediaTrackOption) {
+        _ = selectSubtitleById(track.id)
+    }
+
+    @discardableResult
+    func selectSubtitleById(_ subId: String) -> String {
+        userSubtitleChoiceMade = true
+        selectedSubtitleTrackId = subId
+        subtitleLoadTask?.cancel()
+        subtitleLoadTask = nil
+        activeExternalCues = []
+        legibleFallbackLines = []
+        activeSubtitleLines = []
+
+        if subId == "off" {
+            UserDefaults.standard.set("off", forKey: "lxb_ios_sub_pref")
+            if let item = player.currentItem, let group = legibleSelectionGroup {
+                item.select(nil, in: group)
+            }
+            return "Đã tắt"
+        }
+
+        // Case 1: External parsed HLS WebVTT/SRT track (Cinema 3, Cinema 7, all HLS subtitles)
+        if let ext = externalSubTracks.first(where: { $0.id == subId }) {
+            let pref = ext.isEnglish ? "en" : "vi"
+            UserDefaults.standard.set(pref, forKey: "lxb_ios_sub_pref")
+
+            if isAirPlayCasting {
+                // During AirPlay casting: hand off matching native HLS subtitle option to the AirPlay receiver TV!
+                syncNativeAirPlaySubtitleSelection(matchingLabel: ext.label, isVietnamese: ext.isVietnamese, isEnglish: ext.isEnglish)
+            } else {
+                // On-device playback: ALWAYS suppress native AVPlayer painting inside videoRect and render in full-viewport overlay!
+                if let item = player.currentItem, let group = legibleSelectionGroup {
+                    item.select(nil, in: group)
+                }
+                loadExternalCuesAsync(for: ext)
+            }
+            return ext.label
+        }
+
+        // Case 2: Embedded/in-band AVMediaSelectionOption (CEA-608 / tx3g) — still routed through suppressing legibleOutput on-device!
+        if let match = availableSubtitleTracks.first(where: { $0.id == subId }) {
+            let low = match.label.lowercased()
+            let pref = (low.contains("english") || low.contains("tiếng anh")) ? "en" : "vi"
+            UserDefaults.standard.set(pref, forKey: "lxb_ios_sub_pref")
+            if let item = player.currentItem, let group = legibleSelectionGroup {
+                item.select(match.option, in: group)
+            }
+            return match.label
+        }
+        return "Phụ đề"
+    }
+
+    func refreshActiveSubtitleLinesNow() {
+        guard selectedSubtitleTrackId != "off", !isAirPlayCasting else {
+            activeSubtitleLines = []
+            return
+        }
+        if !activeExternalCues.isEmpty {
+            let pos = player.currentTime().seconds
+            let t = (pos.isFinite && pos >= 0) ? pos : currentTime
+            let lines = SubtitleCueLoader.activeLines(in: activeExternalCues, at: t, delayMs: SubtitleStyleStore.shared.style.delayMs)
+            if lines != activeSubtitleLines {
+                activeSubtitleLines = lines
+            }
+        } else if !legibleFallbackLines.isEmpty {
+            if legibleFallbackLines != activeSubtitleLines {
+                activeSubtitleLines = legibleFallbackLines
+            }
+        }
+    }
+
+    private func applyDetectedExternalSubtitles(_ tracks: [ExternalSubtitleTrack]) {
+        self.externalSubTracks = tracks
+        var list: [MediaTrackOption] = [
+            MediaTrackOption(id: "off", label: "Tắt phụ đề", option: nil)
+        ]
+        for t in tracks {
+            list.append(MediaTrackOption(id: t.id, label: t.label, option: nil))
+        }
+        self.availableSubtitleTracks = list
+
+        if !hasAppliedInitialSubtitleSelection && !userSubtitleChoiceMade {
+            hasAppliedInitialSubtitleSelection = true
+            let savedPref = UserDefaults.standard.string(forKey: "lxb_ios_sub_pref") ?? "auto"
+            if currentPreferNoAutoSub || savedPref == "off" {
+                selectedSubtitleTrackId = "off"
+                activeExternalCues = []
+                activeSubtitleLines = []
+                if let item = player.currentItem, let group = legibleSelectionGroup {
+                    item.select(nil, in: group)
+                }
+            } else if savedPref == "en", let en = tracks.first(where: { $0.isEnglish }) {
+                selectedSubtitleTrackId = en.id
+                if isAirPlayCasting {
+                    syncNativeAirPlaySubtitleSelection(matchingLabel: en.label, isVietnamese: false, isEnglish: true)
+                } else {
+                    if let item = player.currentItem, let group = legibleSelectionGroup { item.select(nil, in: group) }
+                    loadExternalCuesAsync(for: en)
+                }
+            } else if let vi = tracks.first(where: { $0.isVietnamese }) ?? tracks.first(where: { $0.isDefault }) {
+                selectedSubtitleTrackId = vi.id
+                if isAirPlayCasting {
+                    syncNativeAirPlaySubtitleSelection(matchingLabel: vi.label, isVietnamese: vi.isVietnamese, isEnglish: vi.isEnglish)
+                } else {
+                    if let item = player.currentItem, let group = legibleSelectionGroup { item.select(nil, in: group) }
+                    loadExternalCuesAsync(for: vi)
+                }
+            }
+        } else if selectedSubtitleTrackId != "off",
+                  let cur = tracks.first(where: { $0.id == selectedSubtitleTrackId }),
+                  activeExternalCues.isEmpty && !isAirPlayCasting {
+            loadExternalCuesAsync(for: cur)
+        }
+    }
+
+    private func loadExternalCuesAsync(for track: ExternalSubtitleTrack) {
+        let sid = currentSessionId
+        let wantedId = track.id
+        subtitleLoadTask?.cancel()
+        subtitleLoadTask = Task { [weak self] in
+            let cues = await SubtitleCueLoader.shared.loadCues(for: track)
+            await MainActor.run {
+                guard let self, self.currentSessionId == sid, self.selectedSubtitleTrackId == wantedId else { return }
+                self.activeExternalCues = cues
+                self.refreshActiveSubtitleLinesNow()
+            }
+        }
+    }
+
+    private func syncNativeAirPlaySubtitleSelection(matchingLabel: String, isVietnamese: Bool, isEnglish: Bool) {
         guard let item = player.currentItem, let group = legibleSelectionGroup else { return }
-        item.select(track.option, in: group)
-        selectedSubtitleTrackId = track.id
+        if selectedSubtitleTrackId == "off" {
+            item.select(nil, in: group)
+            return
+        }
+        let targetLow = matchingLabel.lowercased()
+        let match = group.options.first { opt in
+            let lang = (opt.extendedLanguageTag ?? "").lowercased()
+            let name = opt.displayName.lowercased()
+            if isVietnamese && (lang.hasPrefix("vi") || name.contains("việt") || name.contains("vietnamese") || name.contains("phụ đề vn")) {
+                return true
+            }
+            if isEnglish && (lang.hasPrefix("en") || name.contains("english")) {
+                return true
+            }
+            return !targetLow.isEmpty && name.contains(targetLow)
+        }
+        item.select(match, in: group)
+    }
+
+    // MARK: - AirPlay Video + Audio Casting Engine
+
+    private func ensureLongFormVideoAudioSession() {
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playback, mode: .moviePlayback, policy: .longFormVideo, options: [])
+            try session.setActive(true)
+        } catch {
+            do {
+                let session = AVAudioSession.sharedInstance()
+                try session.setCategory(.playback, mode: .moviePlayback, options: [])
+                try session.setActive(true)
+            } catch {}
+        }
+    }
+
+    private func currentAirPlayOutputName() -> String? {
+        let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
+        if let ap = outputs.first(where: { $0.portType == .airPlay }) {
+            return ap.portName.isEmpty ? "AirPlay TV" : ap.portName
+        }
+        return nil
+    }
+
+    private func evaluateAirPlayRouteState() {
+        guard youtubeVideoId == nil && embed3dUrl == nil, !currentRawUrl.isEmpty else { return }
+        let routeName = currentAirPlayOutputName()
+        let wantAirPlay = (routeName != nil) || player.isExternalPlaybackActive
+
+        if wantAirPlay {
+            isAirPlayCasting = true
+            activeSubtitleLines = []
+            if let rn = routeName { lastAirPlayDeviceName = rn }
+            if !isUsingAirPlayUrl {
+                switchPlaybackForAirPlay(enableAirPlay: true, deviceLabel: routeName ?? "AirPlay TV")
+            } else if let ext = externalSubTracks.first(where: { $0.id == selectedSubtitleTrackId }) {
+                syncNativeAirPlaySubtitleSelection(matchingLabel: ext.label, isVietnamese: ext.isVietnamese, isEnglish: ext.isEnglish)
+            }
+        } else {
+            isAirPlayCasting = false
+            if isUsingAirPlayUrl {
+                LocalProxyServer.shared.stopAirPlayLan()
+                switchPlaybackForAirPlay(enableAirPlay: false, deviceLabel: "iPhone")
+            } else {
+                refreshActiveSubtitleLinesNow()
+            }
+        }
+    }
+
+    private func switchPlaybackForAirPlay(enableAirPlay: Bool, deviceLabel: String) {
+        let sid = currentSessionId
+        let streamUrl = currentResolvedUrl.isEmpty ? currentRawUrl : currentResolvedUrl
+        guard !streamUrl.isEmpty else { return }
+
+        let curPos: Double = {
+            let p = player.currentTime().seconds
+            if p.isFinite && p > 0.5 { return p }
+            return currentTime > 0.5 ? currentTime : 0
+        }()
+        if !currentIsLive && curPos > 0.5 {
+            pendingQualitySeekSeconds = curPos
+        }
+
+        airPlaySwitchNonce += 1
+        let nonce = airPlaySwitchNonce
+        let qi: Int? = selectedQuality.variantIndex >= 0 ? selectedQuality.variantIndex : nil
+        let qh: Int? = selectedQuality.minDimension > 0 ? selectedQuality.minDimension : nil
+
+        airPlaySwitchTask?.cancel()
+        airPlaySwitchTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            if enableAirPlay {
+                let route = await LocalProxyServer.shared.prepareAirPlayPlayableURL(
+                    rawUrl: self.currentRawUrl,
+                    resolvedUrl: streamUrl,
+                    referer: self.currentReferer,
+                    userAgent: self.currentUserAgent,
+                    origin: self.currentOrigin,
+                    manifestType: self.currentManifestType,
+                    clearKeyHex: self.currentClearKeyHex,
+                    isDash: self.currentIsDash,
+                    sessionId: sid,
+                    qualityIndex: qi,
+                    targetHeight: qh,
+                    nonce: nonce
+                )
+                guard !Task.isCancelled, self.currentSessionId == sid else { return }
+                switch route {
+                case .directHttps(let u):
+                    self.isUsingAirPlayUrl = true
+                    self.isBuffering = true
+                    self.cleanupPlayerObserversOnly()
+                    self.startAVPlayer(url: u, forAirPlay: true)
+                    self.airPlayStatusToast = "Đang phát qua AirPlay (\(deviceLabel))"
+                case .lanBridge(let u):
+                    self.isUsingAirPlayUrl = true
+                    self.isBuffering = true
+                    self.cleanupPlayerObserversOnly()
+                    self.startAVPlayer(url: u, forAirPlay: true)
+                    self.airPlayStatusToast = "Đang phát qua AirPlay (\(deviceLabel))"
+                case .needsWifi:
+                    self.airPlayStatusToast = "Kết nối cùng Wi-Fi với TV để phát AirPlay nguồn này."
+                }
+            } else {
+                guard !Task.isCancelled, self.currentSessionId == sid else { return }
+                let routePath = self.currentIsDash ? "/proxy/dash-master.m3u8" : "/proxy/master.m3u8"
+                let localUrl: URL?
+                if self.currentIsHlsHint || self.currentIsDash {
+                    localUrl = LocalProxyServer.shared.buildProxyURL(
+                        route: routePath,
+                        targetUrl: streamUrl,
+                        referer: self.currentReferer,
+                        userAgent: self.currentUserAgent,
+                        origin: self.currentOrigin,
+                        clearKeyHex: self.currentClearKeyHex,
+                        isPlaylistHint: true,
+                        sessionId: sid,
+                        qualityIndex: qi,
+                        targetHeight: qh,
+                        nonce: nonce
+                    )
+                } else {
+                    localUrl = await LocalProxyServer.shared.preparePlayableURL(
+                        rawUrl: self.currentRawUrl,
+                        referer: self.currentReferer,
+                        userAgent: self.currentUserAgent,
+                        origin: self.currentOrigin,
+                        manifestType: self.currentManifestType,
+                        clearKeyHex: self.currentClearKeyHex,
+                        sessionId: sid,
+                        qualityIndex: qi,
+                        targetHeight: qh
+                    )?.url
+                }
+                guard !Task.isCancelled, self.currentSessionId == sid, let localUrl else { return }
+                self.isUsingAirPlayUrl = false
+                self.isBuffering = true
+                self.cleanupPlayerObserversOnly()
+                self.startAVPlayer(url: localUrl, forAirPlay: false)
+                self.airPlayStatusToast = "Đã chuyển phát lại về thiết bị"
+            }
+        }
     }
 
     @discardableResult
@@ -2166,6 +2580,28 @@ final class NativePlayerController: ObservableObject {
         let qh: Int? = option.minDimension > 0 ? option.minDimension : nil
         let route = currentIsDash ? "/proxy/dash-master.m3u8" : "/proxy/master.m3u8"
 
+        if isUsingAirPlayUrl, let lan = LocalProxyServer.shared.ensureAirPlayLanRunning() {
+            let lanOrigin = "http://\(lan.host):\(lan.port)"
+            guard let lanUrl = LocalProxyServer.shared.buildProxyURL(
+                route: route,
+                targetUrl: streamUrl,
+                referer: currentReferer,
+                userAgent: currentUserAgent,
+                origin: currentOrigin,
+                clearKeyHex: currentClearKeyHex,
+                isPlaylistHint: true,
+                sessionId: currentSessionId,
+                qualityIndex: qi,
+                targetHeight: qh,
+                nonce: qualitySwitchNonce,
+                proxyOrigin: lanOrigin
+            ) else { return nil }
+            isBuffering = true
+            cleanupPlayerObserversOnly()
+            startAVPlayer(url: lanUrl, forAirPlay: true)
+            return "Đang chuyển sang \(option.label)..."
+        }
+
         guard let proxyUrl = LocalProxyServer.shared.buildProxyURL(
             route: route,
             targetUrl: streamUrl,
@@ -2182,7 +2618,7 @@ final class NativePlayerController: ObservableObject {
 
         isBuffering = true
         cleanupPlayerObserversOnly()
-        startAVPlayer(url: proxyUrl)
+        startAVPlayer(url: proxyUrl, forAirPlay: false)
         return "Đang chuyển sang \(option.label)..."
     }
 
@@ -2248,23 +2684,28 @@ final class NativePlayerController: ObservableObject {
                     guard let self, !Task.isCancelled, self.currentSessionId == sid, !self.embed3dHasFrame else { return }
                     let curDub = serverList.first(where: { $0.type.caseInsensitiveCompare(currentSel) == .orderedSame })
                         .map { Hh3dResolver.isVietnameseVoiceoverOrDubbed($0.label) || Hh3dResolver.isVietnameseVoiceoverOrDubbed($0.type) } ?? true
-                    var bestSame: Hh3dServerOption?
-                    var bestSameRank = Int.max
-                    var bestAny: Hh3dServerOption?
-                    var bestAnyRank = Int.max
+                    var bestSameHealthy: Hh3dServerOption?
+                    var bestSameHealthyRank = Int.max
+                    var bestAnyHealthy: Hh3dServerOption?
+                    var bestAnyHealthyRank = Int.max
+                    var bestDeadFallback: Hh3dServerOption?
                     for sv in serverList where !sv.type.isEmpty && !self.embed3dTriedServers.contains(sv.type.lowercased()) {
                         let rank = Hh3dResolver.serverHealthRank(type: sv.type, label: sv.label)
                         let isDub = Hh3dResolver.isVietnameseVoiceoverOrDubbed(sv.label) || Hh3dResolver.isVietnameseVoiceoverOrDubbed(sv.type)
-                        if isDub == curDub && rank < bestSameRank {
-                            bestSameRank = rank
-                            bestSame = sv
-                        }
-                        if rank < bestAnyRank {
-                            bestAnyRank = rank
-                            bestAny = sv
+                        if rank < 2 {
+                            if isDub == curDub && rank < bestSameHealthyRank {
+                                bestSameHealthyRank = rank
+                                bestSameHealthy = sv
+                            }
+                            if rank < bestAnyHealthyRank {
+                                bestAnyHealthyRank = rank
+                                bestAnyHealthy = sv
+                            }
+                        } else if bestDeadFallback == nil {
+                            bestDeadFallback = sv
                         }
                     }
-                    guard let next = bestSame ?? bestAny else { return }
+                    guard let next = bestSameHealthy ?? bestAnyHealthy ?? bestDeadFallback else { return }
                     self.embed3dFailoverCount += 1
                     self.embed3dTriedServers.insert(next.type.lowercased())
                     await self.loadEmbed3d(rawItemUrl: rawItemUrl, serverType: next.type, sid: sid)
@@ -2341,7 +2782,8 @@ final class NativePlayerController: ObservableObject {
         }
     }
 
-    private func startAVPlayer(url: URL) {
+    private func startAVPlayer(url: URL, forAirPlay: Bool = false) {
+        ensureLongFormVideoAudioSession()
         let asset = AVURLAsset(url: url)
         let item = AVPlayerItem(asset: asset)
         // Adaptive low-RAM buffer cap: <= 3 GB -> 12s & disable paused live buffering; >= 4 GB -> 24s
@@ -2350,6 +2792,28 @@ final class NativePlayerController: ObservableObject {
         item.preferredPeakBitRate = 0
         item.preferredMaximumResolution = .zero
         item.externalMetadata = buildExternalMetadata()
+
+        // Suppress native AVPlayer caption painting inside videoRect during on-device playback
+        // so custom full-viewport subtitles can sit cleanly in the lower black letterbox bar (0%)!
+        // During AirPlay casting, allow native HLS captions to paint on the AirPlay TV receiver.
+        if !forAirPlay {
+            let lOut = AVPlayerItemLegibleOutput()
+            lOut.suppressesPlayerRendering = true
+            let lDel = SuppressingLegibleOutputDelegate { [weak self] lines in
+                Task { @MainActor in
+                    guard let self, self.activeExternalCues.isEmpty, self.selectedSubtitleTrackId != "off", !self.isAirPlayCasting else { return }
+                    self.legibleFallbackLines = lines
+                    self.activeSubtitleLines = lines
+                }
+            }
+            lOut.setDelegate(lDel, queue: DispatchQueue.main)
+            item.add(lOut)
+            self.legibleOutput = lOut
+            self.legibleDelegate = lDel
+        } else {
+            self.legibleOutput = nil
+            self.legibleDelegate = nil
+        }
 
         statusObs = item.observe(\.status, options: [.new]) { [weak self] it, _ in
             Task { @MainActor in
@@ -2430,7 +2894,7 @@ final class NativePlayerController: ObservableObject {
         }
 
         periodicObserver = player.addPeriodicTimeObserver(
-            forInterval: CMTime(seconds: 0.5, preferredTimescale: 600),
+            forInterval: CMTime(seconds: 0.1, preferredTimescale: 600),
             queue: .main
         ) { [weak self] time in
             Task { @MainActor in
@@ -2439,6 +2903,18 @@ final class NativePlayerController: ObservableObject {
                 let pos = time.seconds
                 if pos.isFinite && pos >= 0 {
                     self.currentTime = pos
+                    if !self.isAirPlayCasting && self.selectedSubtitleTrackId != "off" && !self.activeExternalCues.isEmpty {
+                        let lines = SubtitleCueLoader.activeLines(
+                            in: self.activeExternalCues,
+                            at: pos,
+                            delayMs: SubtitleStyleStore.shared.style.delayMs
+                        )
+                        if lines != self.activeSubtitleLines {
+                            self.activeSubtitleLines = lines
+                        }
+                    } else if (self.isAirPlayCasting || self.selectedSubtitleTrackId == "off") && !self.activeSubtitleLines.isEmpty {
+                        self.activeSubtitleLines = []
+                    }
                 }
                 if dur.isFinite && dur > 0 {
                     self.duration = dur
@@ -2449,7 +2925,10 @@ final class NativePlayerController: ObservableObject {
                     self.persistResume(pos: pos, dur: dur)
                     self.updateNowPlayingInfo()
                 }
-                self.runFilm4kSilentWatchdog(pos: pos, dur: dur, now: now)
+                if (now - self.lastWatchdogTickAt) >= 0.45 {
+                    self.lastWatchdogTickAt = now
+                    self.runFilm4kSilentWatchdog(pos: pos, dur: dur, now: now)
+                }
             }
         }
 
@@ -2651,51 +3130,72 @@ final class NativePlayerController: ObservableObject {
 
                 self.legibleSelectionGroup = legible
                 if let legible, !legible.options.isEmpty {
-                    var subs: [MediaTrackOption] = [
-                        MediaTrackOption(id: "off", label: "Tắt phụ đề", option: nil)
-                    ]
-                    var vnCandidate: MediaTrackOption? = nil
-                    let currentSelected = item.currentMediaSelection.selectedMediaOption(in: legible)
-                    var currentId = "off"
-
-                    for (idx, opt) in legible.options.enumerated() {
-                        let rawName = opt.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let lang = (opt.extendedLanguageTag ?? "").lowercased()
-                        let low = rawName.lowercased()
-                        let isVn = lang.hasPrefix("vi")
-                            || low.contains("việt")
-                            || low.contains("vietnamese")
-                            || low.contains("phụ đề vn")
-                            || low == "vi"
-                            || low == "vie"
-                        let cleanName: String
-                        if isVn {
-                            cleanName = "Phụ đề VN"
-                        } else if rawName.isEmpty {
-                            cleanName = "Phụ đề #\(idx + 1)"
+                    // When external HLS VTT tracks are already active from LocalProxyServer, keep them authoritative!
+                    if !self.externalSubTracks.isEmpty {
+                        if self.isAirPlayCasting {
+                            if let cur = self.externalSubTracks.first(where: { $0.id == self.selectedSubtitleTrackId }) {
+                                self.syncNativeAirPlaySubtitleSelection(matchingLabel: cur.label, isVietnamese: cur.isVietnamese, isEnglish: cur.isEnglish)
+                            } else {
+                                item.select(nil, in: legible)
+                            }
                         } else {
-                            cleanName = SubtitleSanitizer.sanitizeCastSubtitle(rawName).isEmpty ? rawName : SubtitleSanitizer.sanitizeCastSubtitle(rawName)
+                            // Suppress native AVPlayer captions strictly inside videoRect when custom overlay is rendering!
+                            item.select(nil, in: legible)
                         }
-                        let subId = "sub:\(idx)"
-                        let entry = MediaTrackOption(id: subId, label: cleanName, option: opt)
-                        subs.append(entry)
-                        if vnCandidate == nil && isVn {
-                            vnCandidate = entry
-                        }
-                        if opt == currentSelected {
-                            currentId = subId
-                        }
-                    }
-
-                    self.availableSubtitleTracks = subs
-                    if self.currentPreferNoAutoSub {
-                        item.select(nil, in: legible)
-                        self.selectedSubtitleTrackId = "off"
-                    } else if autoSelectVietnameseSub, let vn = vnCandidate, let vnOpt = vn.option {
-                        item.select(vnOpt, in: legible)
-                        self.selectedSubtitleTrackId = vn.id
                     } else {
-                        self.selectedSubtitleTrackId = currentId
+                        var subs: [MediaTrackOption] = [
+                            MediaTrackOption(id: "off", label: "Tắt phụ đề", option: nil)
+                        ]
+                        var vnCandidate: MediaTrackOption? = nil
+                        var enCandidate: MediaTrackOption? = nil
+                        var labelCounts: [String: Int] = [:]
+                        let currentSelected = item.currentMediaSelection.selectedMediaOption(in: legible)
+                        var currentId = "off"
+
+                        for (idx, opt) in legible.options.enumerated() {
+                            let rawName = opt.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let lang = (opt.extendedLanguageTag ?? "").lowercased()
+                            let low = rawName.lowercased()
+                            let isVn = lang.hasPrefix("vi")
+                                || low.contains("việt")
+                                || low.contains("vietnamese")
+                                || low.contains("phụ đề vn")
+                                || low == "vi"
+                                || low == "vie"
+                            let isEn = !isVn && (lang.hasPrefix("en") || low.contains("english"))
+                            let baseName: String
+                            if isVn {
+                                baseName = "Phụ đề VN"
+                            } else if rawName.isEmpty {
+                                baseName = "Phụ đề #\(idx + 1)"
+                            } else {
+                                baseName = SubtitleSanitizer.sanitizeCastSubtitle(rawName).isEmpty ? rawName : SubtitleSanitizer.sanitizeCastSubtitle(rawName)
+                            }
+                            let cnt = (labelCounts[baseName] ?? 0) + 1
+                            labelCounts[baseName] = cnt
+                            let cleanName = cnt > 1 ? "\(baseName) #\(cnt)" : baseName
+                            let subId = "sub:\(idx)"
+                            let entry = MediaTrackOption(id: subId, label: cleanName, option: opt)
+                            subs.append(entry)
+                            if vnCandidate == nil && isVn { vnCandidate = entry }
+                            if enCandidate == nil && isEn { enCandidate = entry }
+                            if opt == currentSelected { currentId = subId }
+                        }
+
+                        self.availableSubtitleTracks = subs
+                        let savedPref = UserDefaults.standard.string(forKey: "lxb_ios_sub_pref") ?? "auto"
+                        if self.currentPreferNoAutoSub || (!self.userSubtitleChoiceMade && savedPref == "off") {
+                            item.select(nil, in: legible)
+                            self.selectedSubtitleTrackId = "off"
+                        } else if !self.userSubtitleChoiceMade && savedPref == "en", let en = enCandidate, let enOpt = en.option {
+                            item.select(enOpt, in: legible)
+                            self.selectedSubtitleTrackId = en.id
+                        } else if !self.userSubtitleChoiceMade && autoSelectVietnameseSub, let vn = vnCandidate, let vnOpt = vn.option {
+                            item.select(vnOpt, in: legible)
+                            self.selectedSubtitleTrackId = vn.id
+                        } else {
+                            self.selectedSubtitleTrackId = currentId
+                        }
                     }
                 }
             }
@@ -2737,13 +3237,30 @@ final class NativePlayerController: ObservableObject {
         timeControlObs?.invalidate(); timeControlObs = nil
         if let obs = endObserver { NotificationCenter.default.removeObserver(obs); endObserver = nil }
         if let pObs = periodicObserver { player.removeTimeObserver(pObs); periodicObserver = nil }
+        if let lo = legibleOutput, let item = player.currentItem {
+            item.remove(lo)
+        }
+        legibleOutput = nil
+        legibleDelegate = nil
     }
 
     func stopAndSave() {
         prepareTask?.cancel()
         prepareTask = nil
+        airPlaySwitchTask?.cancel()
+        airPlaySwitchTask = nil
+        subtitleLoadTask?.cancel()
+        subtitleLoadTask = nil
         embed3dFailoverTask?.cancel()
         embed3dFailoverTask = nil
+        if isUsingAirPlayUrl {
+            LocalProxyServer.shared.stopAirPlayLan()
+            isUsingAirPlayUrl = false
+        }
+        isAirPlayCasting = false
+        activeSubtitleLines = []
+        activeExternalCues = []
+        legibleFallbackLines = []
         if embed3dUrl != nil {
             persistResume(pos: currentTime, dur: duration)
         } else if let item = player.currentItem {

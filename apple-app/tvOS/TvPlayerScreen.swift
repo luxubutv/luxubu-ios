@@ -17,6 +17,9 @@ struct TvPlayerScreen: View {
     @State private var showEpisodePicker: Bool = false
     @State private var showDrawer: Bool = false
     @State private var showCinema1To6Fallback: Bool = false
+    @State private var showAudioSubModal: Bool = false
+    @State private var audioSubTab: AudioSubModalTab = .tracks
+    @ObservedObject private var subStyleStore = SubtitleStyleStore.shared
     @State private var showNextToast: String? = nil
     @State private var lastAutoAdvanceAt: Date = .distantPast
     @State private var channelSwitchTask: Task<Void, Never>? = nil
@@ -77,6 +80,10 @@ struct TvPlayerScreen: View {
                     controller.setPlaybackSpeed(rate)
                     flashToast("Tốc độ phát: \(String(format: "%.2g×", rate))")
                 },
+                onOpenAudioSub: {
+                    audioSubTab = .tracks
+                    showAudioSubModal = true
+                },
                 onOpenList: {
                     if episodes.count >= 2 {
                         showEpisodePicker = true
@@ -97,6 +104,43 @@ struct TvPlayerScreen: View {
                 }
             )
             .ignoresSafeArea()
+
+            // Full-Viewport Letterbox-Safe Custom Subtitle Overlay (decoupled from AVPlayerLayer.videoRect!)
+            ViewportSubtitleOverlayView(
+                lines: controller.activeSubtitleLines,
+                showSamplePreview: (showAudioSubModal && audioSubTab == .customize),
+                isTv: true,
+                hudRaisedPadding: 0
+            )
+
+            // Unified Android-Parity 2-Tab Audio & Sub Glassmorphic Modal (100% Siri Remote Focus Navigable)
+            if showAudioSubModal {
+                AudioSubModalView(
+                    isTv: true,
+                    isEmbed3dServerPicker: controller.isEmbed3dServerAudioList,
+                    audioTracks: controller.availableAudios.map { AudioSubTrackItem(id: $0.id, label: $0.label) },
+                    selectedAudioId: controller.selectedAudioId,
+                    subtitleTracks: controller.availableSubtitles.map { AudioSubTrackItem(id: $0.id, label: $0.label) },
+                    selectedSubtitleId: controller.selectedSubtitleId,
+                    initialTab: audioSubTab,
+                    onSelectAudio: { audioId in
+                        if let msg = controller.selectAudio(id: audioId) {
+                            flashToast(msg)
+                        }
+                    },
+                    onSelectSubtitle: { subId in
+                        if let msg = controller.selectSubtitle(id: subId) {
+                            flashToast(msg)
+                        }
+                    },
+                    onTabChanged: { tab in
+                        audioSubTab = tab
+                    },
+                    onClose: {
+                        showAudioSubModal = false
+                    }
+                )
+            }
 
             if controller.isBuffering && controller.errorMessage == nil {
                 VStack(spacing: 16) {
@@ -248,7 +292,14 @@ struct TvPlayerScreen: View {
             channelSwitchTask?.cancel()
             controller.stopAndSave()
         }
+        .onChange(of: subStyleStore.style.delayMs) { _ in
+            controller.refreshActiveSubtitleLinesNow()
+        }
         .onExitCommand {
+            if showAudioSubModal {
+                showAudioSubModal = false
+                return
+            }
             channelSwitchTask?.cancel()
             controller.stopAndSave()
             dismiss()
@@ -511,6 +562,8 @@ final class TvNativePlayerController: ObservableObject {
     @Published var selectedSubtitleId: String = "off"
     @Published var availableAudios: [TvAudioTrackOption] = []
     @Published var selectedAudioId: String = ""
+    @Published var activeSubtitleLines: [String] = []
+    @Published var isEmbed3dServerAudioList: Bool = false
     @Published var playbackRate: Float = 1.0
     @Published var suggestCinema1To6Fallback: Bool = false
     @Published var isEmbedFallbackSuggested: Bool = false
@@ -520,6 +573,14 @@ final class TvNativePlayerController: ObservableObject {
     private var legibleOptions: [String: AVMediaSelectionOption] = [:]
     private var audibleGroup: AVMediaSelectionGroup? = nil
     private var audibleOptions: [String: AVMediaSelectionOption] = [:]
+    private var legibleOutput: AVPlayerItemLegibleOutput? = nil
+    private var legibleDelegate: SuppressingLegibleOutputDelegate? = nil
+    private var externalSubTracks: [ExternalSubtitleTrack] = []
+    private var activeExternalCues: [SubtitleCue] = []
+    private var legibleFallbackLines: [String] = []
+    private var subtitleLoadTask: Task<Void, Never>? = nil
+    private var lastWatchdogTickAt: TimeInterval = 0
+    private var embed3dServerOptions: [Hh3dServerOption] = []
     private var hasAppliedInitialSubtitleSelection: Bool = false
     private var userSubtitleChoiceMade: Bool = false
     private var pendingSeekBase: Double? = nil
@@ -540,6 +601,7 @@ final class TvNativePlayerController: ObservableObject {
     private var timeControlObs: NSKeyValueObservation?
     private var endObserver: NSObjectProtocol?
     private var qualitiesObserver: NSObjectProtocol?
+    private var subtitlesObserver: NSObjectProtocol?
     private var periodicObserver: Any?
 
     private var currentSessionId: String = ""
@@ -597,11 +659,27 @@ final class TvNativePlayerController: ObservableObject {
                 self.availableQualities = list
             }
         }
+
+        subtitlesObserver = NotificationCenter.default.addObserver(
+            forName: LocalProxyServer.subtitlesDetectedNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let sid = note.userInfo?["sid"] as? String,
+                  let tracks = note.userInfo?["subtitles"] as? [ExternalSubtitleTrack] else { return }
+            Task { @MainActor in
+                guard let self, sid == self.currentSessionId, !tracks.isEmpty else { return }
+                self.applyDetectedExternalSubtitles(tracks)
+            }
+        }
     }
 
     deinit {
         if let qObs = qualitiesObserver {
             NotificationCenter.default.removeObserver(qObs)
+        }
+        if let sObs = subtitlesObserver {
+            NotificationCenter.default.removeObserver(sObs)
         }
     }
 
@@ -656,6 +734,14 @@ final class TvNativePlayerController: ObservableObject {
         selectedSubtitleId = "off"
         availableAudios = []
         selectedAudioId = ""
+        activeSubtitleLines = []
+        isEmbed3dServerAudioList = false
+        embed3dServerOptions = []
+        externalSubTracks = []
+        activeExternalCues = []
+        legibleFallbackLines = []
+        subtitleLoadTask?.cancel()
+        subtitleLoadTask = nil
         legibleGroup = nil
         legibleOptions = [:]
         audibleGroup = nil
@@ -685,6 +771,16 @@ final class TvNativePlayerController: ObservableObject {
                 do {
                     let res = try await Hh3dResolver.shared.resolveEmbed(rawItemUrl: rawUrl, preferredType: "")
                     guard !Task.isCancelled, self.currentSessionId == sid else { return }
+                    let directServers = res.servers.filter { !$0.directHlsUrl.isEmpty }
+                    if !directServers.isEmpty {
+                        self.embed3dServerOptions = directServers
+                        self.isEmbed3dServerAudioList = true
+                        self.availableAudios = directServers.map { sv in
+                            let cleanLbl = SubtitleSanitizer.sanitizeCastSubtitle(sv.label)
+                            return TvAudioTrackOption(id: sv.type, label: cleanLbl.isEmpty ? sv.label : cleanLbl)
+                        }
+                        self.selectedAudioId = res.selectedType
+                    }
                     let directHls = res.directHlsUrl.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !directHls.isEmpty {
                         let ref = res.epUrl.isEmpty ? referer : res.epUrl
@@ -928,6 +1024,22 @@ final class TvNativePlayerController: ObservableObject {
         item.preferredMaximumResolution = .zero
         item.externalMetadata = buildMetadata(title: currentTitle, subtitle: currentSubtitle)
 
+        // Suppress native tvOS AVPlayer caption painting inside videoRect so custom full-viewport subtitles
+        // sit cleanly inside the lower black letterbox bar (0%) on widescreen Cinema 3 & Cinema 7 movies!
+        let lOut = AVPlayerItemLegibleOutput()
+        lOut.suppressesPlayerRendering = true
+        let lDel = SuppressingLegibleOutputDelegate { [weak self] lines in
+            Task { @MainActor in
+                guard let self, self.activeExternalCues.isEmpty, self.selectedSubtitleId != "off" else { return }
+                self.legibleFallbackLines = lines
+                self.activeSubtitleLines = lines
+            }
+        }
+        lOut.setDelegate(lDel, queue: DispatchQueue.main)
+        item.add(lOut)
+        self.legibleOutput = lOut
+        self.legibleDelegate = lDel
+
         statusObs = item.observe(\.status, options: [.new]) { [weak self] it, _ in
             Task { @MainActor in
                 guard let self else { return }
@@ -1012,7 +1124,7 @@ final class TvNativePlayerController: ObservableObject {
         }
 
         periodicObserver = player.addPeriodicTimeObserver(
-            forInterval: CMTime(seconds: 0.5, preferredTimescale: 600),
+            forInterval: CMTime(seconds: 0.1, preferredTimescale: 600),
             queue: .main
         ) { [weak self] time in
             Task { @MainActor in
@@ -1023,11 +1135,28 @@ final class TvNativePlayerController: ObservableObject {
                 if self.isBuffering && pos.isFinite && pos > 0.25 && self.player.timeControlStatus == .playing {
                     self.isBuffering = false
                 }
+                if pos.isFinite && pos >= 0 {
+                    if self.selectedSubtitleId != "off" && !self.activeExternalCues.isEmpty {
+                        let lines = SubtitleCueLoader.activeLines(
+                            in: self.activeExternalCues,
+                            at: pos,
+                            delayMs: SubtitleStyleStore.shared.style.delayMs
+                        )
+                        if lines != self.activeSubtitleLines {
+                            self.activeSubtitleLines = lines
+                        }
+                    } else if self.selectedSubtitleId == "off" && !self.activeSubtitleLines.isEmpty {
+                        self.activeSubtitleLines = []
+                    }
+                }
                 if pos.isFinite && dur.isFinite && dur > 60 && (now - self.lastResumeSaveAt) >= 10 {
                     self.lastResumeSaveAt = now
                     self.persistResume(pos: pos, dur: dur)
                 }
-                self.runFilm4kSilentWatchdog(pos: pos, dur: dur, now: now)
+                if (now - self.lastWatchdogTickAt) >= 0.45 {
+                    self.lastWatchdogTickAt = now
+                    self.runFilm4kSilentWatchdog(pos: pos, dur: dur, now: now)
+                }
             }
         }
 
@@ -1217,107 +1346,203 @@ final class TvNativePlayerController: ObservableObject {
 
                 // 1. Subtitles (.legible)
                 if let legGroup {
-                    let selectable = legGroup.options.filter { !$0.hasMediaCharacteristic(.containsOnlyForcedSubtitles) }
-                    let opts = selectable.isEmpty ? legGroup.options : selectable
-                    var subList: [TvSubtitleTrackOption] = [
-                        TvSubtitleTrackOption(id: "off", label: "Tắt phụ đề", isOff: true)
-                    ]
-                    var subMap: [String: AVMediaSelectionOption] = [:]
-                    var viOptionId: String? = nil
-                    var enOptionId: String? = nil
-                    var labelCounts: [String: Int] = [:]
-                    for (idx, opt) in opts.enumerated() {
-                        let id = "sub_\(idx)"
-                        let baseLabel = self.friendlyTrackName(opt, isSubtitle: true, index: idx)
-                        let seen = (labelCounts[baseLabel] ?? 0) + 1
-                        labelCounts[baseLabel] = seen
-                        let label = seen > 1 ? "\(baseLabel) #\(seen)" : baseLabel
-                        subList.append(TvSubtitleTrackOption(id: id, label: label, isOff: false))
-                        subMap[id] = opt
-                        let lang = (opt.extendedLanguageTag ?? "").lowercased()
-                        let low = opt.displayName.lowercased()
-                        if viOptionId == nil && (lang.hasPrefix("vi") || low.contains("việt") || low.contains("vietnamese") || low.contains("phụ đề vn") || low == "vi" || low == "vie") {
-                            viOptionId = id
-                        } else if enOptionId == nil && (lang.hasPrefix("en") || low.contains("english") || low.contains("tiếng anh")) {
-                            enOptionId = id
-                        }
-                    }
                     self.legibleGroup = legGroup
-                    self.legibleOptions = subMap
-                    self.availableSubtitles = subList
+                    if !self.externalSubTracks.isEmpty {
+                        // External VTT engine is authoritative: keep AVPlayer native caption unselected!
+                        item.select(nil, in: legGroup)
+                    } else {
+                        let selectable = legGroup.options.filter { !$0.hasMediaCharacteristic(.containsOnlyForcedSubtitles) }
+                        let opts = selectable.isEmpty ? legGroup.options : selectable
+                        var subList: [TvSubtitleTrackOption] = [
+                            TvSubtitleTrackOption(id: "off", label: "Tắt phụ đề", isOff: true)
+                        ]
+                        var subMap: [String: AVMediaSelectionOption] = [:]
+                        var viOptionId: String? = nil
+                        var enOptionId: String? = nil
+                        var labelCounts: [String: Int] = [:]
+                        for (idx, opt) in opts.enumerated() {
+                            let id = "sub_\(idx)"
+                            let baseLabel = self.friendlyTrackName(opt, isSubtitle: true, index: idx)
+                            let seen = (labelCounts[baseLabel] ?? 0) + 1
+                            labelCounts[baseLabel] = seen
+                            let label = seen > 1 ? "\(baseLabel) #\(seen)" : baseLabel
+                            subList.append(TvSubtitleTrackOption(id: id, label: label, isOff: false))
+                            subMap[id] = opt
+                            let lang = (opt.extendedLanguageTag ?? "").lowercased()
+                            let low = opt.displayName.lowercased()
+                            if viOptionId == nil && (lang.hasPrefix("vi") || low.contains("việt") || low.contains("vietnamese") || low.contains("phụ đề vn") || low == "vi" || low == "vie") {
+                                viOptionId = id
+                            } else if enOptionId == nil && (lang.hasPrefix("en") || low.contains("english") || low.contains("tiếng anh")) {
+                                enOptionId = id
+                            }
+                        }
+                        self.legibleOptions = subMap
+                        self.availableSubtitles = subList
 
-                    if !self.hasAppliedInitialSubtitleSelection && !self.userSubtitleChoiceMade {
-                        self.hasAppliedInitialSubtitleSelection = true
-                        let savedPref = UserDefaults.standard.string(forKey: "lxb_tvos_sub_pref") ?? "auto"
-                        if disableAuto || savedPref == "off" {
-                            item.select(nil, in: legGroup)
-                            self.selectedSubtitleId = "off"
-                        } else if savedPref == "en", let enId = enOptionId, let enOpt = subMap[enId] {
-                            item.select(enOpt, in: legGroup)
-                            self.selectedSubtitleId = enId
-                        } else if let viId = viOptionId, let viOpt = subMap[viId] {
-                            item.select(viOpt, in: legGroup)
-                            self.selectedSubtitleId = viId
+                        if !self.hasAppliedInitialSubtitleSelection && !self.userSubtitleChoiceMade {
+                            self.hasAppliedInitialSubtitleSelection = true
+                            let savedPref = UserDefaults.standard.string(forKey: "lxb_tvos_sub_pref") ?? "auto"
+                            if disableAuto || savedPref == "off" {
+                                item.select(nil, in: legGroup)
+                                self.selectedSubtitleId = "off"
+                            } else if savedPref == "en", let enId = enOptionId, let enOpt = subMap[enId] {
+                                item.select(enOpt, in: legGroup)
+                                self.selectedSubtitleId = enId
+                            } else if let viId = viOptionId, let viOpt = subMap[viId] {
+                                item.select(viOpt, in: legGroup)
+                                self.selectedSubtitleId = viId
+                            } else if let cur = item.currentMediaSelection.selectedMediaOption(in: legGroup),
+                                      let matchedId = subMap.first(where: { $0.value == cur })?.key {
+                                self.selectedSubtitleId = matchedId
+                            } else {
+                                self.selectedSubtitleId = "off"
+                            }
                         } else if let cur = item.currentMediaSelection.selectedMediaOption(in: legGroup),
                                   let matchedId = subMap.first(where: { $0.value == cur })?.key {
                             self.selectedSubtitleId = matchedId
-                        } else {
+                        } else if !self.userSubtitleChoiceMade {
                             self.selectedSubtitleId = "off"
                         }
-                    } else if let cur = item.currentMediaSelection.selectedMediaOption(in: legGroup),
-                              let matchedId = subMap.first(where: { $0.value == cur })?.key {
-                        self.selectedSubtitleId = matchedId
-                    } else if !self.userSubtitleChoiceMade {
-                        self.selectedSubtitleId = "off"
                     }
-                } else {
+                } else if self.externalSubTracks.isEmpty {
                     self.legibleGroup = nil
                     self.legibleOptions = [:]
                     self.availableSubtitles = []
                     self.selectedSubtitleId = "off"
                 }
 
-                // 2. Audio tracks (.audible)
-                if let audGroup, !audGroup.options.isEmpty {
-                    var audList: [TvAudioTrackOption] = []
-                    var audMap: [String: AVMediaSelectionOption] = [:]
-                    for (idx, opt) in audGroup.options.enumerated() {
-                        let id = "aud_\(idx)"
-                        let label = self.friendlyTrackName(opt, isSubtitle: false, index: idx)
-                        audList.append(TvAudioTrackOption(id: id, label: label))
-                        audMap[id] = opt
-                    }
-                    self.audibleGroup = audGroup
-                    self.audibleOptions = audMap
-                    self.availableAudios = audList
-                    if let cur = item.currentMediaSelection.selectedMediaOption(in: audGroup),
-                       let matchedId = audMap.first(where: { $0.value == cur })?.key {
-                        self.selectedAudioId = matchedId
+                // 2. Audio tracks (.audible) — preserve HH 3D server list if active
+                if !self.isEmbed3dServerAudioList {
+                    if let audGroup, !audGroup.options.isEmpty {
+                        var audList: [TvAudioTrackOption] = []
+                        var audMap: [String: AVMediaSelectionOption] = [:]
+                        for (idx, opt) in audGroup.options.enumerated() {
+                            let id = "aud_\(idx)"
+                            let label = self.friendlyTrackName(opt, isSubtitle: false, index: idx)
+                            audList.append(TvAudioTrackOption(id: id, label: label))
+                            audMap[id] = opt
+                        }
+                        self.audibleGroup = audGroup
+                        self.audibleOptions = audMap
+                        self.availableAudios = audList
+                        if let cur = item.currentMediaSelection.selectedMediaOption(in: audGroup),
+                           let matchedId = audMap.first(where: { $0.value == cur })?.key {
+                            self.selectedAudioId = matchedId
+                        } else {
+                            self.selectedAudioId = audList.first?.id ?? ""
+                        }
                     } else {
-                        self.selectedAudioId = audList.first?.id ?? ""
+                        self.audibleGroup = nil
+                        self.audibleOptions = [:]
+                        self.availableAudios = []
+                        self.selectedAudioId = ""
                     }
-                } else {
-                    self.audibleGroup = nil
-                    self.audibleOptions = [:]
-                    self.availableAudios = []
-                    self.selectedAudioId = ""
                 }
             }
         }
     }
 
-    func selectSubtitle(id: String) -> String? {
-        guard let item = player.currentItem, let group = legibleGroup else {
-            return "Phim / kênh này không có phụ đề rời."
+    private func applyDetectedExternalSubtitles(_ tracks: [ExternalSubtitleTrack]) {
+        self.externalSubTracks = tracks
+        var subList: [TvSubtitleTrackOption] = [
+            TvSubtitleTrackOption(id: "off", label: "Tắt phụ đề", isOff: true)
+        ]
+        for t in tracks {
+            subList.append(TvSubtitleTrackOption(id: t.id, label: t.label, isOff: false))
         }
+        self.availableSubtitles = subList
+
+        if !hasAppliedInitialSubtitleSelection && !userSubtitleChoiceMade {
+            hasAppliedInitialSubtitleSelection = true
+            let savedPref = UserDefaults.standard.string(forKey: "lxb_tvos_sub_pref") ?? "auto"
+            if currentPreferNoAutoSub || savedPref == "off" {
+                selectedSubtitleId = "off"
+                activeExternalCues = []
+                activeSubtitleLines = []
+                if let item = player.currentItem, let group = legibleGroup { item.select(nil, in: group) }
+            } else if savedPref == "en", let en = tracks.first(where: { $0.isEnglish }) {
+                selectedSubtitleId = en.id
+                if let item = player.currentItem, let group = legibleGroup { item.select(nil, in: group) }
+                loadExternalCuesAsync(for: en)
+            } else if let vi = tracks.first(where: { $0.isVietnamese }) ?? tracks.first(where: { $0.isDefault }) {
+                selectedSubtitleId = vi.id
+                if let item = player.currentItem, let group = legibleGroup { item.select(nil, in: group) }
+                loadExternalCuesAsync(for: vi)
+            }
+        } else if selectedSubtitleId != "off",
+                  let cur = tracks.first(where: { $0.id == selectedSubtitleId }),
+                  activeExternalCues.isEmpty {
+            loadExternalCuesAsync(for: cur)
+        }
+    }
+
+    private func loadExternalCuesAsync(for track: ExternalSubtitleTrack) {
+        let sid = currentSessionId
+        let wantedId = track.id
+        subtitleLoadTask?.cancel()
+        subtitleLoadTask = Task { [weak self] in
+            let cues = await SubtitleCueLoader.shared.loadCues(for: track)
+            await MainActor.run {
+                guard let self, self.currentSessionId == sid, self.selectedSubtitleId == wantedId else { return }
+                self.activeExternalCues = cues
+                self.refreshActiveSubtitleLinesNow()
+            }
+        }
+    }
+
+    func refreshActiveSubtitleLinesNow() {
+        guard selectedSubtitleId != "off" else {
+            activeSubtitleLines = []
+            return
+        }
+        if !activeExternalCues.isEmpty {
+            let pos = player.currentTime().seconds
+            if pos.isFinite && pos >= 0 {
+                let lines = SubtitleCueLoader.activeLines(
+                    in: activeExternalCues,
+                    at: pos,
+                    delayMs: SubtitleStyleStore.shared.style.delayMs
+                )
+                if lines != activeSubtitleLines {
+                    activeSubtitleLines = lines
+                }
+            }
+        } else if !legibleFallbackLines.isEmpty {
+            activeSubtitleLines = legibleFallbackLines
+        }
+    }
+
+    func selectSubtitle(id: String) -> String? {
         userSubtitleChoiceMade = true
+        subtitleLoadTask?.cancel()
+        subtitleLoadTask = nil
+        activeExternalCues = []
+        legibleFallbackLines = []
+        activeSubtitleLines = []
+
         if id == "off" {
-            item.select(nil, in: group)
+            if let item = player.currentItem, let group = legibleGroup {
+                item.select(nil, in: group)
+            }
             selectedSubtitleId = "off"
             UserDefaults.standard.set("off", forKey: "lxb_tvos_sub_pref")
             return "Phụ đề: Đã tắt"
         }
-        guard let opt = legibleOptions[id] else { return nil }
+
+        if let ext = externalSubTracks.first(where: { $0.id == id }) {
+            if let item = player.currentItem, let group = legibleGroup {
+                item.select(nil, in: group)
+            }
+            selectedSubtitleId = id
+            let prefVal = ext.isEnglish ? "en" : "vi"
+            UserDefaults.standard.set(prefVal, forKey: "lxb_tvos_sub_pref")
+            loadExternalCuesAsync(for: ext)
+            return "Phụ đề: \(ext.label)"
+        }
+
+        guard let item = player.currentItem, let group = legibleGroup, let opt = legibleOptions[id] else {
+            return "Phim / kênh này không có phụ đề rời."
+        }
         item.select(opt, in: group)
         selectedSubtitleId = id
         let label = availableSubtitles.first(where: { $0.id == id })?.label ?? "Phụ đề"
@@ -1328,6 +1553,36 @@ final class TvNativePlayerController: ObservableObject {
     }
 
     func selectAudio(id: String) -> String? {
+        if isEmbed3dServerAudioList, let sv = embed3dServerOptions.first(where: { $0.type == id }), !sv.directHlsUrl.isEmpty {
+            selectedAudioId = id
+            let curPos = player.currentTime().seconds
+            if curPos.isFinite && curPos > 1 {
+                pendingQualitySeekSeconds = curPos
+            }
+            let sid = currentSessionId
+            let ref = currentReferer
+            let ori = currentOrigin
+            isBuffering = true
+            cleanupPlayerObserversOnly()
+            prepareTask?.cancel()
+            prepareTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let prepared = await LocalProxyServer.shared.preparePlayableURL(
+                    rawUrl: sv.directHlsUrl,
+                    referer: ref,
+                    userAgent: Hh3dResolver.userAgent,
+                    origin: ori,
+                    sessionId: sid,
+                    qualityIndex: nil
+                ) {
+                    guard !Task.isCancelled, self.currentSessionId == sid else { return }
+                    self.currentResolvedUrl = prepared.resolvedTargetUrl
+                    self.startAVPlayer(url: prepared.url)
+                }
+            }
+            let cleanLbl = SubtitleSanitizer.sanitizeCastSubtitle(sv.label)
+            return "Đang chuyển: \(cleanLbl.isEmpty ? sv.label : cleanLbl)"
+        }
         guard let item = player.currentItem, let group = audibleGroup, let opt = audibleOptions[id] else {
             return "Luồng phát chỉ có 1 kênh âm thanh mặc định."
         }
@@ -1342,6 +1597,11 @@ final class TvNativePlayerController: ObservableObject {
         timeControlObs?.invalidate(); timeControlObs = nil
         if let obs = endObserver { NotificationCenter.default.removeObserver(obs); endObserver = nil }
         if let pObs = periodicObserver { player.removeTimeObserver(pObs); periodicObserver = nil }
+        if let lo = legibleOutput, let item = player.currentItem {
+            item.remove(lo)
+        }
+        legibleOutput = nil
+        legibleDelegate = nil
     }
 
     func nudgeSeek(direction: Int, stepSec: Double = seekQuickStepSec) {
@@ -1388,6 +1648,11 @@ final class TvNativePlayerController: ObservableObject {
         cancelMiniSeek()
         prepareTask?.cancel()
         prepareTask = nil
+        subtitleLoadTask?.cancel()
+        subtitleLoadTask = nil
+        activeSubtitleLines = []
+        activeExternalCues = []
+        legibleFallbackLines = []
         if let item = player.currentItem {
             let pos = player.currentTime().seconds
             let dur = item.duration.seconds
@@ -1451,6 +1716,7 @@ struct TvAVPlayerRepresentable: UIViewControllerRepresentable {
     let onSelectSubtitle: (String) -> Void
     let onSelectAudio: (String) -> Void
     let onSelectSpeed: (Float) -> Void
+    let onOpenAudioSub: () -> Void
     let onOpenList: () -> Void
     let onOpenCinema1To6Fallback: () -> Void
     let onPrevious: () -> Void
@@ -1534,72 +1800,13 @@ struct TvAVPlayerRepresentable: UIViewControllerRepresentable {
             children: qualityActions
         )
 
-        // End-to-end Subtitle (Phụ đề) Menu wired directly to AVMediaSelectionGroup (.legible)
-        let subActions: [UIAction]
-        if availableSubtitles.count > 1 {
-            subActions = availableSubtitles.map { sub in
-                UIAction(
-                    title: sub.label,
-                    state: sub.id == selectedSubtitleId ? .on : .off
-                ) { _ in
-                    onSelectSubtitle(sub.id)
-                }
-            }
-        } else {
-            subActions = [
-                UIAction(
-                    title: "Không có phụ đề rời",
-                    attributes: .disabled
-                ) { _ in }
-            ]
+        // Unified Android-Parity "Âm thanh & Sub" Transport Bar Action (opens 2-tab glassmorphic modal)
+        let audioSubAction = UIAction(
+            title: "Âm thanh & Sub",
+            image: UIImage(systemName: "captions.bubble.fill")
+        ) { _ in
+            onOpenAudioSub()
         }
-        let activeSubTitle: String = {
-            if selectedSubtitleId != "off",
-               let active = availableSubtitles.first(where: { $0.id == selectedSubtitleId }) {
-                return active.label
-            }
-            return "Phụ đề"
-        }()
-        let subtitleMenu = UIMenu(
-            title: activeSubTitle,
-            image: UIImage(systemName: "captions.bubble"),
-            children: subActions
-        )
-
-        // End-to-end Audio (Âm thanh) Menu wired directly to AVMediaSelectionGroup (.audible)
-        let audioActions: [UIAction]
-        if !availableAudios.isEmpty {
-            let isSingle = availableAudios.count <= 1
-            audioActions = availableAudios.map { aud in
-                UIAction(
-                    title: aud.label,
-                    attributes: isSingle ? .disabled : [],
-                    state: aud.id == selectedAudioId ? .on : .off
-                ) { _ in
-                    onSelectAudio(aud.id)
-                }
-            }
-        } else {
-            audioActions = [
-                UIAction(
-                    title: "Âm thanh mặc định (1 luồng)",
-                    attributes: .disabled,
-                    state: .on
-                ) { _ in }
-            ]
-        }
-        let activeAudioTitle: String = {
-            if availableAudios.count > 1,
-               let active = availableAudios.first(where: { $0.id == selectedAudioId }) {
-                return active.label
-            }
-            return "Âm thanh"
-        }()
-        let audioMenu = UIMenu(
-            title: activeAudioTitle,
-            image: UIImage(systemName: "speaker.wave.2"),
-            children: audioActions
-        )
 
         let speeds: [(String, Float)] = [
             ("0.5×", 0.5),
@@ -1631,7 +1838,7 @@ struct TvAVPlayerRepresentable: UIViewControllerRepresentable {
             onOpenList()
         }
 
-        var items: [UIMenuElement] = [listAction, qualityMenu, subtitleMenu, audioMenu, speedMenu]
+        var items: [UIMenuElement] = [listAction, qualityMenu, audioSubAction, speedMenu]
 
         if canGoPrevious || canGoNext {
             var navActions: [UIAction] = []

@@ -15,10 +15,7 @@ struct TvActivationView: View {
             TvTheme.backgroundGradient
 
             VStack(spacing: 28) {
-                Image("LuXuBuLogo")
-                    .resizable()
-                    .scaledToFit()
-                    .frame(height: 70)
+                BrandedLogoView(height: 70)
 
                 Text("Kích hoạt LuXuBu TV · Apple TV")
                     .font(.title2.weight(.bold))

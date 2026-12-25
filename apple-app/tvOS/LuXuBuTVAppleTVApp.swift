@@ -39,10 +39,7 @@ struct TvRootView: View {
 
             if appState.isLoading && appState.sources.isEmpty {
                 VStack(spacing: 28) {
-                    Image("LuXuBuLogo")
-                        .resizable()
-                        .scaledToFit()
-                        .frame(height: 82)
+                    BrandedLogoView(height: 82)
                     ProgressView()
                         .scaleEffect(1.5)
                     Text("Đang kết nối LuXuBu TV...")

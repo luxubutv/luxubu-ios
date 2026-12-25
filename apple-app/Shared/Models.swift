@@ -22,6 +22,7 @@ public struct AccessResponse: Decodable, Sendable {
     public let announcement: AnnouncementPayload?
     public let iosUpdate: IosUpdatePayload?
     public let tvosUpdate: IosUpdatePayload?
+    public let branding: AppBrandingPayload?
 
     public func formattedLicenseExpiry() -> String {
         let sess = (sessionType ?? "").lowercased()
@@ -69,12 +70,39 @@ public struct IosUpdatePayload: Decodable, Sendable {
     public let sha256: String?
     public let releaseNotes: String?
     public let updateAvailable: Bool?
+
+    public init(
+        ok: Bool? = true,
+        enabled: Bool? = true,
+        versionCode: Int? = nil,
+        versionName: String? = nil,
+        url: String? = nil,
+        tipaUrl: String? = nil,
+        sourceUrl: String? = nil,
+        appPageUrl: String? = "https://tvluxubu.pages.dev/",
+        sha256: String? = nil,
+        releaseNotes: String? = nil,
+        updateAvailable: Bool? = true
+    ) {
+        self.ok = ok
+        self.enabled = enabled
+        self.versionCode = versionCode
+        self.versionName = versionName
+        self.url = url
+        self.tipaUrl = tipaUrl
+        self.sourceUrl = sourceUrl
+        self.appPageUrl = appPageUrl
+        self.sha256 = sha256
+        self.releaseNotes = releaseNotes
+        self.updateAvailable = updateAvailable
+    }
 }
 
 public struct SourceItem: Identifiable, Hashable, Codable, Sendable {
     public let id: String
     public let name: String
     public let url: String
+    public let logo: String
     public let isFilm4k: Bool
     public let isMovie: Bool
     public let isSports: Bool
@@ -87,6 +115,7 @@ public struct SourceItem: Identifiable, Hashable, Codable, Sendable {
         id: String,
         name: String,
         url: String,
+        logo: String = "",
         isFilm4k: Bool = false,
         isMovie: Bool = false,
         isSports: Bool = false,
@@ -98,6 +127,7 @@ public struct SourceItem: Identifiable, Hashable, Codable, Sendable {
         self.id = id
         self.name = name
         self.url = url
+        self.logo = logo
         self.isFilm4k = isFilm4k
         self.isMovie = isMovie
         self.isSports = isSports
@@ -105,6 +135,25 @@ public struct SourceItem: Identifiable, Hashable, Codable, Sendable {
         self.isYoutube = isYoutube
         self.movieProvider = movieProvider
         self.searchUrl = searchUrl
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, url, logo, isFilm4k, isMovie, isSports, isTivi, isYoutube, movieProvider, searchUrl
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        url = try c.decode(String.self, forKey: .url)
+        logo = (try? c.decodeIfPresent(String.self, forKey: .logo)) ?? ""
+        isFilm4k = (try? c.decodeIfPresent(Bool.self, forKey: .isFilm4k)) ?? false
+        isMovie = (try? c.decodeIfPresent(Bool.self, forKey: .isMovie)) ?? false
+        isSports = (try? c.decodeIfPresent(Bool.self, forKey: .isSports)) ?? false
+        isTivi = (try? c.decodeIfPresent(Bool.self, forKey: .isTivi)) ?? false
+        isYoutube = (try? c.decodeIfPresent(Bool.self, forKey: .isYoutube)) ?? false
+        movieProvider = (try? c.decodeIfPresent(String.self, forKey: .movieProvider)) ?? ""
+        searchUrl = try? c.decodeIfPresent(String.self, forKey: .searchUrl)
     }
 
     public var isHh3d: Bool {

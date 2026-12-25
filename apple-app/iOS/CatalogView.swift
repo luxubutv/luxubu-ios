@@ -306,10 +306,20 @@ struct CatalogView: View {
                 .lxbGlassCard(cornerRadius: 11)
             }
 
-            Text(source.name)
-                .font(.headline.weight(.bold))
-                .foregroundColor(.white)
-                .lineLimit(1)
+            HStack(spacing: 8) {
+                BrandedSourceIconView(
+                    source: source,
+                    size: 28,
+                    cornerRadius: 7,
+                    fallbackSymbol: catalogFallbackSymbol,
+                    fallbackSymbolSize: 13,
+                    accentColor: LxbTheme.accentCyan
+                )
+                Text(source.name)
+                    .font(.headline.weight(.bold))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+            }
 
             Spacer()
 
@@ -347,6 +357,15 @@ struct CatalogView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
+    }
+
+    private var catalogFallbackSymbol: String {
+        if source.isSports { return "sportscourt" }
+        if source.isTivi { return "tv.fill" }
+        if source.isYoutube { return "music.mic" }
+        if source.isFilm4k { return "4k.tv.fill" }
+        if source.isMovie { return "film.fill" }
+        return "play.rectangle.fill"
     }
 
     private var searchPlaceholder: String {

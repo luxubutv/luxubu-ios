@@ -16,10 +16,7 @@ struct ActivationView: View {
             LxbTheme.backgroundGradient
 
             VStack(spacing: 18) {
-                Image("LuXuBuLogo")
-                    .resizable()
-                    .scaledToFit()
-                    .frame(height: 46)
+                BrandedLogoView(height: 46)
 
                 Text("Kích hoạt LuXuBu TV")
                     .font(.title3.weight(.bold))

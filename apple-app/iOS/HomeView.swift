@@ -107,10 +107,7 @@ struct HomeView: View {
 
     private var headerBar: some View {
         HStack(spacing: 12) {
-            Image("LuXuBuLogo")
-                .resizable()
-                .scaledToFit()
-                .frame(height: 38)
+            BrandedLogoView(height: 38)
 
             Spacer()
 
@@ -245,14 +242,14 @@ struct HomeView: View {
                         selectedSource = src
                     } label: {
                         VStack(spacing: 12) {
-                            ZStack {
-                                Circle()
-                                    .fill(LxbTheme.accentCyan.opacity(0.14))
-                                    .frame(width: 56, height: 56)
-                                Image(systemName: iconForSource(src))
-                                    .font(.system(size: 25, weight: .semibold))
-                                    .foregroundColor(LxbTheme.accentCyan)
-                            }
+                            BrandedSourceIconView(
+                                source: src,
+                                size: 60,
+                                cornerRadius: 14,
+                                fallbackSymbol: iconForSource(src),
+                                fallbackSymbolSize: 25,
+                                accentColor: LxbTheme.accentCyan
+                            )
                             Text(src.name)
                                 .font(.subheadline.weight(.bold))
                                 .foregroundColor(.white)

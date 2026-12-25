@@ -129,7 +129,15 @@ final class TvAppState: ObservableObject {
                 pendingUpdate = upd
                 updateRequired = isMandatory
                 showUpdateSheet = true
-            } else if !isMandatory {
+            } else if isMandatory {
+                pendingUpdate = IosUpdatePayload(
+                    versionName: "Bản chính thức mới nhất",
+                    appPageUrl: "https://tvluxubu.pages.dev/",
+                    releaseNotes: access.message ?? "Phiên bản hiện tại đã ngừng hỗ trợ. Vui lòng tải bản LuXuBu TV chính thức tại tvluxubu.pages.dev."
+                )
+                updateRequired = true
+                showUpdateSheet = true
+            } else {
                 updateRequired = false
             }
 
@@ -245,8 +253,16 @@ final class TvAppState: ObservableObject {
             let changed = !lastAccessSignature.isEmpty && sig != lastAccessSignature
             lastAccessSignature = sig
 
-            if access.updateRequired == true, let upd = access.tvosUpdate, upd.enabled == true {
-                pendingUpdate = upd
+            if access.updateRequired == true {
+                if let upd = access.tvosUpdate, upd.enabled == true {
+                    pendingUpdate = upd
+                } else {
+                    pendingUpdate = IosUpdatePayload(
+                        versionName: "Bản chính thức mới nhất",
+                        appPageUrl: "https://tvluxubu.pages.dev/",
+                        releaseNotes: access.message ?? "Phiên bản hiện tại đã ngừng hỗ trợ. Vui lòng tải bản LuXuBu TV chính thức tại tvluxubu.pages.dev."
+                    )
+                }
                 updateRequired = true
                 showUpdateSheet = true
             }

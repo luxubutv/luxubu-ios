@@ -292,6 +292,15 @@ struct TvCatalogView: View {
         }
     }
 
+    private var catalogFallbackSymbol: String {
+        if source.isSports { return "sportscourt" }
+        if source.isTivi { return "tv.fill" }
+        if source.isYoutube { return "music.mic" }
+        if source.isFilm4k { return "4k.tv.fill" }
+        if source.isMovie { return "film.fill" }
+        return "play.rectangle.fill"
+    }
+
     private var searchPlaceholder: String {
         if source.isHh3d { return "Tìm phim Hoạt Hình 3D..." }
         if source.isMovie { return "Tìm phim trên cả 8 rạp..." }
@@ -336,10 +345,20 @@ struct TvCatalogView: View {
                 .disabled(isRefreshingSports)
             }
 
-            Text(source.name)
-                .font(.title2.weight(.bold))
-                .foregroundColor(.white)
-                .lineLimit(1)
+            HStack(spacing: 14) {
+                BrandedSourceIconView(
+                    source: source,
+                    size: 44,
+                    cornerRadius: 10,
+                    fallbackSymbol: catalogFallbackSymbol,
+                    fallbackSymbolSize: 20,
+                    accentColor: TvTheme.accentCyan
+                )
+                Text(source.name)
+                    .font(.title2.weight(.bold))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+            }
 
             Spacer()
 

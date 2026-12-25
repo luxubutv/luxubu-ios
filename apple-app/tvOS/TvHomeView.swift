@@ -81,10 +81,7 @@ struct TvHomeView: View {
 
     private var headerBar: some View {
         HStack(spacing: 24) {
-            Image("LuXuBuLogo")
-                .resizable()
-                .scaledToFit()
-                .frame(height: 60)
+            BrandedLogoView(height: 60)
 
             Spacer()
 
@@ -245,14 +242,14 @@ struct TvHomeView: View {
                         selectedSource = src
                     } label: {
                         VStack(spacing: 18) {
-                            ZStack {
-                                Circle()
-                                    .fill(TvTheme.accentCyan.opacity(0.16))
-                                    .frame(width: 86, height: 86)
-                                Image(systemName: iconForSource(src))
-                                    .font(.system(size: 38, weight: .semibold))
-                                    .foregroundColor(TvTheme.accentCyan)
-                            }
+                            BrandedSourceIconView(
+                                source: src,
+                                size: 96,
+                                cornerRadius: 20,
+                                fallbackSymbol: iconForSource(src),
+                                fallbackSymbolSize: 38,
+                                accentColor: TvTheme.accentCyan
+                            )
                             Text(src.name)
                                 .font(.headline.weight(.bold))
                                 .foregroundColor(.white)

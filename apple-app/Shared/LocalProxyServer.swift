@@ -18,13 +18,19 @@ import Darwin
 public final class LocalProxyServer: @unchecked Sendable {
     public static let shared = LocalProxyServer()
     public static let qualitiesDetectedNotification = Notification.Name("app.luxubu.localproxy.qualitiesDetected")
+    public static let subtitlesDetectedNotification = Notification.Name("app.luxubu.localproxy.subtitlesDetected")
 
     private let acceptQueue = DispatchQueue(label: "app.luxubu.localproxy.accept", qos: .userInitiated)
+    private let airplayAcceptQueue = DispatchQueue(label: "app.luxubu.localproxy.airplayAccept", qos: .userInitiated)
     private let ioQueue = DispatchQueue(label: "app.luxubu.localproxy.io", qos: .userInitiated, attributes: .concurrent)
     private let stateLock = NSLock()
     private var serverFd: Int32 = -1
     private var boundPort: UInt16 = 0
     private var isAccepting: Bool = false
+    private var airplayServerFd: Int32 = -1
+    private var airplayBoundPort: UInt16 = 0
+    private var isAirPlayAccepting: Bool = false
+    private var airplayLanIp: String = ""
     private var ytBundles: [String: YoutubeAdaptiveBundle] = [:]
     private var ytBundleOrder: [String] = []
     private var ytSidxCache: [String: [(offset: Int64, size: Int64, duration: Double)]] = [:]
@@ -158,9 +164,318 @@ public final class LocalProxyServer: @unchecked Sendable {
             _ = setsockopt(clientFd, SOL_SOCKET, SO_SNDTIMEO, &sndTv, socklen_t(MemoryLayout<timeval>.size))
 
             Task.detached(priority: .userInitiated) { [weak self] in
-                await self?.handleClientSocket(fd: clientFd)
+                await self?.handleClientSocket(fd: clientFd, isAirPlayLan: false)
             }
         }
+    }
+
+    // MARK: - On-Demand Wi-Fi LAN AirPlay Bridge (Active ONLY While Casting to AirPlay 2 TV / Apple TV)
+
+    /// Returns the device's active Wi-Fi IPv4 address (e.g. en0 = 192.168.x.x) for AirPlay 2 receiver reachability.
+    public func activeWifiIPv4() -> String? {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>? = nil
+        guard Darwin.getifaddrs(&ifaddr) == 0, let firstAddr = ifaddr else { return nil }
+        defer { Darwin.freeifaddrs(ifaddr) }
+
+        var fallbackPrivate: String? = nil
+        var ptr: UnsafeMutablePointer<ifaddrs>? = firstAddr
+        while let cur = ptr {
+            let flags = Int32(cur.pointee.ifa_flags)
+            let isUp = (flags & IFF_UP) != 0
+            let isRunning = (flags & IFF_RUNNING) != 0
+            let isLoopback = (flags & IFF_LOOPBACK) != 0
+            if isUp && isRunning && !isLoopback,
+               let addr = cur.pointee.ifa_addr,
+               addr.pointee.sa_family == UInt8(AF_INET) {
+                var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                if getnameinfo(addr, socklen_t(addr.pointee.sa_len), &hostname, socklen_t(hostname.count), nil, 0, NI_NUMERICHOST) == 0 {
+                    let ip = String(cString: hostname)
+                    let ifName = cur.pointee.ifa_name.map { String(cString: $0) } ?? ""
+                    if !ip.isEmpty && !ip.hasPrefix("127.") && !ip.hasPrefix("169.254.") {
+                        if ifName == "en0" {
+                            return ip
+                        }
+                        if ifName.hasPrefix("en") && fallbackPrivate == nil {
+                            fallbackPrivate = ip
+                        }
+                    }
+                }
+            }
+            ptr = cur.pointee.ifa_next
+        }
+        return fallbackPrivate
+    }
+
+    private static func isPrivateOrLoopbackIPv4(_ ipHostOrder: UInt32) -> Bool {
+        let a = (ipHostOrder >> 24) & 0xFF
+        let b = (ipHostOrder >> 16) & 0xFF
+        if a == 127 { return true }
+        if a == 10 { return true }
+        if a == 192 && b == 168 { return true }
+        if a == 172 && (16...31).contains(b) { return true }
+        if a == 169 && b == 254 { return true } // peer-to-peer / AWDL link-local AirPlay
+        return false
+    }
+
+    /// Lazily starts a LAN-reachable HTTP/1.1 listener on 0.0.0.0:<ephemeralPort> ONLY when AirPlay is active.
+    public func ensureAirPlayLanRunning() -> (host: String, port: UInt16)? {
+        guard let wifiIp = activeWifiIPv4() else { return nil }
+        stateLock.lock()
+        if airplayServerFd >= 0 && airplayBoundPort > 0 && isAirPlayAccepting {
+            var addr = sockaddr_in()
+            var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let ok = withUnsafeMutablePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                    Darwin.getsockname(airplayServerFd, saPtr, &len) == 0
+                }
+            }
+            if ok {
+                self.airplayLanIp = wifiIp
+                let p = self.airplayBoundPort
+                stateLock.unlock()
+                return (wifiIp, p)
+            }
+            Darwin.close(airplayServerFd)
+            airplayServerFd = -1
+            airplayBoundPort = 0
+            isAirPlayAccepting = false
+        }
+
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            stateLock.unlock()
+            return nil
+        }
+
+        var yes: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+        var sin = sockaddr_in()
+        sin.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        sin.sin_family = sa_family_t(AF_INET)
+        sin.sin_port = 0
+        sin.sin_addr = in_addr(s_addr: UInt32(INADDR_ANY).bigEndian)
+
+        let bindOk = withUnsafePointer(to: &sin) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                Darwin.bind(fd, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindOk == 0, Darwin.listen(fd, 128) == 0 else {
+            Darwin.close(fd)
+            stateLock.unlock()
+            return nil
+        }
+
+        var boundAddr = sockaddr_in()
+        var addrLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let nameOk = withUnsafeMutablePointer(to: &boundAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                Darwin.getsockname(fd, saPtr, &addrLen)
+            }
+        }
+        guard nameOk == 0 else {
+            Darwin.close(fd)
+            stateLock.unlock()
+            return nil
+        }
+
+        let assignedPort = UInt16(bigEndian: boundAddr.sin_port)
+        self.airplayServerFd = fd
+        self.airplayBoundPort = assignedPort
+        self.airplayLanIp = wifiIp
+        self.isAirPlayAccepting = true
+        stateLock.unlock()
+
+        airplayAcceptQueue.async { [weak self] in
+            self?.runAirPlayAcceptLoop(listenFd: fd)
+        }
+        return (wifiIp, assignedPort)
+    }
+
+    public func stopAirPlayLan() {
+        stateLock.lock()
+        let fd = airplayServerFd
+        airplayServerFd = -1
+        airplayBoundPort = 0
+        isAirPlayAccepting = false
+        airplayLanIp = ""
+        stateLock.unlock()
+        if fd >= 0 {
+            Darwin.close(fd)
+        }
+    }
+
+    private func runAirPlayAcceptLoop(listenFd: Int32) {
+        while true {
+            var clientAddr = sockaddr_in()
+            var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let clientFd = withUnsafeMutablePointer(to: &clientAddr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                    Darwin.accept(listenFd, saPtr, &clientLen)
+                }
+            }
+            if clientFd < 0 {
+                let err = errno
+                if err == EINTR { continue }
+                stateLock.lock()
+                if self.airplayServerFd == listenFd {
+                    Darwin.close(listenFd)
+                    self.airplayServerFd = -1
+                    self.airplayBoundPort = 0
+                    self.isAirPlayAccepting = false
+                }
+                stateLock.unlock()
+                return
+            }
+
+            // Security guard: accept AirPlay LAN requests ONLY from private Wi-Fi LAN / link-local / loopback peers
+            let peerIpHost = UInt32(bigEndian: clientAddr.sin_addr.s_addr)
+            guard Self.isPrivateOrLoopbackIPv4(peerIpHost) else {
+                Darwin.close(clientFd)
+                continue
+            }
+
+            var yes: Int32 = 1
+            _ = setsockopt(clientFd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+            var rcvTv = timeval(tv_sec: 20, tv_usec: 0)
+            _ = setsockopt(clientFd, SOL_SOCKET, SO_RCVTIMEO, &rcvTv, socklen_t(MemoryLayout<timeval>.size))
+            var sndTv = timeval(tv_sec: 60, tv_usec: 0)
+            _ = setsockopt(clientFd, SOL_SOCKET, SO_SNDTIMEO, &sndTv, socklen_t(MemoryLayout<timeval>.size))
+
+            Task.detached(priority: .userInitiated) { [weak self] in
+                await self?.handleClientSocket(fd: clientFd, isAirPlayLan: true)
+            }
+        }
+    }
+
+    public enum AirPlayRouteResult: Sendable {
+        case directHttps(URL)
+        case lanBridge(URL)
+        case needsWifi
+    }
+
+    /// Resolves an AirPlay-receiver-reachable playback URL (NEVER 127.0.0.1!):
+    ///  - Tier 1: Direct public HTTPS URL when stream needs no proxy/unwrapping/custom Referer (Cinemas 1,2,4,5,6,8, public Live TV/Sports/MP4/Ok.ru)
+    ///  - Tier 2: Wi-Fi LAN AirPlay Bridge (`http://<en0-ip>:<airplayPort>/proxy/...`) for Film4K Cinema 7 (fake-PNG), Cinema 3 VSMOV, DASH ClearKey Live TV, and custom-Referer streams.
+    public func prepareAirPlayPlayableURL(
+        rawUrl: String,
+        resolvedUrl: String,
+        referer: String = "",
+        userAgent: String = "",
+        origin: String = "",
+        manifestType: String = "",
+        clearKeyHex: String = "",
+        isDash: Bool = false,
+        sessionId: String? = nil,
+        qualityIndex: Int? = nil,
+        targetHeight: Int? = nil,
+        nonce: Int? = nil
+    ) async -> AirPlayRouteResult {
+        let target = resolvedUrl.isEmpty ? rawUrl : resolvedUrl
+        let lower = target.lowercased()
+        let hasCustomHeaders = !referer.isEmpty || !origin.isEmpty || !userAgent.isEmpty
+        let isFilm4k = lower.contains("provider=film4k") || lower.contains("film4k")
+        let isVsmov = lower.contains("/getlink/vsmov-play") || lower.contains("streamvsmov")
+        let isDashLike = isDash
+            || !clearKeyHex.isEmpty
+            || manifestType.lowercased() == "mpd"
+            || manifestType.lowercased() == "dash"
+            || lower.contains(".mpd")
+            || lower.contains("/mpd.php")
+            || lower.contains("dash_drm")
+
+        // Tier 1a: Direct progressive MP4/MOV/Audio with no custom headers
+        let pathNoQuery = URL(string: target)?.path.lowercased() ?? lower
+        let isDirectMediaExt = pathNoQuery.hasSuffix(".mp4")
+            || pathNoQuery.hasSuffix(".m4v")
+            || pathNoQuery.hasSuffix(".mov")
+            || pathNoQuery.hasSuffix(".mp3")
+            || pathNoQuery.hasSuffix(".aac")
+            || pathNoQuery.hasSuffix(".m4a")
+        if isDirectMediaExt && !hasCustomHeaders && !BackendClient.isBackendHost(URL(string: target)?.host) {
+            if let direct = URL(string: target), direct.scheme?.lowercased() == "https" {
+                return .directHttps(direct)
+            }
+        }
+
+        // Tier 1b: Direct public HTTPS HLS streams without fake-PNG / DASH / Referer / VSMOV / Film4K
+        if !isDashLike && !isFilm4k && !isVsmov && !hasCustomHeaders {
+            // Resolve Ok.ru highlight to its direct public HLS master URL if available
+            if let okId = OkruHighlightResolver.extractOkruId(from: target),
+               let okHls = await OkruHighlightResolver.shared.tryResolveMasterHls(okruId: okId),
+               let u = URL(string: okHls.finalUrl),
+               u.scheme?.lowercased() == "https",
+               !okHls.manifestText.lowercased().contains(".png") {
+                return .directHttps(u)
+            }
+
+            // Resolve Worker 302 redirect (e.g. /getlink/extra-play.m3u8 for HiHi/NP/CoBe or /getlink/sport-play.m3u8)
+            // to its public CDN HTTPS .m3u8 URL whenever it needs no PNG unwrapping!
+            if let u = URL(string: target), BackendClient.isBackendHost(u.host) {
+                if let (data, resp) = try? await fetchUpstreamWithRetry(
+                    targetUrl: target,
+                    referer: "",
+                    userAgent: "",
+                    origin: "",
+                    rangeHeader: nil
+                ), (200..<300).contains(resp.statusCode),
+                   let finalU = resp.url,
+                   finalU.scheme?.lowercased() == "https",
+                   !BackendClient.isBackendHost(finalU.host) {
+                    let bodyText = String(data: data, encoding: .utf8) ?? ""
+                    let looksCleanHls = bodyText.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("#EXTM3U")
+                        && !bodyText.lowercased().contains(".png")
+                        && !bodyText.lowercased().contains(".jpg")
+                    if looksCleanHls {
+                        return .directHttps(finalU)
+                    }
+                }
+            } else if let u = URL(string: target),
+                      u.scheme?.lowercased() == "https",
+                      (lower.contains(".m3u8") || !isDashLike) {
+                // Quick sanity check that public HTTPS HLS does not disguise segments as PNG
+                if let (data, resp) = try? await fetchUpstreamWithRetry(
+                    targetUrl: target,
+                    referer: "",
+                    userAgent: "",
+                    origin: "",
+                    rangeHeader: nil
+                ), (200..<300).contains(resp.statusCode) {
+                    let finalU = resp.url ?? u
+                    let bodyText = String(data: data, encoding: .utf8) ?? ""
+                    if bodyText.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("#EXTM3U"),
+                       !bodyText.lowercased().contains(".png") {
+                        return .directHttps(finalU)
+                    }
+                }
+            }
+        }
+
+        // Tier 2: Wi-Fi LAN AirPlay Bridge (Cinema 7 4K fake-PNG, Cinema 3 VSMOV, DASH ClearKey Live TV, Referer streams)
+        guard let lan = ensureAirPlayLanRunning() else {
+            return .needsWifi
+        }
+        let lanOrigin = "http://\(lan.host):\(lan.port)"
+        let route = isDashLike ? "/proxy/dash-master.m3u8" : "/proxy/master.m3u8"
+        guard let lanUrl = buildProxyURL(
+            route: route,
+            targetUrl: target,
+            referer: referer,
+            userAgent: userAgent,
+            origin: origin,
+            clearKeyHex: clearKeyHex,
+            isPlaylistHint: true,
+            sessionId: sessionId,
+            qualityIndex: qualityIndex,
+            targetHeight: targetHeight,
+            nonce: nonce,
+            proxyOrigin: lanOrigin
+        ) else {
+            return .needsWifi
+        }
+        return .lanBridge(lanUrl)
     }
 
     // MARK: - Smart Playable URL Builder & Preflight
@@ -321,12 +636,17 @@ public final class LocalProxyServer: @unchecked Sendable {
         if !origin.isEmpty { req.setValue(origin, forHTTPHeaderField: "Origin") }
         req.setValue(userAgent.isEmpty ? Film4kResolver.browserUA : userAgent, forHTTPHeaderField: "User-Agent")
         if BackendClient.isBackendHost(url.host) {
-            req.setValue(KeychainStore.shared.getOrCreateDeviceId(), forHTTPHeaderField: "X-Device")
+            let devId = KeychainStore.shared.getOrCreateDeviceId()
+            req.setValue(devId, forHTTPHeaderField: "X-Device")
             let tok = await BackendClient.shared.currentToken()
             if !tok.isEmpty { req.setValue(tok, forHTTPHeaderField: "X-Access-Token") }
+            AppProofSigner.shared.sign(request: &req, deviceId: devId)
         }
         do {
             let (asyncBytes, resp) = try await session.bytes(for: req)
+            if BackendClient.isBackendHost(url.host) {
+                AppProofSigner.shared.syncFromResponse(resp)
+            }
             let finalUrl = resp.url?.absoluteString ?? rawUrl
             let lowerFinal = finalUrl.lowercased()
             let ct = (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
@@ -370,11 +690,18 @@ public final class LocalProxyServer: @unchecked Sendable {
         sessionId: String? = nil,
         qualityIndex: Int? = nil,
         targetHeight: Int? = nil,
-        nonce: Int? = nil
+        nonce: Int? = nil,
+        proxyOrigin: String? = nil
     ) -> URL? {
-        ensureRunning()
-        let p = self.port
-        guard p > 0 else { return URL(string: targetUrl) }
+        let baseOrigin: String
+        if let customOrigin = proxyOrigin, !customOrigin.isEmpty {
+            baseOrigin = customOrigin
+        } else {
+            ensureRunning()
+            let p = self.port
+            guard p > 0 else { return URL(string: targetUrl) }
+            baseOrigin = "http://127.0.0.1:\(p)"
+        }
 
         let pathExt: String
         if let r = route {
@@ -383,7 +710,7 @@ public final class LocalProxyServer: @unchecked Sendable {
             pathExt = "/proxy/master.m3u8"
         } else {
             let low = targetUrl.lowercased()
-            if low.contains(".vtt") { pathExt = "/proxy/sub.vtt" }
+            if low.contains(".vtt") || low.contains(".srt") || low.contains("format=vtt") || low.contains("format=srt") { pathExt = "/proxy/sub.vtt" }
             else if low.contains(".m4s") { pathExt = "/proxy/seg.m4s" }
             else if low.contains(".mp4") { pathExt = "/proxy/seg.mp4" }
             else if low.contains(".ts") { pathExt = "/proxy/seg.ts" }
@@ -402,7 +729,7 @@ public final class LocalProxyServer: @unchecked Sendable {
         if let qh = targetHeight, qh > 0 { qParts.append("qh=\(qh)") }
         if let rn = nonce, rn > 0 { qParts.append("rn=\(rn)") }
 
-        return URL(string: "http://127.0.0.1:\(p)\(pathExt)?\(qParts.joined(separator: "&"))")
+        return URL(string: "\(baseOrigin)\(pathExt)?\(qParts.joined(separator: "&"))")
     }
 
     // MARK: - YouTube Adaptive fMP4 -> HLS v7 BYTERANGE Registry
@@ -450,7 +777,7 @@ public final class LocalProxyServer: @unchecked Sendable {
 
     // MARK: - Client Socket Handling
 
-    private func handleClientSocket(fd: Int32) async {
+    private func handleClientSocket(fd: Int32, isAirPlayLan: Bool = false) async {
         defer {
             Darwin.shutdown(fd, SHUT_WR)
             Darwin.close(fd)
@@ -477,6 +804,22 @@ public final class LocalProxyServer: @unchecked Sendable {
                 let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
                 reqHeaders[k] = v
             }
+        }
+
+        // Compute the proxyOrigin so LAN AirPlay playlists ALWAYS emit http://<wifi-ip>:<airplayPort> (NEVER 127.0.0.1!)
+        let proxyOrigin: String?
+        if isAirPlayLan {
+            if let hostHdr = reqHeaders["host"]?.trimmingCharacters(in: .whitespacesAndNewlines), !hostHdr.isEmpty {
+                proxyOrigin = "http://\(hostHdr)"
+            } else {
+                stateLock.lock()
+                let ip = airplayLanIp
+                let apPort = airplayBoundPort
+                stateLock.unlock()
+                proxyOrigin = (!ip.isEmpty && apPort > 0) ? "http://\(ip):\(apPort)" : nil
+            }
+        } else {
+            proxyOrigin = nil
         }
 
         guard let parsedReq = parseProxyQuery(rawTarget: rawTarget) else {
@@ -506,8 +849,8 @@ public final class LocalProxyServer: @unchecked Sendable {
                     sendPacket(fd: fd, status: 404, statusText: "Not Found", contentType: "text/plain", body: Data("YT bundle expired".utf8))
                     return
                 }
-                let p = self.port
-                let audioMediaUrl = "http://127.0.0.1:\(p)/proxy/yt-media.m3u8?ytk=\(ytKey)&itag=\(bundle.audioTrack.itag)"
+                let ytBase = proxyOrigin ?? "http://127.0.0.1:\(self.port)"
+                let audioMediaUrl = "\(ytBase)/proxy/yt-media.m3u8?ytk=\(ytKey)&itag=\(bundle.audioTrack.itag)"
                 var lines: [String] = [
                     "#EXTM3U",
                     "#EXT-X-VERSION:7",
@@ -515,7 +858,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                     "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"yt-audio\",NAME=\"Audio\",DEFAULT=YES,AUTOSELECT=YES,URI=\"\(audioMediaUrl)\""
                 ]
                 for v in bundle.videoTracks {
-                    let videoMediaUrl = "http://127.0.0.1:\(p)/proxy/yt-media.m3u8?ytk=\(ytKey)&itag=\(v.itag)"
+                    let videoMediaUrl = "\(ytBase)/proxy/yt-media.m3u8?ytk=\(ytKey)&itag=\(v.itag)"
                     let bw = max(1, v.bandwidth + bundle.audioTrack.bandwidth)
                     let resAttr = (v.width > 0 && v.height > 0) ? ",RESOLUTION=\(v.width)x\(v.height)" : ""
                     let codecsAttr: String
@@ -588,7 +931,8 @@ public final class LocalProxyServer: @unchecked Sendable {
                       let mediaProxyUrl = buildProxyURL(
                           route: "/proxy/video.mp4",
                           targetUrl: track.url.absoluteString,
-                          userAgent: bundle.userAgent
+                          userAgent: bundle.userAgent,
+                          proxyOrigin: proxyOrigin
                       )?.absoluteString else {
                     sendPacket(fd: fd, status: 502, statusText: "Bad Gateway", contentType: "text/plain", body: Data("Empty sidx".utf8))
                     return
@@ -635,7 +979,8 @@ public final class LocalProxyServer: @unchecked Sendable {
                         userAgent: ua,
                         origin: origin,
                         clearKeyHex: clearKeyHex,
-                        dashRepId: repId
+                        dashRepId: repId,
+                        proxyOrigin: proxyOrigin
                     )?.absoluteString ?? ""
                 }
                 let processed = processMasterQualities(manifest: rawMaster, sessionId: sessionId, qualityIndex: qualityIndex, targetHeight: targetHeight)
@@ -668,7 +1013,8 @@ public final class LocalProxyServer: @unchecked Sendable {
                             userAgent: ua,
                             origin: origin,
                             clearKeyHex: clearKeyHex,
-                            trackKey: tk
+                            trackKey: tk,
+                            proxyOrigin: proxyOrigin
                         )?.absoluteString ?? initAbs
                     },
                     makeSegUrl: { segAbs in
@@ -679,7 +1025,8 @@ public final class LocalProxyServer: @unchecked Sendable {
                             userAgent: ua,
                             origin: origin,
                             clearKeyHex: clearKeyHex,
-                            trackKey: tk
+                            trackKey: tk,
+                            proxyOrigin: proxyOrigin
                         )?.absoluteString ?? segAbs
                     }
                 )
@@ -743,12 +1090,21 @@ public final class LocalProxyServer: @unchecked Sendable {
                 let f4kOrigin = await BackendClient.shared.currentFilm4kOrigin()
                 let resolved = try await Film4kResolver.shared.resolveFilteredMasterM3u8(origin: f4kOrigin, slug: slug, ep: ep)
                 let processed = processMasterQualities(manifest: resolved.manifest, sessionId: sessionId, qualityIndex: qualityIndex, targetHeight: targetHeight)
+                emitSubtitlesIfMaster(
+                    manifest: processed,
+                    baseUrl: resolved.finalUrl,
+                    referer: "\(f4kOrigin)/",
+                    origin: f4kOrigin,
+                    userAgent: Film4kResolver.browserUA,
+                    sessionId: sessionId
+                )
                 let rewritten = rewriteHlsPlaylist(
                     processed,
                     baseUrl: resolved.finalUrl,
                     referer: "\(f4kOrigin)/",
                     userAgent: Film4kResolver.browserUA,
-                    origin: f4kOrigin
+                    origin: f4kOrigin,
+                    proxyOrigin: proxyOrigin
                 )
                 let body = Data(rewritten.utf8)
                 sendPacket(fd: fd, status: 200, statusText: "OK", contentType: "application/vnd.apple.mpegurl; charset=utf-8", body: method == "HEAD" ? Data() : body, explicitContentLength: body.count)
@@ -759,12 +1115,21 @@ public final class LocalProxyServer: @unchecked Sendable {
             if let okruId = OkruHighlightResolver.extractOkruId(from: targetUrl),
                let okHls = await OkruHighlightResolver.shared.tryResolveMasterHls(okruId: okruId) {
                 let processed = processMasterQualities(manifest: okHls.manifestText, sessionId: sessionId, qualityIndex: qualityIndex, targetHeight: targetHeight)
+                emitSubtitlesIfMaster(
+                    manifest: processed,
+                    baseUrl: okHls.finalUrl,
+                    referer: "",
+                    origin: "",
+                    userAgent: okHls.userAgent,
+                    sessionId: sessionId
+                )
                 let rewritten = rewriteHlsPlaylist(
                     processed,
                     baseUrl: okHls.finalUrl,
                     referer: "",
                     userAgent: okHls.userAgent,
-                    origin: ""
+                    origin: "",
+                    proxyOrigin: proxyOrigin
                 )
                 let body = Data(rewritten.utf8)
                 sendPacket(fd: fd, status: 200, statusText: "OK", contentType: "application/vnd.apple.mpegurl; charset=utf-8", body: method == "HEAD" ? Data() : body, explicitContentLength: body.count)
@@ -843,7 +1208,8 @@ public final class LocalProxyServer: @unchecked Sendable {
                         userAgent: ua,
                         origin: origin,
                         clearKeyHex: clearKeyHex,
-                        dashRepId: repId
+                        dashRepId: repId,
+                        proxyOrigin: proxyOrigin
                     )?.absoluteString ?? ""
                 }
                 let processed = processMasterQualities(manifest: rawMaster, sessionId: sessionId, qualityIndex: qualityIndex, targetHeight: targetHeight)
@@ -877,6 +1243,16 @@ public final class LocalProxyServer: @unchecked Sendable {
             let looksLikeM3u8 = isLikelyM3u8(data: outData, url: finalUrl, contentType: contentType)
             if looksLikeM3u8, let manifestStr = String(data: outData, encoding: .utf8) {
                 let processed = processMasterQualities(manifest: manifestStr, sessionId: sessionId, qualityIndex: qualityIndex, targetHeight: targetHeight)
+                if processed.contains("#EXT-X-MEDIA:") && processed.contains("TYPE=SUBTITLES") {
+                    emitSubtitlesIfMaster(
+                        manifest: processed,
+                        baseUrl: finalUrl,
+                        referer: referer,
+                        origin: origin,
+                        userAgent: ua,
+                        sessionId: sessionId
+                    )
+                }
                 if !processed.contains("#EXT-X-STREAM-INF:") && processed.contains("#EXTINF:") {
                     let lowRef = referer.lowercased()
                     let lowFinal = finalUrl.lowercased()
@@ -889,10 +1265,24 @@ public final class LocalProxyServer: @unchecked Sendable {
                     baseUrl: finalUrl,
                     referer: referer,
                     userAgent: ua,
-                    origin: origin
+                    origin: origin,
+                    proxyOrigin: proxyOrigin
                 )
                 outData = Data(rewritten.utf8)
                 contentType = "application/vnd.apple.mpegurl; charset=utf-8"
+                sendPacket(fd: fd, status: 200, statusText: "OK", contentType: contentType, body: method == "HEAD" ? Data() : outData, explicitContentLength: outData.count)
+                return
+            }
+
+            // Clean & normalize WebVTT / SRT subtitle responses (Cinema 3 VSMOV & Cinema 7 Film4K BOM/SRT/promo cleanup)
+            let isVttRoute = path == "/proxy/sub.vtt"
+                || contentType.lowercased().contains("text/vtt")
+                || finalUrl.lowercased().contains(".vtt")
+                || finalUrl.lowercased().contains("format=vtt")
+            if isVttRoute, let subRaw = String(data: outData, encoding: .utf8) ?? String(data: outData, encoding: .isoLatin1) {
+                let cleaned = WebVttParser.cleanVttText(subRaw)
+                outData = Data(cleaned.utf8)
+                contentType = "text/vtt; charset=utf-8"
                 sendPacket(fd: fd, status: 200, statusText: "OK", contentType: contentType, body: method == "HEAD" ? Data() : outData, explicitContentLength: outData.count)
                 return
             }
@@ -1504,6 +1894,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                 header += "Content-Range: \(cr)\r\n"
             }
             header += "Accept-Ranges: bytes\r\n"
+            header += "Access-Control-Allow-Origin: *\r\n"
             header += "Cache-Control: no-store\r\n"
             header += "Connection: close\r\n\r\n"
 
@@ -1555,8 +1946,9 @@ public final class LocalProxyServer: @unchecked Sendable {
 
         var lastErr: Error?
         var refreshedTokenOnce = false
+        var retriedClockOnce = false
 
-        for attempt in 0..<2 {
+        for attempt in 0..<3 {
             var req = URLRequest(url: attemptUrl)
             req.httpMethod = "GET"
             req.timeoutInterval = attempt == 0 ? 15 : 22
@@ -1568,16 +1960,28 @@ public final class LocalProxyServer: @unchecked Sendable {
             }
             let isBackend = BackendClient.isBackendHost(attemptUrl.host)
             if isBackend {
-                req.setValue(KeychainStore.shared.getOrCreateDeviceId(), forHTTPHeaderField: "X-Device")
+                let devId = KeychainStore.shared.getOrCreateDeviceId()
+                req.setValue(devId, forHTTPHeaderField: "X-Device")
                 let tok = await BackendClient.shared.currentToken()
                 if !tok.isEmpty { req.setValue(tok, forHTTPHeaderField: "X-Access-Token") }
+                AppProofSigner.shared.sign(request: &req, deviceId: devId)
             }
 
             do {
                 let (data, resp) = try await session.data(for: req)
+                if isBackend { AppProofSigner.shared.syncFromResponse(resp) }
                 guard let http = resp as? HTTPURLResponse else { throw URLError(.badServerResponse) }
                 if (200..<300).contains(http.statusCode) {
                     return (data, http)
+                }
+                if isBackend && http.statusCode == 403 && !retriedClockOnce,
+                   let txt = String(data: data, encoding: .utf8), txt.contains("proof_clock_skew") {
+                    retriedClockOnce = true
+                    if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       let srv = (obj["serverTime"] as? NSNumber)?.int64Value {
+                        AppProofSigner.shared.syncServerTime(srv)
+                    }
+                    continue
                 }
                 if isBackend && (http.statusCode == 401 || http.statusCode == 403) && !refreshedTokenOnce {
                     refreshedTokenOnce = true
@@ -1836,9 +2240,44 @@ public final class LocalProxyServer: @unchecked Sendable {
         return (preamble + picked.lines).joined(separator: "\n") + "\n"
     }
 
+    // MARK: - Master HLS Subtitle Track Emission (Custom Viewport-Anchored Letterbox Subtitles)
+
+    private func emitSubtitlesIfMaster(
+        manifest: String,
+        baseUrl: String,
+        referer: String,
+        origin: String,
+        userAgent: String,
+        sessionId: String?
+    ) {
+        guard let sid = sessionId, !sid.isEmpty else { return }
+        let tracks = WebVttParser.extractSubtitleTracks(
+            fromMasterManifest: manifest,
+            baseUrl: baseUrl,
+            referer: referer,
+            origin: origin,
+            userAgent: userAgent
+        )
+        guard !tracks.isEmpty else { return }
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(
+                name: Self.subtitlesDetectedNotification,
+                object: nil,
+                userInfo: ["sid": sid, "subtitles": tracks]
+            )
+        }
+    }
+
     // MARK: - HLS Rewriter
 
-    public func rewriteHlsPlaylist(_ text: String, baseUrl: String, referer: String, userAgent: String, origin: String) -> String {
+    public func rewriteHlsPlaylist(
+        _ text: String,
+        baseUrl: String,
+        referer: String,
+        userAgent: String,
+        origin: String,
+        proxyOrigin: String? = nil
+    ) -> String {
         guard let base = URL(string: baseUrl) else { return text }
         let lines = text.replacingOccurrences(of: "\r\n", with: "\n").split(separator: "\n", omittingEmptySubsequences: false).map { String($0) }
         let isFmp4Playlist = text.contains("#EXT-X-MAP:")
@@ -1855,19 +2294,33 @@ public final class LocalProxyServer: @unchecked Sendable {
                 expectingStreamInfUri = false
                 if let resolved = URL(string: trimmed, relativeTo: base)?.absoluteString {
                     let low = resolved.lowercased()
+                    // Cinema 3 VSMOV uses /getlink/vsmov-play.m3u8?...&sub=vi&format=vtt — detect subtitle BEFORE /getlink/!
+                    let isSubtitleSeg = low.contains(".vtt")
+                        || low.contains(".srt")
+                        || low.contains("format=vtt")
+                        || low.contains("format=srt")
                     // Critical for AVPlayer (especially Ok.ru /vkuser.net highlights whose variant URI ends with "/video/"):
                     // ANY URI immediately following #EXT-X-STREAM-INF MUST use a .m3u8 path extension!
-                    let isChildPlaylist = forceChildPlaylist
+                    let isChildPlaylist = !isSubtitleSeg && (
+                        forceChildPlaylist
                         || low.contains(".m3u8")
                         || trimmed.lowercased().contains(".m3u8")
                         || low.contains("/getlink/")
+                    )
                     let route: String
-                    if isChildPlaylist { route = "/proxy/playlist.m3u8" }
-                    else if low.contains(".vtt") { route = "/proxy/sub.vtt" }
+                    if isSubtitleSeg { route = "/proxy/sub.vtt" }
+                    else if isChildPlaylist { route = "/proxy/playlist.m3u8" }
                     else if isFmp4Playlist || low.contains(".m4s") { route = "/proxy/seg.m4s" }
                     else if low.contains(".mp4") { route = "/proxy/seg.mp4" }
                     else { route = "/proxy/seg.ts" }
-                    if let proxied = buildProxyURL(route: route, targetUrl: resolved, referer: referer, userAgent: userAgent, origin: origin) {
+                    if let proxied = buildProxyURL(
+                        route: route,
+                        targetUrl: resolved,
+                        referer: referer,
+                        userAgent: userAgent,
+                        origin: origin,
+                        proxyOrigin: proxyOrigin
+                    ) {
                         out.append(proxied.absoluteString)
                         continue
                     }
@@ -1885,14 +2338,28 @@ public final class LocalProxyServer: @unchecked Sendable {
             }
 
             if line.contains("URI=\"") {
-                line = rewriteUriAttr(in: line, base: base, referer: referer, userAgent: userAgent, origin: origin)
+                line = rewriteUriAttr(
+                    in: line,
+                    base: base,
+                    referer: referer,
+                    userAgent: userAgent,
+                    origin: origin,
+                    proxyOrigin: proxyOrigin
+                )
             }
             out.append(line)
         }
         return out.joined(separator: "\n") + "\n"
     }
 
-    private func rewriteUriAttr(in line: String, base: URL, referer: String, userAgent: String, origin: String) -> String {
+    private func rewriteUriAttr(
+        in line: String,
+        base: URL,
+        referer: String,
+        userAgent: String,
+        origin: String,
+        proxyOrigin: String? = nil
+    ) -> String {
         let ns = line as NSString
         let matches = Self.uriAttrRe.matches(in: line, range: NSRange(location: 0, length: ns.length))
         guard !matches.isEmpty else { return line }
@@ -1906,12 +2373,27 @@ public final class LocalProxyServer: @unchecked Sendable {
             let rawUri = ns.substring(with: m.range(at: 1))
             if rawUri.lowercased().hasPrefix("data:") { continue }
             guard let resolved = URL(string: rawUri, relativeTo: base)?.absoluteString else { continue }
+            let lowRes = resolved.lowercased()
             let route: String
-            if isMediaTag || resolved.lowercased().contains(".m3u8") { route = "/proxy/playlist.m3u8" }
-            else if isMapTag { route = "/proxy/seg.mp4" }
-            else if isKeyTag { route = "/proxy/key.bin" }
-            else { route = "/proxy/media" }
-            if let proxied = buildProxyURL(route: route, targetUrl: resolved, referer: referer, userAgent: userAgent, origin: origin),
+            if lowRes.contains("format=vtt") || lowRes.contains("format=srt") || lowRes.hasSuffix(".vtt") || lowRes.hasSuffix(".srt") {
+                route = "/proxy/sub.vtt"
+            } else if isMediaTag || lowRes.contains(".m3u8") {
+                route = "/proxy/playlist.m3u8"
+            } else if isMapTag {
+                route = "/proxy/seg.mp4"
+            } else if isKeyTag {
+                route = "/proxy/key.bin"
+            } else {
+                route = "/proxy/media"
+            }
+            if let proxied = buildProxyURL(
+                route: route,
+                targetUrl: resolved,
+                referer: referer,
+                userAgent: userAgent,
+                origin: origin,
+                proxyOrigin: proxyOrigin
+            ),
                let r = Range(m.range(at: 0), in: result) {
                 result.replaceSubrange(r, with: "URI=\"\(proxied.absoluteString)\"")
             }
@@ -2094,6 +2576,7 @@ public final class LocalProxyServer: @unchecked Sendable {
         var header = "HTTP/1.1 \(status) \(statusText)\r\n"
         header += "Content-Type: \(contentType)\r\n"
         header += "Content-Length: \(len)\r\n"
+        header += "Access-Control-Allow-Origin: *\r\n"
         header += "Cache-Control: no-store\r\n"
         header += "Connection: close\r\n"
         for (k, v) in extraHeaders {

@@ -21,10 +21,16 @@ struct LuXuBuTVApp: App {
     private func configureAudioSession() {
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .moviePlayback, options: [])
+            try session.setCategory(.playback, mode: .moviePlayback, policy: .longFormVideo, options: [])
             try session.setActive(true)
         } catch {
-            // Non-fatal
+            do {
+                let session = AVAudioSession.sharedInstance()
+                try session.setCategory(.playback, mode: .moviePlayback, options: [])
+                try session.setActive(true)
+            } catch {
+                // Non-fatal
+            }
         }
     }
 }
@@ -39,10 +45,7 @@ struct RootContainerView: View {
 
             if appState.isLoading && appState.sources.isEmpty {
                 VStack(spacing: 18) {
-                    Image("LuXuBuLogo")
-                        .resizable()
-                        .scaledToFit()
-                        .frame(height: 54)
+                    BrandedLogoView(height: 54)
                     ProgressView()
                         .tint(LxbTheme.accentCyan)
                         .scaleEffect(1.2)

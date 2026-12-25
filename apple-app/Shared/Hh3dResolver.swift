@@ -428,6 +428,11 @@ public final class Hh3dResolver: @unchecked Sendable {
 
     private let lock = NSLock()
     private var _ticketUrl: String
+    private var _forceGateway: Bool = false
+    private var _blockedServerPatterns: [String] = ["tik*", "vip4k", "vip4ktm", "v1"]
+    private var _blockedEmbedPatterns: [String] = ["streamfree.vip/embed/vt/"]
+    private static let kBlockedServerPatternsKey = "lxb_hh3d_blocked_server_patterns_v1"
+    private static let kBlockedEmbedPatternsKey = "lxb_hh3d_blocked_embed_patterns_v1"
     private var _nguoncOrigin: String
     private var _nguoncTicketUrl: String
     // Movie-keyed LRU cache (up to 32 movies, unlimited episodes per movie so 400-714+ ep series never evict Ep 1/2/3!)
@@ -447,6 +452,12 @@ public final class Hh3dResolver: @unchecked Sendable {
         self._ticketUrl = KeychainStore.shared.persistedHh3dTicketUrl
         self._nguoncOrigin = KeychainStore.shared.persistedNguoncOrigin
         self._nguoncTicketUrl = KeychainStore.shared.persistedNguoncTicketUrl
+        if let savedSrv = UserDefaults.standard.stringArray(forKey: Self.kBlockedServerPatternsKey), !savedSrv.isEmpty {
+            self._blockedServerPatterns = Array(savedSrv.prefix(20))
+        }
+        if let savedEmb = UserDefaults.standard.stringArray(forKey: Self.kBlockedEmbedPatternsKey), !savedEmb.isEmpty {
+            self._blockedEmbedPatterns = Array(savedEmb.prefix(20))
+        }
     }
 
     // MARK: - Direct Top-Level Embed Helpers (streamc.xyz / NguonC)
@@ -491,7 +502,32 @@ public final class Hh3dResolver: @unchecked Sendable {
     }
 
     public func updateConfig(_ cfg: [String: Any]?) {
-        guard let cfg, let rawSites = cfg["sites"] as? [[String: Any]] else { return }
+        guard let cfg else { return }
+        lock.lock()
+        if let fg = cfg["forceGateway"] as? Bool {
+            _forceGateway = fg
+        }
+        if let rawSrv = cfg["blockedServerPatterns"] as? [Any] {
+            let parsed = rawSrv.compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty }
+            if !parsed.isEmpty {
+                let capped = Array(parsed.prefix(20))
+                _blockedServerPatterns = capped
+                UserDefaults.standard.set(capped, forKey: Self.kBlockedServerPatternsKey)
+            }
+        }
+        if let rawEmb = cfg["blockedEmbedPatterns"] as? [Any] {
+            let parsed = rawEmb.compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty }
+            if !parsed.isEmpty {
+                let capped = Array(parsed.prefix(20))
+                _blockedEmbedPatterns = capped
+                UserDefaults.standard.set(capped, forKey: Self.kBlockedEmbedPatternsKey)
+            }
+        }
+        lock.unlock()
+
+        guard let rawSites = cfg["sites"] as? [[String: Any]] else { return }
         var nextSites: [Hh3dSiteInfo] = []
         var seenIds = Set<String>()
         for s in rawSites {
@@ -510,6 +546,21 @@ public final class Hh3dResolver: @unchecked Sendable {
         _sites = nextSites
         lock.unlock()
         KeychainStore.shared.persistedHh3dSites = nextSites
+    }
+
+    public func isForceGatewayEnabled() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return _forceGateway
+    }
+
+    public func currentBlockedServerPatterns() -> [String] {
+        lock.lock(); defer { lock.unlock() }
+        return _blockedServerPatterns
+    }
+
+    public func currentBlockedEmbedPatterns() -> [String] {
+        lock.lock(); defer { lock.unlock() }
+        return _blockedEmbedPatterns
     }
 
     public func updateNguoncTicketUrl(_ url: String) {
@@ -671,12 +722,15 @@ public final class Hh3dResolver: @unchecked Sendable {
             }
         }
         var bestType = ""
+        var bestDead = Int.max
         var bestAudio = Int.max
         var bestHealth = Int.max
         for s in servers where !s.type.isEmpty {
-            let audio = (isVietnameseVoiceoverOrDubbed(s.label) || isVietnameseVoiceoverOrDubbed(s.type)) ? 0 : 1
             let health = serverHealthRank(type: s.type, label: s.label)
-            if audio < bestAudio || (audio == bestAudio && health < bestHealth) {
+            let isDead = health >= 2 ? 1 : 0
+            let audio = (isVietnameseVoiceoverOrDubbed(s.label) || isVietnameseVoiceoverOrDubbed(s.type)) ? 0 : 1
+            if isDead < bestDead || (isDead == bestDead && (audio < bestAudio || (audio == bestAudio && health < bestHealth))) {
+                bestDead = isDead
                 bestAudio = audio
                 bestHealth = health
                 bestType = s.type
@@ -687,6 +741,49 @@ public final class Hh3dResolver: @unchecked Sendable {
 
     private static let v2WordRe = try! NSRegularExpression(pattern: #"(?:^|[^a-z0-9])v2(?:[^a-z0-9]|$)"#, options: .caseInsensitive)
     private static let v1WordRe = try! NSRegularExpression(pattern: #"(?:^|[^a-z0-9])v1(?:[^a-z0-9]|$)"#, options: .caseInsensitive)
+
+    private static func matchesServerPattern(baseType: String, normLabel: String, rawPattern: String) -> Bool {
+        let pat = rawPattern.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !pat.isEmpty else { return false }
+        if pat.hasSuffix("*") && !pat.hasPrefix("*") {
+            let prefix = String(pat.dropLast())
+            return !prefix.isEmpty && baseType.hasPrefix(prefix)
+        }
+        if pat.hasPrefix("*") && !pat.hasSuffix("*") {
+            let suffix = String(pat.dropFirst())
+            return !suffix.isEmpty && (baseType.hasSuffix(suffix) || normLabel.hasSuffix(suffix))
+        }
+        if baseType == pat { return true }
+        let escaped = NSRegularExpression.escapedPattern(for: pat)
+        if let re = try? NSRegularExpression(pattern: "(?:^|[^a-z0-9])\(escaped)(?:[^a-z0-9]|$)", options: .caseInsensitive) {
+            let ns = normLabel as NSString
+            return re.firstMatch(in: normLabel, range: NSRange(location: 0, length: ns.length)) != nil
+        }
+        return false
+    }
+
+    public static func isBlockedServer(type: String, label: String) -> Bool {
+        var t = type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if t.hasPrefix("sv"), let colon = t.firstIndex(of: ":") {
+            t = String(t[t.index(after: colon)...])
+        }
+        let lbl = SubtitleSanitizer.foldAsciiLower(label)
+        for pat in shared.currentBlockedServerPatterns() {
+            if matchesServerPattern(baseType: t, normLabel: lbl, rawPattern: pat) {
+                return true
+            }
+        }
+        return false
+    }
+
+    public static func isBlockedEmbedUrl(_ url: String) -> Bool {
+        let low = url.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !low.isEmpty else { return false }
+        for pat in shared.currentBlockedEmbedPatterns() where !pat.isEmpty {
+            if low.contains(pat) { return true }
+        }
+        return false
+    }
 
     /// Scores 3D stream server reliability (lower is better):
     ///   0 = V2 / pro servers (streamfree.vip/embed/v/ — stable HLS)
@@ -699,6 +796,9 @@ public final class Hh3dResolver: @unchecked Sendable {
         }
         let lbl = SubtitleSanitizer.foldAsciiLower(label)
         let lns = lbl as NSString
+        if isBlockedServer(type: type, label: label) {
+            return 2
+        }
         if t == "pro" || t == "pro_tm" || t.hasPrefix("pro_") || t.hasPrefix("pro-")
             || t.hasSuffix("v2") || t.hasSuffix("_v2") || t.hasSuffix("-v2")
             || v2WordRe.firstMatch(in: lbl, range: NSRange(location: 0, length: lns.length)) != nil {
@@ -714,14 +814,23 @@ public final class Hh3dResolver: @unchecked Sendable {
     public static func sortServersByReliability(_ servers: [Hh3dServerOption]) -> [Hh3dServerOption] {
         guard servers.count > 1 else { return servers }
         return servers.enumerated().sorted { a, b in
+            let aRank = serverHealthRank(type: a.element.type, label: a.element.label)
+            let bRank = serverHealthRank(type: b.element.type, label: b.element.label)
+            let aDead = aRank >= 2 ? 1 : 0
+            let bDead = bRank >= 2 ? 1 : 0
+            if aDead != bDead { return aDead < bDead }
             let aDub = (isVietnameseVoiceoverOrDubbed(a.element.label) || isVietnameseVoiceoverOrDubbed(a.element.type)) ? 0 : 1
             let bDub = (isVietnameseVoiceoverOrDubbed(b.element.label) || isVietnameseVoiceoverOrDubbed(b.element.type)) ? 0 : 1
             if aDub != bDub { return aDub < bDub }
-            let aRank = serverHealthRank(type: a.element.type, label: a.element.label)
-            let bRank = serverHealthRank(type: b.element.type, label: b.element.label)
             if aRank != bRank { return aRank < bRank }
             return a.offset < b.offset
         }.map(\.element)
+    }
+
+    public static func filterAndSortServers(_ servers: [Hh3dServerOption]) -> [Hh3dServerOption] {
+        guard !servers.isEmpty else { return [] }
+        let healthy = servers.filter { serverHealthRank(type: $0.type, label: $0.label) < 2 }
+        return sortServersByReliability(healthy.isEmpty ? servers : healthy)
     }
 
     public func buildHalimCompositeServers(
@@ -808,7 +917,8 @@ public final class Hh3dResolver: @unchecked Sendable {
         let movieUrl = rewriteUrl(siteId: siteId, rawUrl: rawMovie)
         guard !movieUrl.isEmpty else { throw URLError(.badURL) }
 
-        if let direct = try? await fetchEpisodesDirect(siteId: siteId, movieUrl: movieUrl), !direct.episodes.isEmpty {
+        if !isForceGatewayEnabled(),
+           let direct = try? await fetchEpisodesDirect(siteId: siteId, movieUrl: movieUrl), !direct.episodes.isEmpty {
             return direct
         }
         return try await fetchEpisodesViaGateway(siteId: siteId, movieUrl: movieUrl)
@@ -832,13 +942,14 @@ public final class Hh3dResolver: @unchecked Sendable {
         epUrl = rewriteUrl(siteId: siteId, rawUrl: epUrl)
         guard !epUrl.isEmpty else { throw URLError(.badURL) }
 
-        if let direct = try? await resolveEmbedDirect(epUrl: epUrl, preferredType: preferredType), !direct.embedUrl.isEmpty {
+        if !isForceGatewayEnabled(),
+           let direct = try? await resolveEmbedDirect(epUrl: epUrl, preferredType: preferredType), !direct.embedUrl.isEmpty {
             return direct
         }
         return try await resolveEmbedViaGateway(siteId: siteId, epUrl: epUrl, preferredType: preferredType)
     }
 
-    private func httpGet(url: String, referer: String? = nil, xhr: Bool = false) async throws -> (String, String) {
+    private func httpGet(url: String, referer: String? = nil, xhr: Bool = false, proofRetried: Bool = false) async throws -> (String, String) {
         guard let u = URL(string: url) else { throw URLError(.badURL) }
         var req = URLRequest(url: u)
         req.httpMethod = "GET"
@@ -847,7 +958,22 @@ public final class Hh3dResolver: @unchecked Sendable {
         req.setValue("vi-VN,vi;q=0.9,en-US;q=0.8", forHTTPHeaderField: "Accept-Language")
         if let referer, !referer.isEmpty { req.setValue(referer, forHTTPHeaderField: "Referer") }
         if xhr { req.setValue("XMLHttpRequest", forHTTPHeaderField: "X-Requested-With") }
+        let isBackend = BackendClient.isBackendHost(u.host)
+        if isBackend {
+            AppProofSigner.shared.sign(request: &req, deviceId: KeychainStore.shared.getOrCreateDeviceId())
+        }
         let (data, resp) = try await session.data(for: req)
+        if isBackend {
+            AppProofSigner.shared.syncFromResponse(resp)
+            if let http = resp as? HTTPURLResponse, http.statusCode == 403 && !proofRetried,
+               let text = String(data: data, encoding: .utf8), text.contains("proof_clock_skew") {
+                if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let srv = (obj["serverTime"] as? NSNumber)?.int64Value {
+                    AppProofSigner.shared.syncServerTime(srv)
+                }
+                return try await httpGet(url: url, referer: referer, xhr: xhr, proofRetried: true)
+            }
+        }
         if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             throw URLError(.badServerResponse)
         }
@@ -1036,17 +1162,19 @@ public final class Hh3dResolver: @unchecked Sendable {
         let playerPhp = rawPhp.isEmpty ? "\(origin)/player/player.php" : resolveRelative(origin: origin, href: rawPhp)
 
         servers = buildHalimCompositeServers(html: html, chapterSt: chapterSt, pageSvNum: svNum, baseServers: servers)
-        servers = Self.sortServersByReliability(servers)
+        servers = Self.filterAndSortServers(servers)
         var chosen = Self.pickPreferredServerType(servers, requested: preferredType)
         if chosen.isEmpty { chosen = "pro" }
 
         var embedUrl = ""
+        var blockedFallbackEmbed = ""
+        var blockedFallbackType = ""
         if html.contains("dox_ajax_player"), !postId.isEmpty, !chapterSt.isEmpty {
             var tryTypes: [String] = [chosen]
             for s in servers where !tryTypes.contains(s.type) {
                 tryTypes.append(s.type)
             }
-            for candType in tryTypes.prefix(4) {
+            for candType in tryTypes.prefix(6) {
                 var ajaxSv = svNum
                 var ajaxType = candType
                 let cNs = candType as NSString
@@ -1066,12 +1194,23 @@ public final class Hh3dResolver: @unchecked Sendable {
                        let (_, ahtml) = try? await httpGet(url: ajaxUrl, referer: finalUrl, xhr: true) {
                         let cand = normalizeEmbed(firstMatch(Self.iframeSrcRe, in: ahtml))
                         if !cand.isEmpty {
+                            if Self.isBlockedEmbedUrl(cand) {
+                                if blockedFallbackEmbed.isEmpty {
+                                    blockedFallbackEmbed = cand
+                                    blockedFallbackType = candType
+                                }
+                                continue
+                            }
                             embedUrl = cand
                             chosen = candType
                             break
                         }
                     }
                 }
+            }
+            if embedUrl.isEmpty && !blockedFallbackEmbed.isEmpty {
+                embedUrl = blockedFallbackEmbed
+                chosen = blockedFallbackType
             }
         }
         if embedUrl.isEmpty {
@@ -1099,13 +1238,18 @@ public final class Hh3dResolver: @unchecked Sendable {
     }
 
     private func resolveEmbedViaGateway(siteId: String, epUrl: String, preferredType: String) async throws -> Hh3dEmbedResolution {
-        let first = try await fetchEmbedFromGatewayOnce(siteId: siteId, epUrl: epUrl, preferredType: preferredType)
-        if preferredType.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !first.servers.isEmpty {
-            let bestType = Self.pickPreferredServerType(first.servers, requested: "")
-            if !bestType.isEmpty && bestType.caseInsensitiveCompare(first.selectedType) != .orderedSame {
-                if let better = try? await fetchEmbedFromGatewayOnce(siteId: siteId, epUrl: epUrl, preferredType: bestType),
-                   !better.embedUrl.isEmpty {
-                    return better
+        let reqClean = preferredType.trimmingCharacters(in: .whitespacesAndNewlines)
+        let first = try await fetchEmbedFromGatewayOnce(siteId: siteId, epUrl: epUrl, preferredType: reqClean)
+        if !first.servers.isEmpty {
+            let selInHealthy = first.servers.contains { $0.type.caseInsensitiveCompare(first.selectedType) == .orderedSame }
+            let selIsDead = Self.serverHealthRank(type: first.selectedType, label: "") >= 2 || Self.isBlockedEmbedUrl(first.embedUrl)
+            if reqClean.isEmpty || !selInHealthy || selIsDead {
+                let bestType = Self.pickPreferredServerType(first.servers, requested: reqClean)
+                if !bestType.isEmpty && (bestType.caseInsensitiveCompare(first.selectedType) != .orderedSame || selIsDead) {
+                    if let better = try? await fetchEmbedFromGatewayOnce(siteId: siteId, epUrl: epUrl, preferredType: bestType),
+                       !better.embedUrl.isEmpty {
+                        return better
+                    }
                 }
             }
         }
@@ -1127,18 +1271,21 @@ public final class Hh3dResolver: @unchecked Sendable {
             throw URLError(.cannotParseResponse)
         }
         let sArr = (obj["servers"] as? [[String: Any]]) ?? []
-        let servers = Self.sortServersByReliability(sArr.compactMap { s -> Hh3dServerOption? in
+        let servers = Self.filterAndSortServers(sArr.compactMap { s -> Hh3dServerOption? in
             guard let t = s["type"] as? String, !t.isEmpty else { return nil }
             return Hh3dServerOption(type: t, label: (s["label"] as? String) ?? t)
         })
         let emb = normalizeEmbed((obj["embedUrl"] as? String) ?? "")
         let directHls = emb.lowercased().contains(".m3u8") ? emb : ((obj["m3u8"] as? String) ?? "")
+        let rawSelected = (obj["selectedType"] as? String) ?? cleanType
+        let validSelected = servers.first(where: { $0.type.caseInsensitiveCompare(rawSelected) == .orderedSame })?.type
+            ?? Self.pickPreferredServerType(servers, requested: cleanType)
         return Hh3dEmbedResolution(
             epUrl: (obj["epUrl"] as? String) ?? epUrl,
             embedUrl: emb,
             directHlsUrl: directHls,
             pageMode: emb.isEmpty || ((obj["pageMode"] as? Bool) ?? false),
-            selectedType: (obj["selectedType"] as? String) ?? cleanType,
+            selectedType: validSelected,
             servers: servers,
             viaFallback: true
         )
@@ -1399,6 +1546,7 @@ public final class Hh3dResolver: @unchecked Sendable {
             lock.unlock()
         }
         guard !svList.isEmpty else { throw URLError(.resourceUnavailable) }
+        svList = Self.filterAndSortServers(svList)
 
         let chosen = Self.pickPreferredServerType(svList, requested: preferredType)
         let chosenOpt = svList.first(where: { $0.type == chosen }) ?? svList[0]

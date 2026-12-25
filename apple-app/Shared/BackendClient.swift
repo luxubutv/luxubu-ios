@@ -323,6 +323,11 @@ public actor BackendClient {
                 if let rev = decoded.catalogRevision, !rev.isEmpty {
                     await updateCatalogRevision(rev)
                 }
+                if let branding = decoded.branding {
+                    await MainActor.run {
+                        BrandingManager.shared.syncFromServer(branding)
+                    }
+                }
                 return decoded
             } catch {
                 lastError = error
@@ -399,6 +404,12 @@ public actor BackendClient {
     private func absorbFilm4kConfig(_ obj: [String: Any]) async {
         if let rev = obj["catalogRevision"] as? String, !rev.isEmpty {
             await updateCatalogRevision(rev)
+        }
+        if let brandObj = obj["branding"] as? [String: Any] {
+            let parsedBrand = AppBrandingPayload.fromDictionary(brandObj)
+            await MainActor.run {
+                BrandingManager.shared.syncFromServer(parsedBrand)
+            }
         }
         if let ori = obj["film4kOrigin"] as? String {
             let trimmed = ori.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
@@ -484,11 +495,15 @@ public actor BackendClient {
                 searchUrl = "https://\(activeHost)/getlink/extra-search.php?provider=\(movieProvider)"
             }
 
+            let logoUrl = ((item["logo"] as? String) ?? (item["iconUrl"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+
             out.append(
                 SourceItem(
                     id: id,
                     name: name,
                     url: rawUrl,
+                    logo: logoUrl,
                     isFilm4k: isFilm4k,
                     isMovie: isMovie,
                     isSports: isSports,
@@ -1282,7 +1297,7 @@ public actor BackendClient {
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         req.timeoutInterval = 5
-        _ = try? await session.data(for: req)
+        _ = try? await sendSignedRequest(req)
     }
 
     public func sendHh3dStatsPing(bytes: Int = 4096) async {
@@ -1306,7 +1321,7 @@ public actor BackendClient {
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         req.timeoutInterval = 5
-        _ = try? await session.data(for: req)
+        _ = try? await sendSignedRequest(req)
     }
 
     public func sendNguoncStatsPing(bytes: Int = 4096) async {
@@ -1330,7 +1345,7 @@ public actor BackendClient {
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         req.timeoutInterval = 5
-        _ = try? await session.data(for: req)
+        _ = try? await sendSignedRequest(req)
     }
 
     private func isJsonError(_ data: Data) -> Bool {
