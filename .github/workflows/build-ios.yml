@@ -24,7 +24,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install prebuilt XcodeGen & ldid (fast)
+      - name: Install prebuilt XcodeGen & ldid (fast, no Homebrew build)
         run: |
           set -e
           curl -fsSL -L https://github.com/yonaskolb/XcodeGen/releases/download/2.42.0/xcodegen.zip -o /tmp/xcodegen.zip
@@ -32,8 +32,13 @@ jobs:
           sudo cp /tmp/xcodegen-dist/xcodegen/bin/xcodegen /usr/local/bin/xcodegen
           sudo mkdir -p /usr/local/share/xcodegen
           sudo cp -R /tmp/xcodegen-dist/xcodegen/share/xcodegen/* /usr/local/share/xcodegen/
-          HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install ldid
+          ARCH=$(uname -m)
+          LDID_BIN="ldid_macosx_${ARCH}"
+          curl -fsSL -L "https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/${LDID_BIN}" -o /tmp/ldid
+          chmod +x /tmp/ldid
+          sudo mv /tmp/ldid /usr/local/bin/ldid
           xcodegen --version
+          ldid 2>&1 | head -n 1 || true
 
       - name: Inject Masked X-App-Proof Shares (Ephem. CI Secret)
         working-directory: apple-app
