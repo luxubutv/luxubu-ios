@@ -35,6 +35,8 @@ public final class KeychainStore: @unchecked Sendable {
     private let kNguoncTicketUrl = "lxb_nguonc_ticket_url"
     private let kAuthorizedSourceIds = "lxb_authorized_source_ids"
     private let kAuthorizedMovieProviders = "lxb_authorized_movie_providers"
+    private let kCustomSources = "lxb_custom_sources_v1"
+    private let kMaxCustomSources = 30
     private let kMaxResumeEntries = 200
     private let kMaxRecentEntries = 80
 
@@ -151,6 +153,124 @@ public final class KeychainStore: @unchecked Sendable {
             defer { lock.unlock() }
             defaults.set(newValue.rawValue, forKey: kServerMode)
         }
+    }
+
+    // MARK: - Local Custom M3U Sources (Android / Windows / Tizen / webOS Parity)
+
+    public static func isValidCustomSourceUrl(_ raw: String) -> Bool {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty, s.count <= 2048 else { return false }
+        let low = s.lowercased()
+        guard low.hasPrefix("http://") || low.hasPrefix("https://") else { return false }
+        guard let u = URL(string: s),
+              let scheme = u.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = u.host, !host.isEmpty else {
+            return false
+        }
+        return !BackendClient.isBackendHost(host)
+    }
+
+    public func loadCustomSources() -> [SourceItem] {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let data = defaults.data(forKey: kCustomSources),
+              let list = try? JSONDecoder().decode([SourceItem].self, from: data) else {
+            return []
+        }
+        var out: [SourceItem] = []
+        var seen = Set<String>()
+        for item in list where out.count < kMaxCustomSources {
+            let trimmedName = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedUrl = item.url.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard item.id.hasPrefix("custom-"),
+                  !trimmedName.isEmpty,
+                  Self.isValidCustomSourceUrl(trimmedUrl),
+                  seen.insert(item.id).inserted else {
+                continue
+            }
+            out.append(SourceItem(
+                id: item.id,
+                name: String(trimmedName.prefix(60)),
+                url: trimmedUrl,
+                logo: "",
+                isCustom: true
+            ))
+        }
+        return out
+    }
+
+    private func persistCustomSourcesLocked(_ list: [SourceItem]) {
+        let capped = Array(list.prefix(kMaxCustomSources))
+        if let encoded = try? JSONEncoder().encode(capped) {
+            defaults.set(encoded, forKey: kCustomSources)
+        }
+    }
+
+    public func addCustomSource(name rawName: String, url rawUrl: String) -> (ok: Bool, source: SourceItem?, error: String?) {
+        let name = String(rawName.trimmingCharacters(in: .whitespacesAndNewlines).prefix(60))
+        let url = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        if name.isEmpty {
+            return (false, nil, "Vui lòng nhập tên nguồn hiển thị.")
+        }
+        let low = url.lowercased()
+        if !(low.hasPrefix("http://") || low.hasPrefix("https://")) {
+            return (false, nil, "Đường dẫn phải bắt đầu bằng http:// hoặc https:// hợp lệ.")
+        }
+        guard let parsed = URL(string: url), let host = parsed.host, !host.isEmpty else {
+            return (false, nil, "Đường dẫn M3U không hợp lệ.")
+        }
+        if BackendClient.isBackendHost(host) {
+            return (false, nil, "Không thể thêm máy chủ hệ thống làm nguồn cá nhân.")
+        }
+
+        lock.lock()
+        defer { lock.unlock() }
+        var list = (defaults.data(forKey: kCustomSources).flatMap { try? JSONDecoder().decode([SourceItem].self, from: $0) }) ?? []
+        if let idx = list.firstIndex(where: { $0.url == url }) {
+            let updated = SourceItem(id: list[idx].id, name: name, url: url, logo: "", isCustom: true)
+            list[idx] = updated
+            persistCustomSourcesLocked(list)
+            return (true, updated, nil)
+        }
+        if list.count >= kMaxCustomSources {
+            return (false, nil, "Đã đạt giới hạn tối đa \(kMaxCustomSources) nguồn cá nhân.")
+        }
+        let newId = "custom-\(Int64(Date().timeIntervalSince1970 * 1000))-\(Int.random(in: 1000...9999))"
+        let created = SourceItem(id: newId, name: name, url: url, logo: "", isCustom: true)
+        list.append(created)
+        persistCustomSourcesLocked(list)
+        return (true, created, nil)
+    }
+
+    public func updateCustomSource(id: String, name rawName: String, url rawUrl: String) -> (ok: Bool, source: SourceItem?, error: String?) {
+        let name = String(rawName.trimmingCharacters(in: .whitespacesAndNewlines).prefix(60))
+        let url = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        if name.isEmpty {
+            return (false, nil, "Vui lòng nhập tên nguồn hiển thị.")
+        }
+        guard Self.isValidCustomSourceUrl(url) else {
+            return (false, nil, "Đường dẫn M3U không hợp lệ (cần http:// hoặc https:// công khai).")
+        }
+
+        lock.lock()
+        defer { lock.unlock() }
+        var list = (defaults.data(forKey: kCustomSources).flatMap { try? JSONDecoder().decode([SourceItem].self, from: $0) }) ?? []
+        guard let idx = list.firstIndex(where: { $0.id == id }) else {
+            return (false, nil, "Không tìm thấy nguồn cần sửa.")
+        }
+        let updated = SourceItem(id: id, name: name, url: url, logo: "", isCustom: true)
+        list[idx] = updated
+        persistCustomSourcesLocked(list)
+        return (true, updated, nil)
+    }
+
+    public func removeCustomSource(id: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        var list = (defaults.data(forKey: kCustomSources).flatMap { try? JSONDecoder().decode([SourceItem].self, from: $0) }) ?? []
+        list.removeAll { $0.id == id }
+        persistCustomSourcesLocked(list)
     }
 
     // MARK: - Favorites

@@ -6,6 +6,7 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var showActivation = false
+    @State private var showCustomSources = false
     @State private var statusBanner: String? = nil
     @State private var copiedId = false
 
@@ -46,6 +47,9 @@ struct SettingsView: View {
             }
             .sheet(isPresented: $showActivation) {
                 ActivationView(isModal: true)
+            }
+            .sheet(isPresented: $showCustomSources) {
+                CustomSourceSheet(editingSource: nil)
             }
         }
         .preferredColorScheme(.dark)
@@ -107,6 +111,10 @@ struct SettingsView: View {
                 Task {
                     statusBanner = await appState.checkForUpdatesManually()
                 }
+            }
+
+            settingsButton("Thêm / Quản lý nguồn M3U cá nhân (\(appState.customSources.count))", icon: "plus.rectangle.on.folder.fill") {
+                showCustomSources = true
             }
 
             settingsButton("Nhập mã kích hoạt mới", icon: "key.fill") {

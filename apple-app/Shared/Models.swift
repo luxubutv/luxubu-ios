@@ -103,6 +103,7 @@ public struct SourceItem: Identifiable, Hashable, Codable, Sendable {
     public let name: String
     public let url: String
     public let logo: String
+    public let isCustom: Bool
     public let isFilm4k: Bool
     public let isMovie: Bool
     public let isSports: Bool
@@ -116,6 +117,7 @@ public struct SourceItem: Identifiable, Hashable, Codable, Sendable {
         name: String,
         url: String,
         logo: String = "",
+        isCustom: Bool = false,
         isFilm4k: Bool = false,
         isMovie: Bool = false,
         isSports: Bool = false,
@@ -128,6 +130,7 @@ public struct SourceItem: Identifiable, Hashable, Codable, Sendable {
         self.name = name
         self.url = url
         self.logo = logo
+        self.isCustom = isCustom
         self.isFilm4k = isFilm4k
         self.isMovie = isMovie
         self.isSports = isSports
@@ -138,7 +141,7 @@ public struct SourceItem: Identifiable, Hashable, Codable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, name, url, logo, isFilm4k, isMovie, isSports, isTivi, isYoutube, movieProvider, searchUrl
+        case id, name, url, logo, isCustom, isFilm4k, isMovie, isSports, isTivi, isYoutube, movieProvider, searchUrl
     }
 
     public init(from decoder: Decoder) throws {
@@ -147,6 +150,7 @@ public struct SourceItem: Identifiable, Hashable, Codable, Sendable {
         name = try c.decode(String.self, forKey: .name)
         url = try c.decode(String.self, forKey: .url)
         logo = (try? c.decodeIfPresent(String.self, forKey: .logo)) ?? ""
+        isCustom = (try? c.decodeIfPresent(Bool.self, forKey: .isCustom)) ?? false
         isFilm4k = (try? c.decodeIfPresent(Bool.self, forKey: .isFilm4k)) ?? false
         isMovie = (try? c.decodeIfPresent(Bool.self, forKey: .isMovie)) ?? false
         isSports = (try? c.decodeIfPresent(Bool.self, forKey: .isSports)) ?? false

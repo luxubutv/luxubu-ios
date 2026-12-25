@@ -602,6 +602,54 @@ public actor BackendClient {
     // MARK: - Playlist Loading
 
     public func fetchPlaylist(source: SourceItem, forceFresh: Bool = false) async throws -> ParsedM3U {
+        if source.isCustom {
+            let trimmedUrl = source.url.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard KeychainStore.isValidCustomSourceUrl(trimmedUrl), let targetUrl = URL(string: trimmedUrl) else {
+                throw NSError(domain: "LuXuBuTV", code: -10, userInfo: [NSLocalizedDescriptionKey: "Link nguồn M3U cá nhân không hợp lệ."])
+            }
+            var req = URLRequest(url: targetUrl)
+            req.timeoutInterval = 20
+            let (data, resp) = try await session.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                throw NSError(domain: "LuXuBuTV", code: code, userInfo: [NSLocalizedDescriptionKey: "Không tải được link M3U (HTTP \(code))."])
+            }
+            guard var text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
+                throw URLError(.cannotDecodeContentData)
+            }
+            if text.hasPrefix("\u{FEFF}") {
+                text.removeFirst()
+            }
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                throw NSError(domain: "LuXuBuTV", code: -11, userInfo: [NSLocalizedDescriptionKey: "File M3U trống."])
+            }
+            let lowerHead = String(trimmed.prefix(32)).lowercased()
+            if lowerHead.hasPrefix("<!doctype") || lowerHead.hasPrefix("<html") || lowerHead.hasPrefix("<head") || lowerHead.hasPrefix("<body") {
+                throw NSError(domain: "LuXuBuTV", code: -12, userInfo: [NSLocalizedDescriptionKey: "Link trả về trang web HTML, không phải file playlist M3U."])
+            }
+            // Support direct single-stream HLS media/master playlists (.m3u8) pasted by users
+            let isDirectHls = trimmed.hasPrefix("#EXTM3U")
+                && !trimmed.contains("#EXTINF")
+                && (trimmed.contains("#EXT-X-TARGETDURATION") || trimmed.contains("#EXT-X-STREAM-INF"))
+            if isDirectHls {
+                let grp = source.name.isEmpty ? "M3U Riêng" : source.name
+                let ch = ChannelItem(
+                    id: "custom-ch-\(source.id)",
+                    name: source.name.isEmpty ? "Kênh trực tiếp" : source.name,
+                    url: trimmedUrl,
+                    logo: "",
+                    group: grp
+                )
+                return ParsedM3U(groups: [grp], channels: [ch], byGroup: [grp: [ch]])
+            }
+            let finalText = text
+            let parsed = await Task.detached(priority: .userInitiated) { M3UParser.parse(finalText) }.value
+            if parsed.channels.isEmpty {
+                throw NSError(domain: "LuXuBuTV", code: -13, userInfo: [NSLocalizedDescriptionKey: "Không tìm thấy kênh hợp lệ trong link M3U này."])
+            }
+            return parsed
+        }
         if source.isFilm4k {
             if !forceFresh, let cached = Self.readFilm4kDiskCache(expectedRev: catalogRevision, expectedOrigin: film4kOrigin) {
                 if cached.age >= Self.diskSwrFreshTtlSec {

@@ -3,6 +3,7 @@ import SwiftUI
 struct TvHomeView: View {
     @EnvironmentObject var appState: TvAppState
     @State private var showSettings = false
+    @State private var showAddCustomSource = false
     @State private var selectedSource: SourceItem? = nil
     @State private var quickPlaySession: TvPlaybackRequest? = nil
     @State private var allowanceWarning: String? = nil
@@ -58,17 +59,25 @@ struct TvHomeView: View {
         .sheet(isPresented: $showSettings) {
             TvSettingsView()
         }
+        .sheet(isPresented: $showAddCustomSource) {
+            TvCustomSourceSheet(editingSource: nil)
+        }
         .fullScreenCover(item: $quickPlaySession) { req in
             TvPlayerScreen(request: req)
         }
         .onChange(of: appState.sources) { latest in
-            if let active = selectedSource, !latest.contains(where: { $0.id == active.id }) {
+            if let active = selectedSource, !active.isCustom, !latest.contains(where: { $0.id == active.id }) {
                 selectedSource = nil
                 appState.accessRevokedBanner = "Nguồn \"\(active.name)\" hiện không còn khả dụng cho gói của bạn."
             }
             if let qp = quickPlaySession, !appState.isSourceAllowed(sourceId: qp.sourceId, movieProvider: qp.channel.searchProvider) {
                 quickPlaySession = nil
                 appState.accessRevokedBanner = "Nguồn đang xem đã bị thu hồi hoặc tạm ẩn."
+            }
+        }
+        .onChange(of: appState.customSources) { latestCustom in
+            if let active = selectedSource, active.isCustom, !latestCustom.contains(where: { $0.id == active.id }) {
+                selectedSource = nil
             }
         }
         .onChange(of: appState.needsActivation) { revoked in
@@ -237,38 +246,78 @@ struct TvHomeView: View {
                 .foregroundColor(.white)
 
             LazyVGrid(columns: sourceColumns, spacing: 30) {
-                ForEach(appState.sources) { src in
+                ForEach(appState.allSources) { src in
                     Button {
                         selectedSource = src
                     } label: {
-                        VStack(spacing: 18) {
-                            BrandedSourceIconView(
-                                source: src,
-                                size: 96,
-                                cornerRadius: 20,
-                                fallbackSymbol: iconForSource(src),
-                                fallbackSymbolSize: 38,
-                                accentColor: TvTheme.accentCyan
-                            )
-                            Text(src.name)
-                                .font(.headline.weight(.bold))
-                                .foregroundColor(.white)
-                                .multilineTextAlignment(.center)
-                                .lineLimit(2)
-                                .frame(minHeight: 58)
+                        ZStack(alignment: .topTrailing) {
+                            VStack(spacing: 18) {
+                                BrandedSourceIconView(
+                                    source: src,
+                                    size: 96,
+                                    cornerRadius: 20,
+                                    fallbackSymbol: iconForSource(src),
+                                    fallbackSymbolSize: 38,
+                                    accentColor: TvTheme.accentCyan
+                                )
+                                Text(src.name)
+                                    .font(.headline.weight(.bold))
+                                    .foregroundColor(.white)
+                                    .multilineTextAlignment(.center)
+                                    .lineLimit(2)
+                                    .frame(minHeight: 58)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 28)
+                            .padding(.horizontal, 18)
+
+                            if src.isCustom {
+                                Text("M3U RIÊNG")
+                                    .font(.caption2.weight(.heavy))
+                                    .foregroundColor(TvTheme.accentCyan)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 5)
+                                    .background(TvTheme.accentCyan.opacity(0.2))
+                                    .clipShape(Capsule())
+                                    .padding(14)
+                            }
                         }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 28)
-                        .padding(.horizontal, 18)
                     }
                     .buttonStyle(TvFocusCardStyle(cornerRadius: 20))
                 }
+
+                // "+ Thêm nguồn" tile at the end of Home grid (100% Android/Tizen/webOS parity)
+                Button {
+                    showAddCustomSource = true
+                } label: {
+                    VStack(spacing: 18) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                                .strokeBorder(TvTheme.accentCyan.opacity(0.6), style: StrokeStyle(lineWidth: 2, dash: [8]))
+                                .frame(width: 96, height: 96)
+                            Image(systemName: "plus")
+                                .font(.system(size: 48, weight: .bold))
+                                .foregroundColor(.white)
+                        }
+                        Text("Thêm nguồn")
+                            .font(.headline.weight(.bold))
+                            .foregroundColor(.white)
+                            .multilineTextAlignment(.center)
+                            .lineLimit(2)
+                            .frame(minHeight: 58)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 28)
+                    .padding(.horizontal, 18)
+                }
+                .buttonStyle(TvFocusCardStyle(cornerRadius: 20))
             }
             .padding(.vertical, 14)
         }
     }
 
     private func iconForSource(_ src: SourceItem) -> String {
+        if src.isCustom { return "antenna.radiowaves.left.and.right" }
         if src.isSports { return "sportscourt" }
         if src.isTivi { return "tv.fill" }
         if src.isYoutube { return "music.mic" }

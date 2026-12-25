@@ -5,6 +5,7 @@ struct TvSettingsView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var showActivation = false
+    @State private var showCustomSources = false
     @State private var statusBanner: String? = nil
 
     private var deviceId: String { KeychainStore.shared.getOrCreateDeviceId() }
@@ -49,6 +50,9 @@ struct TvSettingsView: View {
         .sheet(isPresented: $showActivation) {
             TvActivationView(isModal: true)
         }
+        .sheet(isPresented: $showCustomSources) {
+            TvCustomSourceSheet(editingSource: nil)
+        }
         .preferredColorScheme(.dark)
     }
 
@@ -89,6 +93,9 @@ struct TvSettingsView: View {
                 Task {
                     statusBanner = await appState.checkForUpdatesManually()
                 }
+            }
+            actionBtn("Nguồn M3U (\(appState.customSources.count))", icon: "plus.rectangle.on.folder.fill") {
+                showCustomSources = true
             }
             actionBtn("Nhập mã kích hoạt", icon: "key.fill") {
                 showActivation = true

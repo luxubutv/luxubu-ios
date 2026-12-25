@@ -74,6 +74,7 @@ struct TvCatalogView: View {
     @State private var favToastMessage: String? = nil
     @State private var activeWatchDetail: TvActiveWatchDetailItem? = nil
     @State private var activePlayback: TvPlaybackRequest? = nil
+    @State private var showManageCustomSheet: Bool = false
 
     private let sidebarSearch = "🔍 TÌM KIẾM"
     private let sidebarInfo = "ℹ INFO"
@@ -83,6 +84,10 @@ struct TvCatalogView: View {
     private let gridColumns = [
         GridItem(.adaptive(minimum: 270, maximum: 340), spacing: 26)
     ]
+
+    private var currentSource: SourceItem {
+        source.isCustom ? (appState.customSources.first(where: { $0.id == source.id }) ?? source) : source
+    }
 
     private var supportsOnlineSearch: Bool {
         source.isMovie || source.isYoutube || source.isHh3d
@@ -226,11 +231,29 @@ struct TvCatalogView: View {
             }
         }
         .onChange(of: appState.sources) { latest in
-            if !latest.contains(where: { $0.id == source.id }) {
+            if !source.isCustom && !latest.contains(where: { $0.id == source.id }) {
                 activePlayback = nil
                 activeWatchDetail = nil
                 dismiss()
             }
+        }
+        .onChange(of: appState.customSources) { latestCustom in
+            if source.isCustom && !latestCustom.contains(where: { $0.id == source.id }) {
+                activePlayback = nil
+                activeWatchDetail = nil
+                dismiss()
+            }
+        }
+        .sheet(isPresented: $showManageCustomSheet) {
+            TvCustomSourceSheet(
+                editingSource: appState.customSources.first(where: { $0.id == source.id }) ?? source,
+                onSaved: { _ in
+                    Task { await loadPlaylist(forceFresh: true) }
+                },
+                onDeleted: { _ in
+                    dismiss()
+                }
+            )
         }
         .onChange(of: appState.needsActivation) { revoked in
             if revoked {
@@ -293,6 +316,7 @@ struct TvCatalogView: View {
     }
 
     private var catalogFallbackSymbol: String {
+        if source.isCustom { return "antenna.radiowaves.left.and.right" }
         if source.isSports { return "sportscourt" }
         if source.isTivi { return "tv.fill" }
         if source.isYoutube { return "music.mic" }
@@ -324,6 +348,22 @@ struct TvCatalogView: View {
             }
             .buttonStyle(TvFocusCardStyle(cornerRadius: 16))
 
+            if source.isCustom {
+                Button {
+                    showManageCustomSheet = true
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "pencil")
+                        Text("Quản lý")
+                    }
+                    .font(.headline)
+                    .foregroundColor(TvTheme.accentCyan)
+                    .padding(.horizontal, 22)
+                    .padding(.vertical, 14)
+                }
+                .buttonStyle(TvFocusCardStyle(cornerRadius: 16))
+            }
+
             if source.isSports {
                 Button {
                     Task { await manualSportsRefresh() }
@@ -354,7 +394,7 @@ struct TvCatalogView: View {
                     fallbackSymbolSize: 20,
                     accentColor: TvTheme.accentCyan
                 )
-                Text(source.name)
+                Text(currentSource.name)
                     .font(.title2.weight(.bold))
                     .foregroundColor(.white)
                     .lineLimit(1)
@@ -746,12 +786,13 @@ struct TvCatalogView: View {
     }
 
     private func loadPlaylist(forceFresh: Bool, silent: Bool = false) async {
+        let targetSrc = currentSource
         if !silent {
             isLoading = true
             errorMsg = nil
         }
         do {
-            let result = try await BackendClient.shared.fetchPlaylist(source: source, forceFresh: forceFresh)
+            let result = try await BackendClient.shared.fetchPlaylist(source: targetSrc, forceFresh: forceFresh)
             parsed = result
             if selectedGroup.isEmpty || !allCategories.contains(selectedGroup) {
                 if let firstContent = allCategories.first(where: { !Self.isLegacySystemGroup($0) }) {
@@ -762,7 +803,11 @@ struct TvCatalogView: View {
             }
         } catch {
             if !silent {
-                errorMsg = "Không tải được danh sách \(source.name). Vui lòng thử lại."
+                if targetSrc.isCustom {
+                    errorMsg = "Không tải được \(targetSrc.name): \(error.localizedDescription)"
+                } else {
+                    errorMsg = "Không tải được danh sách \(targetSrc.name). Vui lòng thử lại."
+                }
             }
         }
         if !silent {

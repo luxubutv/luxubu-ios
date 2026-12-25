@@ -74,6 +74,7 @@ struct CatalogView: View {
     @State private var favToastMessage: String? = nil
     @State private var activeWatchDetail: ActiveWatchDetailItem? = nil
     @State private var activePlayback: PlaybackRequest? = nil
+    @State private var showManageCustomSheet: Bool = false
 
     private let specialWatched = "PHIM ĐÃ XEM"
     private let specialFav = "PHIM YÊU THÍCH"
@@ -81,6 +82,10 @@ struct CatalogView: View {
     private let gridColumns = [
         GridItem(.adaptive(minimum: 150, maximum: 220), spacing: 12)
     ]
+
+    private var currentSource: SourceItem {
+        source.isCustom ? (appState.customSources.first(where: { $0.id == source.id }) ?? source) : source
+    }
 
     private var supportsOnlineSearch: Bool {
         source.isMovie || source.isYoutube || source.isHh3d
@@ -223,11 +228,29 @@ struct CatalogView: View {
             }
         }
         .onChange(of: appState.sources) { latest in
-            if !latest.contains(where: { $0.id == source.id }) {
+            if !source.isCustom && !latest.contains(where: { $0.id == source.id }) {
                 activePlayback = nil
                 activeWatchDetail = nil
                 dismiss()
             }
+        }
+        .onChange(of: appState.customSources) { latestCustom in
+            if source.isCustom && !latestCustom.contains(where: { $0.id == source.id }) {
+                activePlayback = nil
+                activeWatchDetail = nil
+                dismiss()
+            }
+        }
+        .sheet(isPresented: $showManageCustomSheet) {
+            CustomSourceSheet(
+                editingSource: appState.customSources.first(where: { $0.id == source.id }) ?? source,
+                onSaved: { _ in
+                    Task { await loadPlaylist(forceFresh: true) }
+                },
+                onDeleted: { _ in
+                    dismiss()
+                }
+            )
         }
         .onChange(of: appState.needsActivation) { revoked in
             if revoked {
@@ -315,13 +338,25 @@ struct CatalogView: View {
                     fallbackSymbolSize: 13,
                     accentColor: LxbTheme.accentCyan
                 )
-                Text(source.name)
+                Text(currentSource.name)
                     .font(.headline.weight(.bold))
                     .foregroundColor(.white)
                     .lineLimit(1)
             }
 
             Spacer()
+
+            if source.isCustom {
+                Button {
+                    showManageCustomSheet = true
+                } label: {
+                    Image(systemName: "pencil")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(LxbTheme.accentCyan)
+                        .frame(width: 36, height: 36)
+                        .lxbGlassCard(cornerRadius: 11)
+                }
+            }
 
             if source.isSports {
                 Button {
@@ -360,6 +395,7 @@ struct CatalogView: View {
     }
 
     private var catalogFallbackSymbol: String {
+        if source.isCustom { return "antenna.radiowaves.left.and.right" }
         if source.isSports { return "sportscourt" }
         if source.isTivi { return "tv.fill" }
         if source.isYoutube { return "music.mic" }
@@ -738,12 +774,13 @@ struct CatalogView: View {
     }
 
     private func loadPlaylist(forceFresh: Bool, silent: Bool = false) async {
+        let targetSrc = currentSource
         if !silent {
             isLoading = true
             errorMsg = nil
         }
         do {
-            let result = try await BackendClient.shared.fetchPlaylist(source: source, forceFresh: forceFresh)
+            let result = try await BackendClient.shared.fetchPlaylist(source: targetSrc, forceFresh: forceFresh)
             parsed = result
             if selectedGroup.isEmpty || !allCategories.contains(selectedGroup) {
                 if let firstContent = result.groups.first(where: { !$0.uppercased().contains("LUXUBU TV") && $0 != specialFav && $0 != specialWatched }) {
@@ -754,7 +791,11 @@ struct CatalogView: View {
             }
         } catch {
             if !silent {
-                errorMsg = "Không tải được danh sách \(source.name). Vui lòng thử lại."
+                if targetSrc.isCustom {
+                    errorMsg = "Không tải được \(targetSrc.name): \(error.localizedDescription)"
+                } else {
+                    errorMsg = "Không tải được danh sách \(targetSrc.name). Vui lòng thử lại."
+                }
             }
         }
         if !silent {

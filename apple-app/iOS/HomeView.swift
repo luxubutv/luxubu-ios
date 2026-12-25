@@ -3,6 +3,8 @@ import SwiftUI
 struct HomeView: View {
     @EnvironmentObject var appState: AppState
     @State private var showSettings = false
+    @State private var showAddCustomSource = false
+    @State private var editingCustomSource: SourceItem? = nil
     @State private var selectedSource: SourceItem? = nil
     @State private var quickPlaySession: PlaybackRequest? = nil
     @State private var allowanceWarning: String? = nil
@@ -82,17 +84,28 @@ struct HomeView: View {
             .sheet(isPresented: $showSettings) {
                 SettingsView()
             }
+            .sheet(isPresented: $showAddCustomSource) {
+                CustomSourceSheet(editingSource: nil)
+            }
+            .sheet(item: $editingCustomSource) { src in
+                CustomSourceSheet(editingSource: src)
+            }
             .fullScreenCover(item: $quickPlaySession) { req in
                 PlayerScreen(request: req)
             }
             .onChange(of: appState.sources) { latest in
-                if let active = selectedSource, !latest.contains(where: { $0.id == active.id }) {
+                if let active = selectedSource, !active.isCustom, !latest.contains(where: { $0.id == active.id }) {
                     selectedSource = nil
                     appState.accessRevokedBanner = "Nguồn \"\(active.name)\" hiện không còn khả dụng cho gói của bạn."
                 }
                 if let qp = quickPlaySession, !appState.isSourceAllowed(sourceId: qp.sourceId, movieProvider: qp.channel.searchProvider) {
                     quickPlaySession = nil
                     appState.accessRevokedBanner = "Nguồn đang xem đã bị thu hồi hoặc tạm ẩn."
+                }
+            }
+            .onChange(of: appState.customSources) { latestCustom in
+                if let active = selectedSource, active.isCustom, !latestCustom.contains(where: { $0.id == active.id }) {
+                    selectedSource = nil
                 }
             }
             .onChange(of: appState.needsActivation) { revoked in
@@ -237,38 +250,93 @@ struct HomeView: View {
                 .foregroundColor(.white)
 
             LazyVGrid(columns: columns, spacing: 14) {
-                ForEach(appState.sources) { src in
+                ForEach(appState.allSources) { src in
                     Button {
                         selectedSource = src
                     } label: {
-                        VStack(spacing: 12) {
-                            BrandedSourceIconView(
-                                source: src,
-                                size: 60,
-                                cornerRadius: 14,
-                                fallbackSymbol: iconForSource(src),
-                                fallbackSymbolSize: 25,
-                                accentColor: LxbTheme.accentCyan
-                            )
-                            Text(src.name)
-                                .font(.subheadline.weight(.bold))
-                                .foregroundColor(.white)
-                                .multilineTextAlignment(.center)
-                                .lineLimit(2)
-                                .frame(minHeight: 34)
+                        ZStack(alignment: .topTrailing) {
+                            VStack(spacing: 12) {
+                                BrandedSourceIconView(
+                                    source: src,
+                                    size: 60,
+                                    cornerRadius: 14,
+                                    fallbackSymbol: iconForSource(src),
+                                    fallbackSymbolSize: 25,
+                                    accentColor: LxbTheme.accentCyan
+                                )
+                                Text(src.name)
+                                    .font(.subheadline.weight(.bold))
+                                    .foregroundColor(.white)
+                                    .multilineTextAlignment(.center)
+                                    .lineLimit(2)
+                                    .frame(minHeight: 34)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 18)
+                            .padding(.horizontal, 10)
+
+                            if src.isCustom {
+                                Text("M3U RIÊNG")
+                                    .font(.system(size: 9, weight: .heavy))
+                                    .foregroundColor(LxbTheme.accentCyan)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 3)
+                                    .background(LxbTheme.accentCyan.opacity(0.18))
+                                    .clipShape(Capsule())
+                                    .padding(8)
+                            }
                         }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 18)
-                        .padding(.horizontal, 10)
                         .lxbGlassCard(cornerRadius: 14)
                     }
                     .buttonStyle(.plain)
+                    .contextMenu {
+                        if src.isCustom {
+                            Button {
+                                editingCustomSource = src
+                            } label: {
+                                Label("Sửa nguồn", systemImage: "pencil")
+                            }
+                            Button(role: .destructive) {
+                                appState.removeCustomSource(id: src.id)
+                            } label: {
+                                Label("Xóa nguồn", systemImage: "trash")
+                            }
+                        }
+                    }
                 }
+
+                // "+ Thêm nguồn" tile at the end of Home grid (100% Android/Tizen/webOS parity)
+                Button {
+                    showAddCustomSource = true
+                } label: {
+                    VStack(spacing: 12) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(LxbTheme.accentCyan.opacity(0.6), style: StrokeStyle(lineWidth: 1.5, dash: [5]))
+                                .frame(width: 60, height: 60)
+                            Image(systemName: "plus")
+                                .font(.system(size: 30, weight: .bold))
+                                .foregroundColor(.white)
+                        }
+                        Text("Thêm nguồn")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundColor(.white)
+                            .multilineTextAlignment(.center)
+                            .lineLimit(2)
+                            .frame(minHeight: 34)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 18)
+                    .padding(.horizontal, 10)
+                    .lxbGlassCard(cornerRadius: 14)
+                }
+                .buttonStyle(.plain)
             }
         }
     }
 
     private func iconForSource(_ src: SourceItem) -> String {
+        if src.isCustom { return "antenna.radiowaves.left.and.right" }
         if src.isSports { return "sportscourt" }
         if src.isTivi { return "tv.fill" }
         if src.isYoutube { return "music.mic" }

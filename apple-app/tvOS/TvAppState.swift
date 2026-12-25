@@ -13,7 +13,12 @@ final class TvAppState: ObservableObject {
     @Published var announcementTitle: String? = nil
     @Published var announcementMessage: String? = nil
     @Published var sources: [SourceItem] = []
+    @Published var customSources: [SourceItem] = KeychainStore.shared.loadCustomSources()
     @Published var activeHost: String = BackendClient.primaryHost
+
+    var allSources: [SourceItem] {
+        sources + customSources
+    }
 
     @Published var pendingUpdate: IosUpdatePayload? = nil
     @Published var showUpdateSheet: Bool = false
@@ -293,12 +298,15 @@ final class TvAppState: ObservableObject {
 
     func isSourceAllowed(sourceId: String, movieProvider: String = "") -> Bool {
         if needsActivation { return false }
-        guard !sources.isEmpty else { return false }
         let lid = sourceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let prov = movieProvider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if prov.isEmpty && !lid.isEmpty && customSources.contains(where: { $0.id.lowercased() == lid }) {
+            return true
+        }
+        guard !sources.isEmpty else { return false }
         if !lid.isEmpty && sources.contains(where: { $0.id.lowercased() == lid }) {
             return true
         }
-        let prov = movieProvider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if !prov.isEmpty {
             if prov == "hh3d" {
                 return sources.contains(where: { $0.isHh3d })
@@ -306,6 +314,33 @@ final class TvAppState: ObservableObject {
             return sources.contains(where: { $0.movieProvider.lowercased() == prov })
         }
         return false
+    }
+
+    func refreshCustomSources() {
+        customSources = KeychainStore.shared.loadCustomSources()
+    }
+
+    func addCustomSource(name: String, url: String) -> (ok: Bool, source: SourceItem?, message: String) {
+        let res = KeychainStore.shared.addCustomSource(name: name, url: url)
+        refreshCustomSources()
+        if res.ok, let src = res.source {
+            return (true, src, "Đã thêm nguồn \"\(src.name)\"")
+        }
+        return (false, nil, res.error ?? "Không thể thêm nguồn M3U.")
+    }
+
+    func updateCustomSource(id: String, name: String, url: String) -> (ok: Bool, source: SourceItem?, message: String) {
+        let res = KeychainStore.shared.updateCustomSource(id: id, name: name, url: url)
+        refreshCustomSources()
+        if res.ok, let src = res.source {
+            return (true, src, "Đã cập nhật nguồn \"\(src.name)\"")
+        }
+        return (false, nil, res.error ?? "Không thể cập nhật nguồn M3U.")
+    }
+
+    func removeCustomSource(id: String) {
+        KeychainStore.shared.removeCustomSource(id: id)
+        refreshCustomSources()
     }
 
     func refreshLocalLists() {
