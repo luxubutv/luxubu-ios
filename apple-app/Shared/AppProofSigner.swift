@@ -33,6 +33,7 @@ public final class AppProofSigner: @unchecked Sendable {
     // __LXB_IOS_SHARES_END__
     #endif
 
+    private static let headerProofNS: NSString = "X-App-Proof"
     private let lock = NSLock()
     private var timeOffsetSec: Int64 = 0
     private let shellHash: String
@@ -99,7 +100,7 @@ public final class AppProofSigner: @unchecked Sendable {
         request.setValue(Self.packageName, forHTTPHeaderField: "X-App-Pkg")
         request.setValue(String(ver), forHTTPHeaderField: "X-App-Ver")
         request.setValue(shellHash, forHTTPHeaderField: "X-App-Shell")
-        request.setValue(proof, forHTTPHeaderField: "X-App-Proof")
+        request.setValue(proof, forHTTPHeaderField: Self.headerProofNS as String)
         if !dev.isEmpty {
             request.setValue(dev, forHTTPHeaderField: "X-Device")
         }

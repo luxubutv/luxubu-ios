@@ -546,15 +546,29 @@ public final class SubtitleCueLoader: @unchecked Sendable {
         cacheLock.unlock()
     }
 
+    private func cachedCues(for url: String) -> [SubtitleCue]? {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return cueCache[url]
+    }
+
+    private func storeCachedCues(_ cues: [SubtitleCue], for url: String) {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        cueCache[url] = cues
+        cacheOrder.append(url)
+        while cacheOrder.count > 12 {
+            let old = cacheOrder.removeFirst()
+            cueCache.removeValue(forKey: old)
+        }
+    }
+
     public func loadCues(for track: ExternalSubtitleTrack) async -> [SubtitleCue] {
         guard !track.isOff, !track.url.isEmpty else { return [] }
 
-        cacheLock.lock()
-        if let hit = cueCache[track.url] {
-            cacheLock.unlock()
+        if let hit = cachedCues(for: track.url) {
             return hit
         }
-        cacheLock.unlock()
 
         guard let (rawText, finalUrl) = await fetchSubtitleText(
             urlStr: track.url,
@@ -626,14 +640,7 @@ public final class SubtitleCueLoader: @unchecked Sendable {
         }
 
         if !allCues.isEmpty {
-            cacheLock.lock()
-            cueCache[track.url] = allCues
-            cacheOrder.append(track.url)
-            while cacheOrder.count > 12 {
-                let old = cacheOrder.removeFirst()
-                cueCache.removeValue(forKey: old)
-            }
-            cacheLock.unlock()
+            storeCachedCues(allCues, for: track.url)
         }
         return allCues
     }

@@ -167,7 +167,7 @@ public final class BrandingManager: ObservableObject {
     private var lastSyncedSignature: String = ""
     private var inFlightTask: Task<Void, Never>? = nil
 
-    private static let maxAssetBytes = 4 * 1024 * 1024 // 4 MB safety guard
+    private nonisolated static let maxAssetBytes = 4 * 1024 * 1024 // 4 MB safety guard
 
     private init() {
         let fm = FileManager.default
