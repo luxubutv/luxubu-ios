@@ -45,6 +45,49 @@ private struct TvSidebarTopWrapSentinel: UIViewRepresentable {
     }
 }
 
+/// Invisible 2pt focusable sentinel placed right below the very last item of Apple TV's left sidebar.
+/// - ONLY when Siri Remote presses DOWN from the bottommost sidebar item, UIFocusSystem enters this
+///   sentinel with `focusHeading == .down`, triggering an immediate smooth wrap to the topmost item.
+/// - Any other entry transparently forwards focus back onto the bottommost item.
+private struct TvSidebarBottomWrapSentinel: UIViewRepresentable {
+    let enabled: Bool
+    let onWrapToTop: () -> Void
+    let onEnterBottom: () -> Void
+
+    final class SentinelView: UIView {
+        var wrapEnabled: Bool = true
+        var onWrapToTop: (() -> Void)?
+        var onEnterBottom: (() -> Void)?
+
+        override var canBecomeFocused: Bool { wrapEnabled }
+
+        override func didUpdateFocus(in context: UIFocusUpdateContext, with coordinator: UIFocusAnimationCoordinator) {
+            super.didUpdateFocus(in: context, with: coordinator)
+            guard context.nextFocusedView === self else { return }
+            if context.focusHeading.contains(.down) {
+                onWrapToTop?()
+            } else {
+                onEnterBottom?()
+            }
+        }
+    }
+
+    func makeUIView(context: Context) -> SentinelView {
+        let v = SentinelView(frame: .zero)
+        v.backgroundColor = .clear
+        v.wrapEnabled = enabled
+        v.onWrapToTop = onWrapToTop
+        v.onEnterBottom = onEnterBottom
+        return v
+    }
+
+    func updateUIView(_ uiView: SentinelView, context: Context) {
+        uiView.wrapEnabled = enabled
+        uiView.onWrapToTop = onWrapToTop
+        uiView.onEnterBottom = onEnterBottom
+    }
+}
+
 struct TvPlaybackRequest: Identifiable {
     let id = UUID()
     let channel: ChannelItem
@@ -663,6 +706,29 @@ struct TvCatalogView: View {
                         .focused($focusedCategory, equals: grp)
                         .buttonStyle(TvFocusCardStyle(active: isSelected, cornerRadius: 16, focusScale: 1.03))
                     }
+
+                    if allCategories.count > 1,
+                       let first = allCategories.first,
+                       let last = allCategories.last {
+                        TvSidebarBottomWrapSentinel(
+                            enabled: true,
+                            onWrapToTop: {
+                                withAnimation(.easeInOut(duration: 0.22)) {
+                                    proxy.scrollTo(first, anchor: .top)
+                                }
+                                DispatchQueue.main.async {
+                                    focusedCategory = first
+                                }
+                            },
+                            onEnterBottom: {
+                                DispatchQueue.main.async {
+                                    focusedCategory = last
+                                }
+                            }
+                        )
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 2)
+                    }
                 }
                 .padding(.vertical, 10)
                 .padding(.horizontal, 10)
@@ -678,6 +744,17 @@ struct TvCatalogView: View {
                     }
                     DispatchQueue.main.async {
                         focusedCategory = last
+                    }
+                } else if direction == .down,
+                          let first = allCategories.first,
+                          let last = allCategories.last,
+                          allCategories.count > 1,
+                          focusedCategory == last {
+                    withAnimation(.easeInOut(duration: 0.22)) {
+                        proxy.scrollTo(first, anchor: .top)
+                    }
+                    DispatchQueue.main.async {
+                        focusedCategory = first
                     }
                 } else if direction == .left, focusedCategory != nil {
                     isHomeBtnFocused = true
