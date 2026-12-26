@@ -1,4 +1,49 @@
 import SwiftUI
+import UIKit
+
+/// Invisible 1pt focusable sentinel placed right above the first item of Apple TV's left sidebar.
+/// - When Siri Remote presses UP from the topmost sidebar item, UIFocusSystem enters this sentinel
+///   with `focusHeading == .up`, triggering an immediate smooth wrap to the bottommost sidebar item.
+/// - When Siri Remote presses DOWN from the topBar (`← Home`), `focusHeading == .down` transparently
+///   forwards focus straight onto the topmost sidebar item.
+private struct TvSidebarTopWrapSentinel: UIViewRepresentable {
+    let enabled: Bool
+    let onWrapToBottom: () -> Void
+    let onEnterTop: () -> Void
+
+    final class SentinelView: UIView {
+        var wrapEnabled: Bool = true
+        var onWrapToBottom: (() -> Void)?
+        var onEnterTop: (() -> Void)?
+
+        override var canBecomeFocused: Bool { wrapEnabled }
+
+        override func didUpdateFocus(in context: UIFocusUpdateContext, with coordinator: UIFocusAnimationCoordinator) {
+            super.didUpdateFocus(in: context, with: coordinator)
+            guard context.nextFocusedView === self else { return }
+            if context.focusHeading.contains(.up) {
+                onWrapToBottom?()
+            } else {
+                onEnterTop?()
+            }
+        }
+    }
+
+    func makeUIView(context: Context) -> SentinelView {
+        let v = SentinelView(frame: .zero)
+        v.backgroundColor = .clear
+        v.wrapEnabled = enabled
+        v.onWrapToBottom = onWrapToBottom
+        v.onEnterTop = onEnterTop
+        return v
+    }
+
+    func updateUIView(_ uiView: SentinelView, context: Context) {
+        uiView.wrapEnabled = enabled
+        uiView.onWrapToBottom = onWrapToBottom
+        uiView.onEnterTop = onEnterTop
+    }
+}
 
 struct TvPlaybackRequest: Identifiable {
     let id = UUID()
@@ -60,6 +105,8 @@ struct TvCatalogView: View {
     // Android-parity 8-Cinema Search, Dedicated HH 3D Search & YouTube Online Search
     @State private var searchText: String = ""
     @FocusState private var isSearchFocused: Bool
+    @FocusState private var isHomeBtnFocused: Bool
+    @FocusState private var focusedCategory: String?
     @State private var searchScope: String = "all"
     @State private var hh3dSiteScope: String = "all"
     @State private var searchPage: Int = 1
@@ -346,6 +393,7 @@ struct TvCatalogView: View {
                 .padding(.horizontal, 22)
                 .padding(.vertical, 14)
             }
+            .focused($isHomeBtnFocused)
             .buttonStyle(TvFocusCardStyle(cornerRadius: 16))
 
             if source.isCustom {
@@ -566,32 +614,75 @@ struct TvCatalogView: View {
     }
 
     private var categorySidebar: some View {
-        ScrollView(.vertical, showsIndicators: false) {
-            LazyVStack(spacing: 14) {
-                ForEach(allCategories, id: \.self) { grp in
-                    let isSelected = (grp == selectedGroup)
-                    Button {
-                        if grp == sidebarSearch {
-                            isSearchFocused = true
-                        } else {
-                            selectedGroup = grp
-                        }
-                    } label: {
-                        HStack {
-                            Text(grp)
-                                .font(.callout.weight(.bold))
-                                .foregroundColor(.white)
-                                .lineLimit(1)
-                            Spacer()
-                        }
-                        .padding(.horizontal, 22)
-                        .padding(.vertical, 16)
+        ScrollViewReader { proxy in
+            ScrollView(.vertical, showsIndicators: false) {
+                LazyVStack(spacing: 14) {
+                    if allCategories.count > 1,
+                       let first = allCategories.first,
+                       let last = allCategories.last {
+                        TvSidebarTopWrapSentinel(
+                            enabled: true,
+                            onWrapToBottom: {
+                                withAnimation(.easeInOut(duration: 0.22)) {
+                                    proxy.scrollTo(last, anchor: .bottom)
+                                }
+                                DispatchQueue.main.async {
+                                    focusedCategory = last
+                                }
+                            },
+                            onEnterTop: {
+                                DispatchQueue.main.async {
+                                    focusedCategory = first
+                                }
+                            }
+                        )
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 2)
                     }
-                    .buttonStyle(TvFocusCardStyle(active: isSelected, cornerRadius: 16, focusScale: 1.03))
+
+                    ForEach(allCategories, id: \.self) { grp in
+                        let isSelected = (grp == selectedGroup)
+                        Button {
+                            if grp == sidebarSearch {
+                                isSearchFocused = true
+                            } else {
+                                selectedGroup = grp
+                            }
+                        } label: {
+                            HStack {
+                                Text(grp)
+                                    .font(.callout.weight(.bold))
+                                    .foregroundColor(.white)
+                                    .lineLimit(1)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 22)
+                            .padding(.vertical, 16)
+                        }
+                        .id(grp)
+                        .focused($focusedCategory, equals: grp)
+                        .buttonStyle(TvFocusCardStyle(active: isSelected, cornerRadius: 16, focusScale: 1.03))
+                    }
+                }
+                .padding(.vertical, 10)
+                .padding(.horizontal, 10)
+            }
+            .onMoveCommand { direction in
+                if direction == .up,
+                   let first = allCategories.first,
+                   let last = allCategories.last,
+                   allCategories.count > 1,
+                   focusedCategory == first {
+                    withAnimation(.easeInOut(duration: 0.22)) {
+                        proxy.scrollTo(last, anchor: .bottom)
+                    }
+                    DispatchQueue.main.async {
+                        focusedCategory = last
+                    }
+                } else if direction == .left, focusedCategory != nil {
+                    isHomeBtnFocused = true
                 }
             }
-            .padding(.vertical, 10)
-            .padding(.horizontal, 10)
         }
     }
 
