@@ -21,6 +21,7 @@ struct TvPlayerScreen: View {
     @State private var audioSubTab: AudioSubModalTab = .tracks
     @ObservedObject private var subStyleStore = SubtitleStyleStore.shared
     @State private var showNextToast: String? = nil
+    @State private var suppressNativeControls: Bool = false
     @State private var lastAutoAdvanceAt: Date = .distantPast
     @State private var channelSwitchTask: Task<Void, Never>? = nil
 
@@ -50,6 +51,8 @@ struct TvPlayerScreen: View {
             TvAVPlayerRepresentable(
                 player: controller.player,
                 isLiveStream: isLiveStream,
+                isModalOpen: showAudioSubModal || showEpisodePicker || showDrawer || showCinema1To6Fallback || controller.errorMessage != nil,
+                suppressNativeControls: suppressNativeControls,
                 availableQualities: controller.availableQualities,
                 selectedQuality: controller.selectedQuality,
                 detectedResolutionLabel: controller.detectedResolutionLabel,
@@ -95,8 +98,20 @@ struct TvPlayerScreen: View {
                     controller.player.pause()
                     showCinema1To6Fallback = true
                 },
-                onPrevious: { goPrevious() },
-                onNext: { goNext() },
+                onPrevious: {
+                    suppressNativeControls = false
+                    goPrevious()
+                },
+                onNext: {
+                    suppressNativeControls = false
+                    goNext()
+                },
+                onSilentSwitch: { delta in
+                    performSilentRemoteSwitch(delta: delta)
+                },
+                onRestoreNativeControls: {
+                    suppressNativeControls = false
+                },
                 onQuickSeek: { dir in
                     if !isLiveStream {
                         controller.nudgeSeek(direction: dir, stepSec: TvNativePlayerController.seekQuickStepSec)
@@ -391,6 +406,48 @@ struct TvPlayerScreen: View {
         return false
     }
 
+    private func performSilentRemoteSwitch(delta: Int) {
+        let step = delta >= 0 ? 1 : -1
+        suppressNativeControls = true
+        controller.cancelMiniSeek()
+
+        // 1. Multi-episode series (Movie Theaters 1–8 Phim bộ, HH 3D, etc.)
+        if episodes.count > 1 {
+            let nextIdx = currentEpIndex + step
+            if nextIdx >= 0 && nextIdx < episodes.count {
+                currentEpIndex = nextIdx
+                let epLabel = SubtitleSanitizer.sanitizeCastSubtitle(episodes[nextIdx].name)
+                flashToast("Đang chuyển: \(epLabel.isEmpty ? "Tập \(nextIdx + 1)" : epLabel)", duration: 2.0)
+                loadCurrentStream()
+            } else {
+                flashToast(step < 0 ? "Đang ở tập đầu tiên" : "Đây là tập mới nhất", duration: 1.6)
+            }
+            return
+        }
+
+        // 2. Sibling channels / matches / highlights / karaoke / AI movies / single-episode movies (Phim lẻ)
+        let pool = request.siblingChannels
+        guard pool.count > 1,
+              let idx = pool.firstIndex(where: { $0.id == currentChannel.id }) else {
+            flashToast(step < 0 ? "Đang ở mục đầu danh sách" : "Đang ở mục cuối danh sách", duration: 1.6)
+            return
+        }
+
+        let isLiveOrSports = request.isTivi || request.isSports
+        let nextIdx: Int
+        if isLiveOrSports {
+            nextIdx = (idx + step + pool.count) % pool.count
+        } else {
+            let cand = idx + step
+            guard cand >= 0 && cand < pool.count else {
+                flashToast(step < 0 ? "Đang ở mục đầu danh sách" : "Đang ở mục cuối danh sách", duration: 1.6)
+                return
+            }
+            nextIdx = cand
+        }
+        switchToChannel(pool[nextIdx], silent: true)
+    }
+
     private func goPrevious() {
         if episodes.count > 1 && currentEpIndex > 0 {
             currentEpIndex -= 1
@@ -412,14 +469,19 @@ struct TvPlayerScreen: View {
         }
     }
 
-    private func switchToChannel(_ ch: ChannelItem) {
+    private func switchToChannel(_ ch: ChannelItem, silent: Bool = false) {
         channelSwitchTask?.cancel()
         currentChannel = ch
         currentMovieKey = KeychainStore.shared.channelKey(ch)
         episodes = []
         currentEpIndex = 0
         appState.recordWatched(ch, sourceId: currentSourceId)
-        flashToast("Đang chuyển sang: \(SubtitleSanitizer.cleanMovieTitle(ch.name))")
+        flashToast(
+            silent
+                ? "Đang chuyển: \(SubtitleSanitizer.cleanMovieTitle(ch.name))"
+                : "Đang chuyển sang: \(SubtitleSanitizer.cleanMovieTitle(ch.name))",
+            duration: silent ? 2.0 : 3.0
+        )
 
         if !ch.searchProvider.isEmpty && !ch.searchSlug.isEmpty {
             controller.isBuffering = true
@@ -479,9 +541,9 @@ struct TvPlayerScreen: View {
         }
     }
 
-    private func flashToast(_ text: String) {
+    private func flashToast(_ text: String, duration: Double = 3.0) {
         showNextToast = text
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration) {
             if showNextToast == text { showNextToast = nil }
         }
     }
@@ -1668,38 +1730,166 @@ final class TvNativePlayerController: ObservableObject {
     }
 }
 
-/// Custom AVPlayerViewController subclass that handles Siri Remote LEFT/RIGHT quick seek (±15s)
-/// when playback controls are not blocking, without popping up the full transport bar.
-final class TvSeekableAVPlayerViewController: AVPlayerViewController {
+/// Custom AVPlayerViewController subclass that handles:
+/// 1. Silent Siri Remote Up/Down click, PageUp/PageDown (ChannelUp/ChannelDown), and Swipe Up/Down
+///    switching across ALL content sections without waking or popping up the native playback controls HUD.
+/// 2. Siri Remote LEFT/RIGHT quick seek (±15s) when playback controls are hidden.
+/// 3. Full explicit HUD access on Select (OK/Enter) or Play/Pause while preserving normal D-pad navigation
+///    whenever the native transport bar is intentionally visible.
+final class TvSeekableAVPlayerViewController: AVPlayerViewController, UIGestureRecognizerDelegate {
     var onQuickSeek: ((Int) -> Void)?
+    var onSilentSwitch: ((Int) -> Void)?
+    var onRestoreNativeControls: (() -> Void)?
+    var isModalOpen: Bool = false
+    var suppressNativeControls: Bool = false {
+        didSet {
+            let wantControls = !suppressNativeControls
+            if showsPlaybackControls != wantControls {
+                showsPlaybackControls = wantControls
+            }
+        }
+    }
+
+    private var swallowedSilentPressTypes: Set<UIPress.PressType> = []
+    private var swipeUpRecognizer: UISwipeGestureRecognizer?
+    private var swipeDownRecognizer: UISwipeGestureRecognizer?
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+
+        let upSwipe = UISwipeGestureRecognizer(target: self, action: #selector(handleSilentSwipeUp))
+        upSwipe.direction = .up
+        upSwipe.delegate = self
+        view.addGestureRecognizer(upSwipe)
+        swipeUpRecognizer = upSwipe
+
+        let downSwipe = UISwipeGestureRecognizer(target: self, action: #selector(handleSilentSwipeDown))
+        downSwipe.direction = .down
+        downSwipe.delegate = self
+        view.addGestureRecognizer(downSwipe)
+        swipeDownRecognizer = downSwipe
+    }
+
+    @objc private func handleSilentSwipeUp() {
+        guard !isModalOpen, !isControlFocused || suppressNativeControls else { return }
+        triggerSilentSwitch(delta: 1)
+    }
+
+    @objc private func handleSilentSwipeDown() {
+        guard !isModalOpen, !isControlFocused || suppressNativeControls else { return }
+        triggerSilentSwitch(delta: -1)
+    }
+
+    private func triggerSilentSwitch(delta: Int) {
+        suppressNativeControls = true
+        if showsPlaybackControls {
+            showsPlaybackControls = false
+        }
+        onSilentSwitch?(delta)
+    }
+
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === swipeUpRecognizer || gestureRecognizer === swipeDownRecognizer {
+            return !isModalOpen && (!isControlFocused || suppressNativeControls)
+        }
+        return true
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        if gestureRecognizer === swipeUpRecognizer || gestureRecognizer === swipeDownRecognizer {
+            return false
+        }
+        return false
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        if (gestureRecognizer === swipeUpRecognizer || gestureRecognizer === swipeDownRecognizer),
+           otherGestureRecognizer !== swipeUpRecognizer,
+           otherGestureRecognizer !== swipeDownRecognizer,
+           !isModalOpen,
+           (!isControlFocused || suppressNativeControls) {
+            if otherGestureRecognizer is UISwipeGestureRecognizer {
+                return true
+            }
+            let clsName = NSStringFromClass(type(of: otherGestureRecognizer))
+            if clsName.contains("Swipe") || clsName.contains("InfoPanel") {
+                return true
+            }
+        }
+        return false
+    }
 
     private var isControlFocused: Bool {
+        if suppressNativeControls || !showsPlaybackControls { return false }
         guard let focused = UIScreen.main.focusedView else { return false }
         if focused is UIControl { return true }
         let clsName = NSStringFromClass(type(of: focused))
-        if clsName.contains("Transport") || clsName.contains("Button") || clsName.contains("Bar") || clsName.contains("Menu") || clsName.contains("Scrub") {
+        if clsName.contains("Transport") || clsName.contains("Button") || clsName.contains("Bar") || clsName.contains("Menu") || clsName.contains("Scrub") || clsName.contains("InfoPanel") {
             return true
         }
         return false
     }
 
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        if !requiresLinearPlayback, !isControlFocused, let press = presses.first {
-            if press.type == .leftArrow {
-                onQuickSeek?(-1)
+        if !isModalOpen, let press = presses.first {
+            let isChannelKey = (press.type == .pageUp || press.type == .pageDown)
+            let isUpDownArrow = (press.type == .upArrow || press.type == .downArrow)
+            if isChannelKey || (isUpDownArrow && (!isControlFocused || suppressNativeControls)) {
+                let delta = (press.type == .upArrow || press.type == .pageUp) ? 1 : -1
+                swallowedSilentPressTypes.insert(press.type)
+                triggerSilentSwitch(delta: delta)
                 return
-            } else if press.type == .rightArrow {
-                onQuickSeek?(1)
+            }
+
+            if suppressNativeControls && (press.type == .select || press.type == .playPause) {
+                suppressNativeControls = false
+                showsPlaybackControls = true
+                onRestoreNativeControls?()
+                super.pressesBegan(presses, with: event)
                 return
+            }
+
+            if !requiresLinearPlayback && (!isControlFocused || suppressNativeControls) {
+                if press.type == .leftArrow {
+                    onQuickSeek?(-1)
+                    return
+                } else if press.type == .rightArrow {
+                    onQuickSeek?(1)
+                    return
+                }
             }
         }
         super.pressesBegan(presses, with: event)
+    }
+
+    override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        if let press = presses.first, swallowedSilentPressTypes.contains(press.type) {
+            swallowedSilentPressTypes.remove(press.type)
+            return
+        }
+        super.pressesEnded(presses, with: event)
+    }
+
+    override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        if let press = presses.first, swallowedSilentPressTypes.contains(press.type) {
+            swallowedSilentPressTypes.remove(press.type)
+            return
+        }
+        super.pressesCancelled(presses, with: event)
     }
 }
 
 struct TvAVPlayerRepresentable: UIViewControllerRepresentable {
     let player: AVPlayer
     let isLiveStream: Bool
+    let isModalOpen: Bool
+    let suppressNativeControls: Bool
     let availableQualities: [StreamQualityOption]
     let selectedQuality: StreamQualityOption
     let detectedResolutionLabel: String?
@@ -1721,6 +1911,8 @@ struct TvAVPlayerRepresentable: UIViewControllerRepresentable {
     let onOpenCinema1To6Fallback: () -> Void
     let onPrevious: () -> Void
     let onNext: () -> Void
+    let onSilentSwitch: (Int) -> Void
+    let onRestoreNativeControls: () -> Void
     let onQuickSeek: (Int) -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -1730,8 +1922,12 @@ struct TvAVPlayerRepresentable: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> TvSeekableAVPlayerViewController {
         let vc = TvSeekableAVPlayerViewController()
         vc.player = player
-        vc.showsPlaybackControls = true
+        vc.suppressNativeControls = suppressNativeControls
+        vc.showsPlaybackControls = !suppressNativeControls
         vc.requiresLinearPlayback = isLiveStream
+        vc.isModalOpen = isModalOpen
+        vc.onSilentSwitch = onSilentSwitch
+        vc.onRestoreNativeControls = onRestoreNativeControls
         vc.onQuickSeek = onQuickSeek
         applyCustomMenus(to: vc, coordinator: context.coordinator)
         return vc
@@ -1744,6 +1940,16 @@ struct TvAVPlayerRepresentable: UIViewControllerRepresentable {
         if uiViewController.requiresLinearPlayback != isLiveStream {
             uiViewController.requiresLinearPlayback = isLiveStream
         }
+        uiViewController.isModalOpen = isModalOpen
+        if uiViewController.suppressNativeControls != suppressNativeControls {
+            uiViewController.suppressNativeControls = suppressNativeControls
+        }
+        let wantControls = !suppressNativeControls
+        if uiViewController.showsPlaybackControls != wantControls {
+            uiViewController.showsPlaybackControls = wantControls
+        }
+        uiViewController.onSilentSwitch = onSilentSwitch
+        uiViewController.onRestoreNativeControls = onRestoreNativeControls
         uiViewController.onQuickSeek = onQuickSeek
         applyCustomMenus(to: uiViewController, coordinator: context.coordinator)
     }
