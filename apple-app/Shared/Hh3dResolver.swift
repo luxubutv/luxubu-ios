@@ -651,7 +651,7 @@ public final class Hh3dResolver: @unchecked Sendable {
 
         var req = URLRequest(url: url)
         req.timeoutInterval = 12
-        let devId = KeychainStore.shared.deviceId
+        let devId = KeychainStore.shared.getOrCreateDeviceId()
         let tok = await BackendClient.shared.currentToken()
         req.setValue(devId, forHTTPHeaderField: "X-Device")
         if !tok.isEmpty { req.setValue(tok, forHTTPHeaderField: "X-Access-Token") }
@@ -748,7 +748,7 @@ public final class Hh3dResolver: @unchecked Sendable {
 
         var req = URLRequest(url: url)
         req.timeoutInterval = 11
-        let devId = KeychainStore.shared.deviceId
+        let devId = KeychainStore.shared.getOrCreateDeviceId()
         let tok = await BackendClient.shared.currentToken()
         req.setValue(devId, forHTTPHeaderField: "X-Device")
         if !tok.isEmpty { req.setValue(tok, forHTTPHeaderField: "X-Access-Token") }
