@@ -474,7 +474,7 @@ struct CatalogView: View {
         guard !allowed.isEmpty else { return CinemaProviderOption.allOptions }
         let matched = CinemaProviderOption.allOptions.filter { $0.id != "all" && allowed.contains($0.id) }
         if matched.count > 1 {
-            let allLabel = matched.count >= 8 ? "Cả 8 rạp" : "Tất cả (\(matched.count) rạp)"
+            let allLabel = matched.count >= 9 ? "Cả 9 rạp" : "Tất cả (\(matched.count) rạp)"
             return [CinemaProviderOption(id: "all", shortLabel: allLabel, fullLabel: "Tìm \(allLabel)")] + matched
         }
         return matched.isEmpty ? CinemaProviderOption.allOptions : matched

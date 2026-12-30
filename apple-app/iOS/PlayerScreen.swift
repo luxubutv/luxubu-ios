@@ -1854,6 +1854,7 @@ final class NativePlayerController: ObservableObject {
     private var consecutiveFreezeNudges: Int = 0
     private var droppedSegTimestamps: [TimeInterval] = []
     private var embed3dFailoverTask: Task<Void, Never>?
+    private var embed3dNativeHlsWatchdogTask: Task<Void, Never>?
     private var embed3dFailoverRawUrl: String = ""
     private var embed3dTriedServers: Set<String> = []
     private var embed3dFailoverCount: Int = 0
@@ -2641,6 +2642,8 @@ final class NativePlayerController: ObservableObject {
     func loadEmbed3d(rawItemUrl: String, serverType: String, sid: String) async {
         embed3dFailoverTask?.cancel()
         embed3dFailoverTask = nil
+        embed3dNativeHlsWatchdogTask?.cancel()
+        embed3dNativeHlsWatchdogTask = nil
         if embed3dFailoverRawUrl != rawItemUrl {
             embed3dFailoverRawUrl = rawItemUrl
             embed3dTriedServers.removeAll()
@@ -2671,9 +2674,38 @@ final class NativePlayerController: ObservableObject {
             }
             self.selectedAudioTrackId = res.selectedType
             let targetUrl = res.embedUrl.isEmpty ? res.epUrl : res.embedUrl
+            let policy = Hh3dResolver.shared.effectivePlayerPolicy(isNguonc: isNguonc)
+
+            // Layer 1 Remote Override: native_hls jumps straight into AVPlayer via Backend gateway!
+            if policy.embedMode == "native_hls" {
+                let switched = await self.launchEmbedNativeHlsFallback(
+                    isNguonc: isNguonc,
+                    embedUrl: targetUrl,
+                    rawItemUrl: rawItemUrl,
+                    sid: sid
+                )
+                if switched { return }
+            }
+
             self.embed3dUrl = targetUrl
             self.embed3dReloadNonce += 1
             self.errorMessage = nil
+
+            // Layer 3 Automatic Native HLS Watchdog (Cinema 8 NguonC + PHIM TU TIÊN HH3D):
+            // If WebView embed yields no decoded video frame within policy.fallbackTimeoutSec, promote to native AVPlayer!
+            if policy.autoFallbackHls && !targetUrl.isEmpty {
+                let timeoutNs = UInt64(max(5, min(45, policy.fallbackTimeoutSec))) * 1_000_000_000
+                self.embed3dNativeHlsWatchdogTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: timeoutNs)
+                    guard let self, !Task.isCancelled, self.currentSessionId == sid, !self.embed3dHasFrame else { return }
+                    _ = await self.launchEmbedNativeHlsFallback(
+                        isNguonc: isNguonc,
+                        embedUrl: targetUrl,
+                        rawItemUrl: rawItemUrl,
+                        sid: sid
+                    )
+                }
+            }
 
             // Auto-failover watchdog: if embed produces no decoded frame within 8.5s, switch to next healthy server
             if !res.embedUrl.isEmpty && res.servers.count >= 2 && self.embed3dFailoverCount < 2 {
@@ -2718,6 +2750,52 @@ final class NativePlayerController: ObservableObject {
         }
     }
 
+    private func launchEmbedNativeHlsFallback(isNguonc: Bool, embedUrl: String, rawItemUrl: String, sid: String) async -> Bool {
+        guard self.currentSessionId == sid else { return false }
+        let nativeUrl: String?
+        if isNguonc {
+            let activeHost = await BackendClient.shared.currentActiveHost()
+            nativeUrl = Hh3dResolver.shared.buildNguoncHlsFallbackUrl(embedUrl: embedUrl, activeHost: activeHost, proxy: true)
+        } else {
+            let preferDub = (self.currentEpName ?? "").lowercased().contains("thuyết minh")
+                || (self.currentEpName ?? "").lowercased().contains("lồng tiếng")
+            nativeUrl = await Hh3dResolver.shared.resolveHh3dNativeHlsUrl(
+                title: self.currentTitle,
+                epName: self.currentEpName,
+                rawItemUrl: rawItemUrl,
+                preferDub: preferDub
+            )
+        }
+        guard !Task.isCancelled, self.currentSessionId == sid, let target = nativeUrl, !target.isEmpty else {
+            return false
+        }
+        guard let prepared = await LocalProxyServer.shared.preparePlayableURL(
+            rawUrl: target,
+            referer: "",
+            userAgent: Hh3dResolver.userAgent,
+            origin: "",
+            manifestType: "",
+            clearKeyHex: "",
+            sessionId: sid,
+            qualityIndex: nil
+        ) else {
+            return false
+        }
+        guard !Task.isCancelled, self.currentSessionId == sid else { return false }
+        self.embed3dFailoverTask?.cancel()
+        self.embed3dFailoverTask = nil
+        self.embed3dNativeHlsWatchdogTask?.cancel()
+        self.embed3dNativeHlsWatchdogTask = nil
+        self.embed3dUrl = nil
+        self.currentResolvedUrl = prepared.resolvedTargetUrl
+        self.currentIsDash = prepared.isDash
+        self.currentIsHlsHint = true
+        self.isUsingAirPlayUrl = false
+        self.errorMessage = nil
+        self.startAVPlayer(url: prepared.url, forAirPlay: false)
+        return true
+    }
+
     func handleEmbed3dState(
         current: Double,
         duration: Double,
@@ -2738,6 +2816,8 @@ final class NativePlayerController: ObservableObject {
             self.embed3dHasFrame = true
             self.embed3dFailoverTask?.cancel()
             self.embed3dFailoverTask = nil
+            self.embed3dNativeHlsWatchdogTask?.cancel()
+            self.embed3dNativeHlsWatchdogTask = nil
         }
         if videoWidth > 0 || videoHeight > 0 {
             let badge = SubtitleSanitizer.formatResolutionBadge(width: videoWidth, height: videoHeight)
@@ -3253,6 +3333,8 @@ final class NativePlayerController: ObservableObject {
         subtitleLoadTask = nil
         embed3dFailoverTask?.cancel()
         embed3dFailoverTask = nil
+        embed3dNativeHlsWatchdogTask?.cancel()
+        embed3dNativeHlsWatchdogTask = nil
         if isUsingAirPlayUrl {
             LocalProxyServer.shared.stopAirPlayLan()
             isUsingAirPlayUrl = false
@@ -3590,6 +3672,12 @@ struct Embed3dWebView: UIViewRepresentable {
             forMainFrameOnly: false
         )
         ucc.addUserScript(userScript)
+        // Layer 2 Remote Hot-Patch JS (SHA-256 verified from Backend mode=agent, safely isolated)
+        let hotPatch = Hh3dResolver.shared.effectiveAgentPatchJs(isNguonc: isNguonc)
+        if !hotPatch.isEmpty {
+            let wrappedPatch = "try{\n\(hotPatch)\n}catch(_lxbErr){}"
+            ucc.addUserScript(WKUserScript(source: wrappedPatch, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        }
         cfg.userContentController = ucc
 
         let web = WKWebView(frame: .zero, configuration: cfg)
@@ -3677,6 +3765,7 @@ struct Embed3dWebView: UIViewRepresentable {
                 || targetHost.hasSuffix("streamc.xyz")
                 || targetHost.hasSuffix("streamfree.vip")
                 || targetHost.hasSuffix("nguonc.com")
+                || Hh3dResolver.shared.matchesTrustedEmbedHost(url: url, isNguonc: parent.isNguonc)
 
             if isExpectedHost || isRefererHost || isTrustedEmbed {
                 decisionHandler(.allow)
@@ -3705,12 +3794,13 @@ struct Embed3dWebView: UIViewRepresentable {
                 .replacingOccurrences(of: "\"", with: "&quot;")
                 .replacingOccurrences(of: "<", with: "&lt;")
                 .replacingOccurrences(of: ">", with: "&gt;")
+            let refPolicy = Hh3dResolver.shared.effectiveReferrerPolicy(embedUrl: embedUrl, isNguonc: isNguonc)
             let html = """
             <!doctype html><html><head><meta charset="utf-8">
             <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
             <style>html,body,iframe{margin:0;padding:0;width:100%;height:100%;background:#000;border:0;overflow:hidden}</style>
             </head><body>
-            <iframe id="f" src="\(safeSrc)" referrerpolicy="unsafe-url" allowfullscreen allow="autoplay;fullscreen;encrypted-media" playsinline></iframe>
+            <iframe id="f" src="\(safeSrc)" referrerpolicy="\(refPolicy)" allowfullscreen allow="autoplay;fullscreen;encrypted-media" playsinline></iframe>
             </body></html>
             """
             web.loadHTMLString(html, baseURL: baseUrl)

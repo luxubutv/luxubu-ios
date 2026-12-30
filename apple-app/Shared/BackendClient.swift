@@ -32,8 +32,10 @@ public actor BackendClient {
     private var activeHost: String
     private var retryPrimaryAfter: Date = .distantPast
     private var film4kOrigin: String
+    private var film4kForceGateway: Bool
     private var film4kGroupNames: [String: String]
     private var film4kDisplayLimits: [String: Int]
+    private var cinemaOrigins: [String: String]
     private var catalogRevision: String
     private var hasFetchedSources: Bool = false
     private var authorizedSourceIds: Set<String> = []
@@ -70,8 +72,20 @@ public actor BackendClient {
             KeychainStore.shared.savePaidSessionToken(self.sessionToken)
         }
         self.film4kOrigin = KeychainStore.shared.persistedFilm4kOrigin
+        self.film4kForceGateway = KeychainStore.shared.persistedFilm4kForceGateway
         self.film4kGroupNames = KeychainStore.shared.persistedFilm4kGroupNames
         self.film4kDisplayLimits = KeychainStore.shared.persistedFilm4kDisplayLimits
+        var loadedOrigins: [String: String] = [
+            "kk": "https://phimapi.com",
+            "mam": "https://api.mamphim.site",
+            "mamWeb": "https://mamphim.space",
+            "vs": "https://vsmov.com"
+        ]
+        for (k, v) in KeychainStore.shared.persistedCinemaOrigins where (v.hasPrefix("https://") || v.hasPrefix("http://")) {
+            loadedOrigins[k] = v.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        }
+        self.cinemaOrigins = loadedOrigins
+        Hh3dResolver.shared.updateCinemaOrigins(loadedOrigins)
         self.catalogRevision = KeychainStore.shared.catalogRevision
         self.hh3dTicketUrl = KeychainStore.shared.persistedHh3dTicketUrl
         self.nguoncTicketUrl = KeychainStore.shared.persistedNguoncTicketUrl
@@ -93,6 +107,11 @@ public actor BackendClient {
     public func currentActiveHost() -> String { activeHost }
     public func currentServerMode() -> ServerMode { .auto }
     public func currentFilm4kOrigin() -> String { film4kOrigin }
+    public func isFilm4kForceGateway() -> Bool { film4kForceGateway }
+    public func currentCinemaOrigin(_ key: String, fallback: String) -> String {
+        if let v = cinemaOrigins[key], !v.isEmpty { return v }
+        return fallback
+    }
     public func currentFilm4kGroupNames() -> [String: String] { film4kGroupNames }
     public func currentFilm4kDisplayLimits() -> [String: Int] { film4kDisplayLimits }
     public func currentToken() -> String { tokenForHost(activeHost) }
@@ -421,6 +440,26 @@ public actor BackendClient {
                 }
             }
         }
+        if let fg = obj["film4kForceGateway"] as? Bool {
+            if fg != film4kForceGateway {
+                film4kForceGateway = fg
+                KeychainStore.shared.persistedFilm4kForceGateway = fg
+            }
+        }
+        if let coMap = obj["cinemaOrigins"] as? [String: Any] {
+            var nextOrigins = cinemaOrigins
+            for k in ["kk", "mam", "mamWeb", "vs"] {
+                if let s = coMap[k] as? String {
+                    let clean = s.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                    if clean.hasPrefix("https://") || clean.hasPrefix("http://") {
+                        nextOrigins[k] = clean
+                    }
+                }
+            }
+            cinemaOrigins = nextOrigins
+            KeychainStore.shared.persistedCinemaOrigins = nextOrigins
+            Hh3dResolver.shared.updateCinemaOrigins(nextOrigins)
+        }
         if let hh3dCfg = obj["hh3dConfig"] as? [String: Any] {
             Hh3dResolver.shared.updateConfig(hh3dCfg)
         }
@@ -487,10 +526,13 @@ public actor BackendClient {
             else if lowerId.contains("nguonphim") || lowerId.contains("np") { movieProvider = "np" }
             else if lowerId.contains("cobe") { movieProvider = "cobe" }
             else if lowerId.contains("nguonc") { movieProvider = "nguonc" }
+            else if lowerId.contains("cpc") || rawUrl.contains("id=movie-cpc-test") { movieProvider = "cpc" }
 
             var searchUrl: String? = nil
             if let s = item["searchUrl"] as? String, !s.isEmpty {
                 searchUrl = s
+            } else if movieProvider == "cpc" {
+                searchUrl = "https://\(activeHost)/getlink/cpc-search.php"
             } else if ["hihi", "np", "cobe", "film4k"].contains(movieProvider) {
                 searchUrl = "https://\(activeHost)/getlink/extra-search.php?provider=\(movieProvider)"
             }
@@ -573,30 +615,43 @@ public actor BackendClient {
 
     private func fetchFilm4kPlaylistFreshText(source: SourceItem, forceFresh: Bool) async throws -> String {
         let isR2Endpoint = source.url.lowercased().contains("/getlink/film4k-playlist.php")
-        if isR2Endpoint {
+        if film4kForceGateway || isR2Endpoint {
             if let data = try? await fetchBackendOrExternal(rawUrl: source.url, expectM3U: true),
                let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1),
                text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("#EXTM3U") {
                 Self.writeFilm4kDiskCache(text, rev: catalogRevision, origin: film4kOrigin)
                 return text
             }
+            if film4kForceGateway {
+                throw URLError(.cannotLoadFromNetwork)
+            }
             // Automatic fallback to on-device Film4kResolver when R2 playlist endpoint fails!
         }
 
-        let m3u = try await Film4kResolver.shared.buildFullPlaylistM3u(
-            origin: film4kOrigin,
-            customGroupNames: film4kGroupNames,
-            customDisplayLimits: film4kDisplayLimits,
-            backendHost: activeHost,
-            forceFresh: forceFresh
-        )
-        Self.writeFilm4kDiskCache(m3u, rev: catalogRevision, origin: film4kOrigin)
-        let byteCount = m3u.utf8.count
-        let signedUrl = source.url
-        Task(priority: .utility) {
-            await self.sendFilm4kStatsPing(sourceUrl: signedUrl, bytes: byteCount)
+        do {
+            let m3u = try await Film4kResolver.shared.buildFullPlaylistM3u(
+                origin: film4kOrigin,
+                customGroupNames: film4kGroupNames,
+                customDisplayLimits: film4kDisplayLimits,
+                backendHost: activeHost,
+                forceFresh: forceFresh
+            )
+            Self.writeFilm4kDiskCache(m3u, rev: catalogRevision, origin: film4kOrigin)
+            let byteCount = m3u.utf8.count
+            let signedUrl = source.url
+            Task(priority: .utility) {
+                await self.sendFilm4kStatsPing(sourceUrl: signedUrl, bytes: byteCount)
+            }
+            return m3u
+        } catch {
+            let data = try await fetchBackendOrExternal(rawUrl: source.url, expectM3U: true)
+            guard let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1),
+                  text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("#EXTM3U") else {
+                throw error
+            }
+            Self.writeFilm4kDiskCache(text, rev: catalogRevision, origin: film4kOrigin)
+            return text
         }
-        return m3u
     }
 
     // MARK: - Playlist Loading
@@ -707,13 +762,16 @@ public actor BackendClient {
             return try await Hh3dResolver.shared.fetchEpisodes(watchUrl: episodesUrl)
         }
 
-        if let u = URL(string: episodesUrl),
+        if !film4kForceGateway,
+           let u = URL(string: episodesUrl),
            Self.isBackendHost(u.host),
            (u.path == "/getlink/extra-movie.php" || u.path == "/getlink/extra-episodes.php"),
            let comps = URLComponents(url: u, resolvingAgainstBaseURL: false),
            comps.queryItems?.first(where: { $0.name == "provider" })?.value == "film4k",
            let slug = comps.queryItems?.first(where: { $0.name == "slug" })?.value {
-            return try await Film4kResolver.shared.getWatchDetail(origin: film4kOrigin, slug: slug, forceFresh: false)
+            if let detail = try? await Film4kResolver.shared.getWatchDetail(origin: film4kOrigin, slug: slug, forceFresh: false) {
+                return detail
+            }
         }
 
         let data = try await fetchBackendOrExternal(rawUrl: episodesUrl, expectM3U: false)
@@ -764,7 +822,7 @@ public actor BackendClient {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return CinemaSearchResponse(items: [], hasMore: false, failedProviders: []) }
         let p = max(1, page)
-        let allOrder = ["film4k", "kk", "mam", "vs", "hihi", "np", "cobe", "nguonc"]
+        let allOrder = ["film4k", "kk", "mam", "vs", "hihi", "np", "cobe", "nguonc", "cpc"]
         let rap1To6Order = ["kk", "mam", "vs", "hihi", "np", "cobe"]
         let normScope = scope.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let requested: [String]
@@ -866,88 +924,129 @@ public actor BackendClient {
         let p = max(1, page)
         let encQ = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query
 
-        if provider == "kk" {
-            let d = try await fetchPublicJson("https://phimapi.com/v1/api/tim-kiem?keyword=\(encQ)&page=\(p)&limit=24")
-            let data = (d["data"] as? [String: Any]) ?? [:]
-            let cdn = ((data["APP_DOMAIN_CDN_IMAGE"] as? String) ?? "https://phimimg.com").trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            let list = (data["items"] as? [[String: Any]]) ?? []
+        if provider == "cpc" {
+            let urlStr = "https://\(activeHost)/getlink/cpc-search.php?q=\(encQ)&page=\(p)"
+            let data = try await fetchBackendOrExternal(rawUrl: urlStr, expectM3U: false)
+            guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let list = obj["items"] as? [[String: Any]] else {
+                return ([], false)
+            }
             var rows: [ChannelItem] = []
             var seen = Set<String>()
-            for (i, it) in list.enumerated() {
-                let slug = ((it["slug"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            for (i, row) in list.enumerated() {
+                let slug = ((row["slug"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !slug.isEmpty, seen.insert(slug).inserted else { continue }
-                let title = Film4kResolver.pickLocalizedString(it["name"]).isEmpty
-                    ? Film4kResolver.pickLocalizedString(it["origin_name"])
-                    : Film4kResolver.pickLocalizedString(it["name"])
-                let rawPoster = (it["poster_url"] as? String) ?? (it["thumb_url"] as? String) ?? ""
-                let poster = Self.absHttpUrl(rawPoster, base: cdn)
-                let lang = Film4kResolver.pickLocalizedString(it["lang"])
-                let yr = Film4kResolver.pickLocalizedString(it["year"])
-                rows.append(makeSearchChannel(provider: "kk", slug: slug, title: title, poster: poster, lang: lang, year: yr, idx: i))
+                let title = Film4kResolver.pickLocalizedString(row["title"]).isEmpty
+                    ? Film4kResolver.pickLocalizedString(row["name"])
+                    : Film4kResolver.pickLocalizedString(row["title"])
+                let poster = (row["poster"] as? String) ?? (row["logo"] as? String) ?? ""
+                let epCnt = (row["episodesCount"] as? Int) ?? (row["episodesCount"] as? NSNumber)?.intValue ?? 0
+                let epBadge = epCnt > 0 ? "\(epCnt) tập" : ""
+                let badge = epBadge.isEmpty ? "Rạp 9" : "Rạp 9 · \(epBadge)"
+                rows.append(ChannelItem(
+                    id: "srch-cpc-\(i)-\(slug)",
+                    name: title.isEmpty ? slug : title,
+                    url: (row["url"] as? String) ?? "",
+                    logo: poster,
+                    group: badge,
+                    episodesUrl: row["episodesUrl"] as? String,
+                    isInfoCard: false,
+                    searchProvider: "cpc",
+                    searchSlug: slug,
+                    searchBadge: badge
+                ))
             }
-            let pag = ((data["params"] as? [String: Any])?["pagination"] as? [String: Any])
-            let totalPages = (pag?["totalPages"] as? Int) ?? (pag?["totalPages"] as? NSNumber)?.intValue ?? p
-            return (rows, p < totalPages)
+            return (rows, false)
+        }
+
+        if provider == "kk" {
+            let kkOrig = currentCinemaOrigin("kk", fallback: "https://phimapi.com")
+            if let d = try? await fetchPublicJson("\(kkOrig)/v1/api/tim-kiem?keyword=\(encQ)&page=\(p)&limit=24") {
+                let data = (d["data"] as? [String: Any]) ?? [:]
+                let cdn = ((data["APP_DOMAIN_CDN_IMAGE"] as? String) ?? "https://phimimg.com").trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                let list = (data["items"] as? [[String: Any]]) ?? []
+                var rows: [ChannelItem] = []
+                var seen = Set<String>()
+                for (i, it) in list.enumerated() {
+                    let slug = ((it["slug"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !slug.isEmpty, seen.insert(slug).inserted else { continue }
+                    let title = Film4kResolver.pickLocalizedString(it["name"]).isEmpty
+                        ? Film4kResolver.pickLocalizedString(it["origin_name"])
+                        : Film4kResolver.pickLocalizedString(it["name"])
+                    let rawPoster = (it["poster_url"] as? String) ?? (it["thumb_url"] as? String) ?? ""
+                    let poster = Self.absHttpUrl(rawPoster, base: cdn)
+                    let lang = Film4kResolver.pickLocalizedString(it["lang"])
+                    let yr = Film4kResolver.pickLocalizedString(it["year"])
+                    rows.append(makeSearchChannel(provider: "kk", slug: slug, title: title, poster: poster, lang: lang, year: yr, idx: i))
+                }
+                let pag = ((data["params"] as? [String: Any])?["pagination"] as? [String: Any])
+                let totalPages = (pag?["totalPages"] as? Int) ?? (pag?["totalPages"] as? NSNumber)?.intValue ?? p
+                return (rows, p < totalPages)
+            }
         }
 
         if provider == "mam" {
-            let d = try await fetchPublicJson("https://api.mamphim.site/api/v1/movies/filterV2?q=\(encQ)&exclude_status=Upcoming&page=\(p)&limit=24")
-            let res = (d["result"] as? [String: Any]) ?? [:]
-            let list = (res["items"] as? [[String: Any]]) ?? []
-            var rows: [ChannelItem] = []
-            var seen = Set<String>()
-            for (i, it) in list.enumerated() {
-                let slug = ((it["public_id"] as? String) ?? (it["slug"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !slug.isEmpty, seen.insert(slug).inserted else { continue }
-                var poster = (it["poster_url"] as? String) ?? (it["thumb_url"] as? String) ?? ""
-                if let imgs = it["images"] as? [String: Any],
-                   let posters = imgs["posters"] as? [[String: Any]],
-                   let firstPath = posters.first?["path"] as? String, !firstPath.isEmpty {
-                    poster = firstPath
+            let mamOrig = currentCinemaOrigin("mam", fallback: "https://api.mamphim.site")
+            if let d = try? await fetchPublicJson("\(mamOrig)/api/v1/movies/filterV2?q=\(encQ)&exclude_status=Upcoming&page=\(p)&limit=24") {
+                let res = (d["result"] as? [String: Any]) ?? [:]
+                let list = (res["items"] as? [[String: Any]]) ?? []
+                var rows: [ChannelItem] = []
+                var seen = Set<String>()
+                for (i, it) in list.enumerated() {
+                    let slug = ((it["public_id"] as? String) ?? (it["slug"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !slug.isEmpty, seen.insert(slug).inserted else { continue }
+                    var poster = (it["poster_url"] as? String) ?? (it["thumb_url"] as? String) ?? ""
+                    if let imgs = it["images"] as? [String: Any],
+                       let posters = imgs["posters"] as? [[String: Any]],
+                       let firstPath = posters.first?["path"] as? String, !firstPath.isEmpty {
+                        poster = firstPath
+                    }
+                    let title = Film4kResolver.pickLocalizedString(it["title"]).isEmpty
+                        ? Film4kResolver.pickLocalizedString(it["name"])
+                        : Film4kResolver.pickLocalizedString(it["title"])
+                    rows.append(makeSearchChannel(
+                        provider: "mam",
+                        slug: slug,
+                        title: title,
+                        poster: Self.absHttpUrl(poster, base: mamOrig),
+                        lang: Film4kResolver.pickLocalizedString(it["lang"]),
+                        year: Film4kResolver.pickLocalizedString(it["year"]),
+                        idx: i
+                    ))
                 }
-                let title = Film4kResolver.pickLocalizedString(it["title"]).isEmpty
-                    ? Film4kResolver.pickLocalizedString(it["name"])
-                    : Film4kResolver.pickLocalizedString(it["title"])
-                rows.append(makeSearchChannel(
-                    provider: "mam",
-                    slug: slug,
-                    title: title,
-                    poster: Self.absHttpUrl(poster, base: "https://api.mamphim.site"),
-                    lang: Film4kResolver.pickLocalizedString(it["lang"]),
-                    year: Film4kResolver.pickLocalizedString(it["year"]),
-                    idx: i
-                ))
+                let hasMoreFlag = (res["has_more"] as? Bool) ?? false
+                let totalPages = (res["totalPages"] as? Int) ?? (res["total_pages"] as? Int) ?? p
+                return (rows, hasMoreFlag || p < totalPages)
             }
-            let hasMoreFlag = (res["has_more"] as? Bool) ?? false
-            let totalPages = (res["totalPages"] as? Int) ?? (res["total_pages"] as? Int) ?? p
-            return (rows, hasMoreFlag || p < totalPages)
         }
 
         if provider == "vs" {
-            let d = try await fetchPublicJson("https://vsmov.com/api/tim-kiem?keyword=\(encQ)&page=\(p)&limit=24")
-            let list = (d["items"] as? [[String: Any]]) ?? []
-            var rows: [ChannelItem] = []
-            var seen = Set<String>()
-            for (i, it) in list.enumerated() {
-                let slug = ((it["slug"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !slug.isEmpty, seen.insert(slug).inserted else { continue }
-                let rawPoster = (it["poster_url"] as? String) ?? (it["thumb_url"] as? String) ?? (it["poster"] as? String) ?? ""
-                let title = Film4kResolver.pickLocalizedString(it["name"]).isEmpty
-                    ? Film4kResolver.pickLocalizedString(it["title"])
-                    : Film4kResolver.pickLocalizedString(it["name"])
-                rows.append(makeSearchChannel(
-                    provider: "vs",
-                    slug: slug,
-                    title: title,
-                    poster: Self.absHttpUrl(rawPoster, base: "https://vsmov.com"),
-                    lang: Film4kResolver.pickLocalizedString(it["lang"]),
-                    year: Film4kResolver.pickLocalizedString(it["year"]),
-                    idx: i
-                ))
+            let vsOrig = currentCinemaOrigin("vs", fallback: "https://vsmov.com")
+            if let d = try? await fetchPublicJson("\(vsOrig)/api/tim-kiem?keyword=\(encQ)&page=\(p)&limit=24") {
+                let list = (d["items"] as? [[String: Any]]) ?? []
+                var rows: [ChannelItem] = []
+                var seen = Set<String>()
+                for (i, it) in list.enumerated() {
+                    let slug = ((it["slug"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !slug.isEmpty, seen.insert(slug).inserted else { continue }
+                    let rawPoster = (it["poster_url"] as? String) ?? (it["thumb_url"] as? String) ?? (it["poster"] as? String) ?? ""
+                    let title = Film4kResolver.pickLocalizedString(it["name"]).isEmpty
+                        ? Film4kResolver.pickLocalizedString(it["title"])
+                        : Film4kResolver.pickLocalizedString(it["name"])
+                    rows.append(makeSearchChannel(
+                        provider: "vs",
+                        slug: slug,
+                        title: title,
+                        poster: Self.absHttpUrl(rawPoster, base: vsOrig),
+                        lang: Film4kResolver.pickLocalizedString(it["lang"]),
+                        year: Film4kResolver.pickLocalizedString(it["year"]),
+                        idx: i
+                    ))
+                }
+                let pag = d["pagination"] as? [String: Any]
+                let totalPages = (pag?["totalPages"] as? Int) ?? (pag?["totalPages"] as? NSNumber)?.intValue ?? p
+                return (rows, p < totalPages)
             }
-            let pag = d["pagination"] as? [String: Any]
-            let totalPages = (pag?["totalPages"] as? Int) ?? (pag?["totalPages"] as? NSNumber)?.intValue ?? p
-            return (rows, p < totalPages)
         }
 
         if provider == "nguonc" {
@@ -958,7 +1057,7 @@ public actor BackendClient {
             return (rows, false)
         }
 
-        if provider == "film4k" {
+        if provider == "film4k" && !film4kForceGateway {
             if let items = try? await Film4kResolver.shared.search(origin: film4kOrigin, query: query, page: p) {
                 let rows = items.enumerated().map { idx, it in
                     makeSearchChannel(provider: "film4k", slug: it.slug, title: it.name, poster: it.poster, lang: it.lang, year: it.year, idx: idx)
@@ -1019,34 +1118,50 @@ public actor BackendClient {
             return try await Hh3dResolver.shared.fetchNguoncEpisodes(watchUrl: "https://nguonc.luxubu.local/watch?menu=search&slug=\(enc)")
         }
 
+        if prov == "cpc" {
+            let enc = slug.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? slug
+            let epUrl = (ch.episodesUrl?.contains("/getlink/cpc-episodes.php") == true)
+                ? (ch.episodesUrl ?? "https://\(activeHost)/getlink/cpc-episodes.php?slug=\(enc)")
+                : "https://\(activeHost)/getlink/cpc-episodes.php?slug=\(enc)"
+            return try await fetchEpisodes(episodesUrl: epUrl)
+        }
+
         if prov == "film4k" {
-            return try await Film4kResolver.shared.getWatchDetail(origin: film4kOrigin, slug: slug, forceFresh: false)
+            if !film4kForceGateway, let detail = try? await Film4kResolver.shared.getWatchDetail(origin: film4kOrigin, slug: slug, forceFresh: false) {
+                return detail
+            }
+            let enc = slug.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? slug
+            return try await fetchEpisodes(episodesUrl: "https://\(activeHost)/getlink/extra-episodes.php?provider=film4k&slug=\(enc)")
         }
 
         if prov == "kk" {
+            let kkOrig = currentCinemaOrigin("kk", fallback: "https://phimapi.com")
             let enc = slug.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? slug
-            let d = try await fetchPublicJson("https://phimapi.com/phim/\(enc)", timeout: 15)
-            var eps: [EpisodeItem] = []
-            let groups = (d["episodes"] as? [[String: Any]]) ?? []
-            for (i, grp) in groups.enumerated() {
-                let srv = ((grp["server_name"] as? String) ?? "Server \(i + 1)").trimmingCharacters(in: .whitespaces)
-                let sdata = (grp["server_data"] as? [[String: Any]]) ?? []
-                for (j, it) in sdata.enumerated() {
-                    let u = ((it["link_m3u8"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard u.lowercased().hasPrefix("http") else { continue }
-                    let epName = ((it["name"] as? String) ?? "Tập \(j + 1)").trimmingCharacters(in: .whitespaces)
-                    let display = groups.count > 1 ? "\(epName) · \(srv)" : epName
-                    eps.append(EpisodeItem(id: "kk-\(i)-\(j)", name: display, server: srv, url: u))
+            if let d = try? await fetchPublicJson("\(kkOrig)/phim/\(enc)", timeout: 15) {
+                var eps: [EpisodeItem] = []
+                let groups = (d["episodes"] as? [[String: Any]]) ?? []
+                for (i, grp) in groups.enumerated() {
+                    let srv = ((grp["server_name"] as? String) ?? "Server \(i + 1)").trimmingCharacters(in: .whitespaces)
+                    let sdata = (grp["server_data"] as? [[String: Any]]) ?? []
+                    for (j, it) in sdata.enumerated() {
+                        let u = ((it["link_m3u8"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard u.lowercased().hasPrefix("http") else { continue }
+                        let epName = ((it["name"] as? String) ?? "Tập \(j + 1)").trimmingCharacters(in: .whitespaces)
+                        let display = groups.count > 1 ? "\(epName) · \(srv)" : epName
+                        eps.append(EpisodeItem(id: "kk-\(i)-\(j)", name: display, server: srv, url: u))
+                    }
+                }
+                if !eps.isEmpty {
+                    let movie = d["movie"] as? [String: Any]
+                    let title = (movie?["name"] as? String) ?? ch.name
+                    let poster = (movie?["poster_url"] as? String) ?? (movie?["thumb_url"] as? String) ?? ch.logo
+                    return WatchFilmDetail(title: title, poster: poster, episodes: eps, firstUrl: eps[0].url)
                 }
             }
-            guard !eps.isEmpty else { throw URLError(.resourceUnavailable) }
-            let movie = d["movie"] as? [String: Any]
-            let title = (movie?["name"] as? String) ?? ch.name
-            let poster = (movie?["poster_url"] as? String) ?? (movie?["thumb_url"] as? String) ?? ch.logo
-            return WatchFilmDetail(title: title, poster: poster, episodes: eps, firstUrl: eps[0].url)
         }
 
         if prov == "mam" {
+            let mamOrig = currentCinemaOrigin("mam", fallback: "https://api.mamphim.site")
             let versions = [(1, "Vietsub"), (2, "Thuyết minh"), (3, "Lồng tiếng")]
             var eps: [EpisodeItem] = []
             var seenUrls = Set<String>()
@@ -1063,7 +1178,7 @@ public actor BackendClient {
                     if !seenStep.insert(sk).inserted { break }
                     let enc = slug.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? slug
                     let q = "id=\(enc)&ver=\(ver)" + (season > 0 ? "&season=\(season)&episode=\(number)" : "")
-                    guard let url = URL(string: "https://api.mamphim.site/api/v1/player/embed?\(q)") else { break }
+                    guard let url = URL(string: "\(mamOrig)/api/v1/player/embed?\(q)") else { break }
                     var req = URLRequest(url: url)
                     req.timeoutInterval = 12
                     req.setValue(Film4kResolver.browserUA, forHTTPHeaderField: "User-Agent")
@@ -1108,8 +1223,9 @@ public actor BackendClient {
                 }
                 if eps.count >= 2 { break }
             }
-            guard !eps.isEmpty else { throw URLError(.resourceUnavailable) }
-            return WatchFilmDetail(title: ch.name, poster: ch.logo, episodes: eps, firstUrl: eps[0].url)
+            if !eps.isEmpty {
+                return WatchFilmDetail(title: ch.name, poster: ch.logo, episodes: eps, firstUrl: eps[0].url)
+            }
         }
 
         if prov == "vs" {

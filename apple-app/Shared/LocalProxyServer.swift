@@ -1077,38 +1077,42 @@ public final class LocalProxyServer: @unchecked Sendable {
             }
 
             // 5. Direct Film4k intercept (/getlink/extra-play.m3u8?provider=film4k&slug=...)
+            // Respects Admin remote film4kForceGateway kill-switch & auto-falls back to Backend gateway on direct failure!
             if let u = URL(string: targetUrl),
                BackendClient.isBackendHost(u.host),
                u.path == "/getlink/extra-play.m3u8",
                let qComps = URLComponents(url: u, resolvingAgainstBaseURL: false),
                qComps.queryItems?.first(where: { $0.name == "provider" })?.value == "film4k",
-               let slug = qComps.queryItems?.first(where: { $0.name == "slug" })?.value {
+               let slug = qComps.queryItems?.first(where: { $0.name == "slug" })?.value,
+               !(await BackendClient.shared.isFilm4kForceGateway()) {
                 if qualityIndex == nil && targetHeight == nil {
                     Film4kResolver.clearVideoTimeline()
                 }
                 let ep = qComps.queryItems?.first(where: { $0.name == "ep" })?.value ?? "first"
                 let f4kOrigin = await BackendClient.shared.currentFilm4kOrigin()
-                let resolved = try await Film4kResolver.shared.resolveFilteredMasterM3u8(origin: f4kOrigin, slug: slug, ep: ep)
-                let processed = processMasterQualities(manifest: resolved.manifest, sessionId: sessionId, qualityIndex: qualityIndex, targetHeight: targetHeight)
-                emitSubtitlesIfMaster(
-                    manifest: processed,
-                    baseUrl: resolved.finalUrl,
-                    referer: "\(f4kOrigin)/",
-                    origin: f4kOrigin,
-                    userAgent: Film4kResolver.browserUA,
-                    sessionId: sessionId
-                )
-                let rewritten = rewriteHlsPlaylist(
-                    processed,
-                    baseUrl: resolved.finalUrl,
-                    referer: "\(f4kOrigin)/",
-                    userAgent: Film4kResolver.browserUA,
-                    origin: f4kOrigin,
-                    proxyOrigin: proxyOrigin
-                )
-                let body = Data(rewritten.utf8)
-                sendPacket(fd: fd, status: 200, statusText: "OK", contentType: "application/vnd.apple.mpegurl; charset=utf-8", body: method == "HEAD" ? Data() : body, explicitContentLength: body.count)
-                return
+                if let resolved = try? await Film4kResolver.shared.resolveFilteredMasterM3u8(origin: f4kOrigin, slug: slug, ep: ep) {
+                    let processed = processMasterQualities(manifest: resolved.manifest, sessionId: sessionId, qualityIndex: qualityIndex, targetHeight: targetHeight)
+                    emitSubtitlesIfMaster(
+                        manifest: processed,
+                        baseUrl: resolved.finalUrl,
+                        referer: "\(f4kOrigin)/",
+                        origin: f4kOrigin,
+                        userAgent: Film4kResolver.browserUA,
+                        sessionId: sessionId
+                    )
+                    let rewritten = rewriteHlsPlaylist(
+                        processed,
+                        baseUrl: resolved.finalUrl,
+                        referer: "\(f4kOrigin)/",
+                        userAgent: Film4kResolver.browserUA,
+                        origin: f4kOrigin,
+                        proxyOrigin: proxyOrigin
+                    )
+                    let body = Data(rewritten.utf8)
+                    sendPacket(fd: fd, status: 200, statusText: "OK", contentType: "application/vnd.apple.mpegurl; charset=utf-8", body: method == "HEAD" ? Data() : body, explicitContentLength: body.count)
+                    return
+                }
+                // Direct Film4k failed -> fall through cleanly to Backend Worker gateway!
             }
 
             // 6. Direct Ok.ru highlight intercept (/hl?id=...)

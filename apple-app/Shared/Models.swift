@@ -171,6 +171,12 @@ public struct SourceItem: Identifiable, Hashable, Codable, Sendable {
         let lu = url.lowercased()
         return lid == "movie-nguonc-test" || lu.contains("id=movie-nguonc-test") || movieProvider.lowercased() == "nguonc"
     }
+
+    public var isCpc: Bool {
+        let lid = id.lowercased()
+        let lu = url.lowercased()
+        return lid == "movie-cpc-test" || lu.contains("id=movie-cpc-test") || movieProvider.lowercased() == "cpc"
+    }
 }
 
 public struct ChannelItem: Identifiable, Hashable, Codable, Sendable {
@@ -281,7 +287,7 @@ public struct CinemaProviderOption: Identifiable, Hashable, Sendable {
     public let fullLabel: String
 
     public static let allOptions: [CinemaProviderOption] = [
-        CinemaProviderOption(id: "all", shortLabel: "Cả 8 rạp", fullLabel: "Tìm cả 8 rạp"),
+        CinemaProviderOption(id: "all", shortLabel: "Cả 9 rạp", fullLabel: "Tìm cả 9 rạp"),
         CinemaProviderOption(id: "kk", shortLabel: "Rạp 1", fullLabel: "Rạp 1 (KKPhim)"),
         CinemaProviderOption(id: "mam", shortLabel: "Rạp 2", fullLabel: "Rạp 2 (Mầm Phim)"),
         CinemaProviderOption(id: "vs", shortLabel: "Rạp 3", fullLabel: "Rạp 3 (VSMOV)"),
@@ -289,7 +295,8 @@ public struct CinemaProviderOption: Identifiable, Hashable, Sendable {
         CinemaProviderOption(id: "np", shortLabel: "Rạp 5", fullLabel: "Rạp 5"),
         CinemaProviderOption(id: "cobe", shortLabel: "Rạp 6", fullLabel: "Rạp 6 (Cô Bé Phim)"),
         CinemaProviderOption(id: "film4k", shortLabel: "Rạp 7", fullLabel: "Rạp 7 (Film4k)"),
-        CinemaProviderOption(id: "nguonc", shortLabel: "Rạp 8", fullLabel: "Rạp 8")
+        CinemaProviderOption(id: "nguonc", shortLabel: "Rạp 8", fullLabel: "Rạp 8"),
+        CinemaProviderOption(id: "cpc", shortLabel: "Rạp 9", fullLabel: "Rạp 9 (Phim 3D CPC)")
     ]
 
     public static func shortName(for provider: String) -> String {
@@ -302,6 +309,7 @@ public struct CinemaProviderOption: Identifiable, Hashable, Sendable {
         case "cobe": return "Rạp 6"
         case "film4k": return "Rạp 7"
         case "nguonc": return "Rạp 8"
+        case "cpc": return "Rạp 9"
         case "hh3d": return "Hoạt Hình 3D"
         default: return "Rạp phim"
         }

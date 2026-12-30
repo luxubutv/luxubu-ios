@@ -864,9 +864,51 @@ final class TvNativePlayerController: ObservableObject {
                             return
                         }
                     }
-                    // Direct-HLS Cross-Resolver fallback (phimapi.com / ophim1.com) when embed is JS-only on Apple TV
+                    // Tier 2 (Apple TV Native HLS via Backend Gateway):
+                    // - Cinema 8 (NguonC): decrypts StreamC R25 AES-GCM & streams via /getlink/nguonc-fallback.php?mode=hls&proxy=1
+                    // - PHIM TU TIÊN (HH3D): resolves direct HLS via /getlink/hh3d-fallback.php?mode=direct
                     let preferDub = (episodeName ?? "").lowercased().contains("thuyết minh")
                         || (episodeName ?? "").lowercased().contains("lồng tiếng")
+                    let gatewayNativeHls: String?
+                    if isNguonc && !res.embedUrl.isEmpty {
+                        let activeHost = await BackendClient.shared.currentActiveHost()
+                        gatewayNativeHls = Hh3dResolver.shared.buildNguoncHlsFallbackUrl(
+                            embedUrl: res.embedUrl,
+                            activeHost: activeHost,
+                            proxy: true
+                        )
+                    } else if !isNguonc {
+                        gatewayNativeHls = await Hh3dResolver.shared.resolveHh3dNativeHlsUrl(
+                            title: title,
+                            epName: episodeName,
+                            rawItemUrl: rawUrl,
+                            preferDub: preferDub
+                        )
+                    } else {
+                        gatewayNativeHls = nil
+                    }
+                    if let gwHls = gatewayNativeHls, !gwHls.isEmpty {
+                        guard !Task.isCancelled, self.currentSessionId == sid else { return }
+                        if let prepared = await LocalProxyServer.shared.preparePlayableURL(
+                            rawUrl: gwHls,
+                            referer: "",
+                            userAgent: Hh3dResolver.userAgent,
+                            origin: "",
+                            sessionId: sid,
+                            qualityIndex: nil
+                        ) {
+                            guard !Task.isCancelled, self.currentSessionId == sid else { return }
+                            self.currentReferer = ""
+                            self.currentUserAgent = Hh3dResolver.userAgent
+                            self.currentResolvedUrl = prepared.resolvedTargetUrl
+                            self.currentIsDash = prepared.isDash
+                            self.currentIsHlsHint = true
+                            self.startAVPlayer(url: prepared.url)
+                            return
+                        }
+                    }
+
+                    // Tier 3: Direct-HLS Cross-Resolver fallback (phimapi.com / ophim1.com)
                     if let crossHls = await Hh3dResolver.shared.resolveDirectHlsCrossFallback(
                         title: title,
                         epName: episodeName,

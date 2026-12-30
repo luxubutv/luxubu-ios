@@ -1,4 +1,38 @@
 import Foundation
+import CryptoKit
+
+public struct Hh3dRemotePlayerPolicy: Codable, Sendable {
+    public var embedMode: String
+    public var referrerPolicy: String
+    public var embedHostPatterns: [String]
+    public var autoFallbackHls: Bool
+    public var fallbackTimeoutSec: Int
+    public var agentPatchVersion: String
+    public var agentPatchSha256: String
+    public var agentPatchJs: String
+
+    public static let defaultHh3d = Hh3dRemotePlayerPolicy(
+        embedMode: "iframe_html",
+        referrerPolicy: "unsafe-url",
+        embedHostPatterns: ["streamfree.vip"],
+        autoFallbackHls: true,
+        fallbackTimeoutSec: 14,
+        agentPatchVersion: "",
+        agentPatchSha256: "",
+        agentPatchJs: ""
+    )
+
+    public static let defaultNguonc = Hh3dRemotePlayerPolicy(
+        embedMode: "iframe_script",
+        referrerPolicy: "origin",
+        embedHostPatterns: ["streamc.xyz"],
+        autoFallbackHls: true,
+        fallbackTimeoutSec: 14,
+        agentPatchVersion: "",
+        agentPatchSha256: "",
+        agentPatchJs: ""
+    )
+}
 
 public struct Hh3dServerOption: Identifiable, Hashable, Sendable {
     public let id: String
@@ -433,6 +467,18 @@ public final class Hh3dResolver: @unchecked Sendable {
     private var _blockedEmbedPatterns: [String] = ["streamfree.vip/embed/vt/"]
     private static let kBlockedServerPatternsKey = "lxb_hh3d_blocked_server_patterns_v1"
     private static let kBlockedEmbedPatternsKey = "lxb_hh3d_blocked_embed_patterns_v1"
+    private static let kHh3dPolicyKey = "lxb_hh3d_player_policy_v1"
+    private static let kNguoncPolicyKey = "lxb_nguonc_player_policy_v1"
+    private var _hh3dPolicy: Hh3dRemotePlayerPolicy = .defaultHh3d
+    private var _nguoncPolicy: Hh3dRemotePlayerPolicy = .defaultNguonc
+    private var _cinemaOrigins: [String: String] = [
+        "kk": "https://phimapi.com",
+        "mam": "https://api.mamphim.site",
+        "mamWeb": "https://mamphim.space",
+        "vs": "https://vsmov.com"
+    ]
+    private var _fetchingHh3dAgentSha: String = ""
+    private var _fetchingNguoncAgentSha: String = ""
     private var _nguoncOrigin: String
     private var _nguoncTicketUrl: String
     // Movie-keyed LRU cache (up to 32 movies, unlimited episodes per movie so 400-714+ ep series never evict Ep 1/2/3!)
@@ -458,13 +504,265 @@ public final class Hh3dResolver: @unchecked Sendable {
         if let savedEmb = UserDefaults.standard.stringArray(forKey: Self.kBlockedEmbedPatternsKey), !savedEmb.isEmpty {
             self._blockedEmbedPatterns = Array(savedEmb.prefix(20))
         }
+        if let rawH = UserDefaults.standard.data(forKey: Self.kHh3dPolicyKey),
+           let decH = try? JSONDecoder().decode(Hh3dRemotePlayerPolicy.self, from: rawH) {
+            self._hh3dPolicy = decH
+        }
+        if let rawN = UserDefaults.standard.data(forKey: Self.kNguoncPolicyKey),
+           let decN = try? JSONDecoder().decode(Hh3dRemotePlayerPolicy.self, from: rawN) {
+            self._nguoncPolicy = decN
+        }
+        let savedOrigins = KeychainStore.shared.persistedCinemaOrigins
+        for (k, v) in savedOrigins where (v.hasPrefix("https://") || v.hasPrefix("http://")) {
+            self._cinemaOrigins[k] = v.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        }
     }
 
-    // MARK: - Direct Top-Level Embed Helpers (streamc.xyz / NguonC)
+    // MARK: - 3-Layer Remote Player Policy (Cinema 8 NguonC + PHIM TU TIÊN HH3D)
 
     public static func isDirectTopLevelEmbed(embedUrl: String, isNguonc: Bool) -> Bool {
-        if isNguonc { return true }
-        return embedUrl.lowercased().contains("streamc.xyz")
+        let treatAsNguonc = isNguonc || embedUrl.lowercased().contains("streamc.xyz")
+        return Hh3dResolver.shared.effectivePlayerPolicy(isNguonc: treatAsNguonc).embedMode == "direct_top"
+    }
+
+    public func effectivePlayerPolicy(isNguonc: Bool) -> Hh3dRemotePlayerPolicy {
+        lock.lock(); defer { lock.unlock() }
+        return isNguonc ? _nguoncPolicy : _hh3dPolicy
+    }
+
+    public func isNativeHlsForced(isNguonc: Bool) -> Bool {
+        effectivePlayerPolicy(isNguonc: isNguonc).embedMode == "native_hls"
+    }
+
+    public func effectiveReferrerPolicy(embedUrl: String, isNguonc: Bool) -> String {
+        let treatAsNguonc = isNguonc || embedUrl.lowercased().contains("streamc.xyz")
+        let rp = effectivePlayerPolicy(isNguonc: treatAsNguonc).referrerPolicy
+        return rp.isEmpty ? (treatAsNguonc ? "origin" : "unsafe-url") : rp
+    }
+
+    public func effectiveAgentPatchJs(isNguonc: Bool) -> String {
+        let pol = effectivePlayerPolicy(isNguonc: isNguonc)
+        guard !pol.agentPatchJs.isEmpty, !pol.agentPatchSha256.isEmpty else { return "" }
+        let digest = SHA256.hash(data: Data(pol.agentPatchJs.utf8))
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        return hex.caseInsensitiveCompare(pol.agentPatchSha256) == .orderedSame ? pol.agentPatchJs : ""
+    }
+
+    public func matchesTrustedEmbedHost(url: URL, isNguonc: Bool) -> Bool {
+        let host = (url.host ?? "").lowercased()
+        guard !host.isEmpty else { return false }
+        let pol = effectivePlayerPolicy(isNguonc: isNguonc)
+        for pat in pol.embedHostPatterns {
+            let clean = pat.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !clean.isEmpty && (host == clean || host.hasSuffix("." + clean) || host.contains(clean)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    public func updateCinemaOrigins(_ map: [String: String]) {
+        lock.lock()
+        for (k, v) in map {
+            let clean = v.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if clean.hasPrefix("https://") || clean.hasPrefix("http://") {
+                _cinemaOrigins[k] = clean
+            }
+        }
+        lock.unlock()
+    }
+
+    public func currentCinemaOrigin(_ key: String, fallback: String) -> String {
+        lock.lock(); defer { lock.unlock() }
+        if let v = _cinemaOrigins[key], !v.isEmpty { return v }
+        return fallback
+    }
+
+    private func parsePolicy(_ raw: [String: Any], defaults: Hh3dRemotePlayerPolicy, previous: Hh3dRemotePlayerPolicy) -> Hh3dRemotePlayerPolicy {
+        var out = defaults
+        if let em = (raw["embedMode"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           ["iframe_html", "iframe_script", "direct_top", "native_hls"].contains(em) {
+            out.embedMode = em
+        }
+        if let rp = (raw["referrerPolicy"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           ["origin", "unsafe-url", "no-referrer", "strict-origin-when-cross-origin"].contains(rp) {
+            out.referrerPolicy = rp
+        }
+        if let pats = raw["embedHostPatterns"] as? [Any] {
+            let clean = pats.compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty }
+            if !clean.isEmpty { out.embedHostPatterns = Array(clean.prefix(16)) }
+        }
+        if let af = raw["autoFallbackHls"] as? Bool {
+            out.autoFallbackHls = af
+        }
+        if let ts = (raw["fallbackTimeoutSec"] as? Int) ?? (raw["fallbackTimeoutSec"] as? NSNumber)?.intValue {
+            out.fallbackTimeoutSec = max(5, min(45, ts))
+        }
+        let ver = ((raw["agentPatchVersion"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let sha = ((raw["agentPatchSha256"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        out.agentPatchVersion = ver
+        out.agentPatchSha256 = sha
+        if !sha.isEmpty && sha == previous.agentPatchSha256 && !previous.agentPatchJs.isEmpty {
+            out.agentPatchJs = previous.agentPatchJs
+        } else {
+            out.agentPatchJs = ""
+        }
+        return out
+    }
+
+    private func scheduleAgentPatchFetchIfNeeded(isNguonc: Bool) {
+        lock.lock()
+        let pol = isNguonc ? _nguoncPolicy : _hh3dPolicy
+        let ticket = isNguonc ? _nguoncTicketUrl : _ticketUrl
+        let expectedSha = pol.agentPatchSha256
+        let alreadyHave = !expectedSha.isEmpty && !pol.agentPatchJs.isEmpty
+        let inFlightSha = isNguonc ? _fetchingNguoncAgentSha : _fetchingHh3dAgentSha
+        if expectedSha.count != 64 || alreadyHave || inFlightSha == expectedSha || ticket.isEmpty {
+            lock.unlock()
+            return
+        }
+        if isNguonc { _fetchingNguoncAgentSha = expectedSha } else { _fetchingHh3dAgentSha = expectedSha }
+        lock.unlock()
+
+        Task(priority: .utility) {
+            await self.fetchAndVerifyAgentPatch(isNguonc: isNguonc, expectedSha: expectedSha, ticketUrl: ticket)
+        }
+    }
+
+    private func fetchAndVerifyAgentPatch(isNguonc: Bool, expectedSha: String, ticketUrl: String) async {
+        defer {
+            lock.lock()
+            if isNguonc {
+                if _fetchingNguoncAgentSha == expectedSha { _fetchingNguoncAgentSha = "" }
+            } else {
+                if _fetchingHh3dAgentSha == expectedSha { _fetchingHh3dAgentSha = "" }
+            }
+            lock.unlock()
+        }
+        guard var comps = URLComponents(string: ticketUrl),
+              let existing = comps.queryItems,
+              existing.contains(where: { $0.name == "sig" }) else { return }
+        comps.path = isNguonc ? "/getlink/nguonc-fallback.php" : "/getlink/hh3d-fallback.php"
+        var items = existing
+        items.append(URLQueryItem(name: "mode", value: "agent"))
+        comps.queryItems = items
+        guard let url = comps.url else { return }
+
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 12
+        let devId = KeychainStore.shared.deviceId
+        let tok = await BackendClient.shared.currentToken()
+        req.setValue(devId, forHTTPHeaderField: "X-Device")
+        if !tok.isEmpty { req.setValue(tok, forHTTPHeaderField: "X-Access-Token") }
+        AppProofSigner.shared.sign(request: &req, deviceId: devId)
+
+        guard let (data, resp) = try? await session.data(for: req),
+              let http = resp as? HTTPURLResponse, http.statusCode == 200,
+              data.count > 0 && data.count <= 65_536,
+              let js = String(data: data, encoding: .utf8) else { return }
+
+        let digest = SHA256.hash(data: Data(js.utf8))
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        guard hex.caseInsensitiveCompare(expectedSha) == .orderedSame else { return }
+
+        lock.lock()
+        if isNguonc {
+            if _nguoncPolicy.agentPatchSha256 == expectedSha {
+                _nguoncPolicy.agentPatchJs = js
+                if let enc = try? JSONEncoder().encode(_nguoncPolicy) {
+                    UserDefaults.standard.set(enc, forKey: Self.kNguoncPolicyKey)
+                }
+            }
+        } else {
+            if _hh3dPolicy.agentPatchSha256 == expectedSha {
+                _hh3dPolicy.agentPatchJs = js
+                if let enc = try? JSONEncoder().encode(_hh3dPolicy) {
+                    UserDefaults.standard.set(enc, forKey: Self.kHh3dPolicyKey)
+                }
+            }
+        }
+        lock.unlock()
+    }
+
+    public func buildNguoncHlsFallbackUrl(embedUrl: String, activeHost: String, proxy: Bool = true) -> String? {
+        let cleanEmbed = embedUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanEmbed.isEmpty else { return nil }
+        lock.lock()
+        let ticket = _nguoncTicketUrl.isEmpty ? _ticketUrl : _nguoncTicketUrl
+        lock.unlock()
+        if !ticket.isEmpty,
+           var comps = URLComponents(string: ticket),
+           let existing = comps.queryItems,
+           existing.contains(where: { $0.name == "sig" }) {
+            comps.path = "/getlink/nguonc-fallback.php"
+            var items = existing
+            items.append(URLQueryItem(name: "mode", value: "hls"))
+            items.append(URLQueryItem(name: "embed", value: cleanEmbed))
+            if proxy { items.append(URLQueryItem(name: "proxy", value: "1")) }
+            comps.queryItems = items
+            if let s = comps.string { return s }
+        }
+        let host = activeHost.isEmpty ? BackendClient.primaryHost : activeHost
+        var comps = URLComponents()
+        comps.scheme = "https"
+        comps.host = host
+        comps.path = "/getlink/nguonc-fallback.php"
+        var items = [
+            URLQueryItem(name: "mode", value: "hls"),
+            URLQueryItem(name: "embed", value: cleanEmbed)
+        ]
+        if proxy { items.append(URLQueryItem(name: "proxy", value: "1")) }
+        comps.queryItems = items
+        return comps.string
+    }
+
+    public func resolveHh3dNativeHlsUrl(title: String, epName: String?, rawItemUrl: String, preferDub: Bool = false) async -> String? {
+        let query = SubtitleSanitizer.extractFallbackSearchQuery(title)
+        let epNum = Self.extractEpisodeNumber(epName: epName, rawUrl: rawItemUrl)
+        lock.lock()
+        let ticket = _ticketUrl
+        lock.unlock()
+
+        let activeHost = await BackendClient.shared.currentActiveHost()
+        var comps: URLComponents
+        if !ticket.isEmpty, let tc = URLComponents(string: ticket), (tc.queryItems ?? []).contains(where: { $0.name == "sig" }) {
+            comps = tc
+        } else {
+            comps = URLComponents()
+            comps.scheme = "https"
+            comps.host = activeHost.isEmpty ? BackendClient.primaryHost : activeHost
+            comps.queryItems = []
+        }
+        comps.path = "/getlink/hh3d-fallback.php"
+        var items = comps.queryItems ?? []
+        items.append(URLQueryItem(name: "mode", value: "direct"))
+        if !query.isEmpty { items.append(URLQueryItem(name: "title", value: query)) }
+        if let n = epNum {
+            let epStr = (abs(n - n.rounded()) < 0.001) ? String(Int(n.rounded())) : String(n)
+            items.append(URLQueryItem(name: "ep", value: epStr))
+        }
+        items.append(URLQueryItem(name: "dub", value: preferDub ? "1" : "0"))
+        comps.queryItems = items
+        guard let url = comps.url else { return nil }
+
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 11
+        let devId = KeychainStore.shared.deviceId
+        let tok = await BackendClient.shared.currentToken()
+        req.setValue(devId, forHTTPHeaderField: "X-Device")
+        if !tok.isEmpty { req.setValue(tok, forHTTPHeaderField: "X-Access-Token") }
+        AppProofSigner.shared.sign(request: &req, deviceId: devId)
+
+        guard let (data, resp) = try? await session.data(for: req),
+              let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              (obj["ok"] as? Bool) == true,
+              let directUrl = (obj["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              directUrl.lowercased().hasPrefix("http") else {
+            return nil
+        }
+        return directUrl
     }
 
     public static func buildDirectAnchorHostHtml(embedUrl: String) -> String {
@@ -499,6 +797,7 @@ public final class Hh3dResolver: @unchecked Sendable {
         _ticketUrl = valid
         lock.unlock()
         KeychainStore.shared.persistedHh3dTicketUrl = valid
+        scheduleAgentPatchFetchIfNeeded(isNguonc: false)
     }
 
     public func updateConfig(_ cfg: [String: Any]?) {
@@ -506,6 +805,13 @@ public final class Hh3dResolver: @unchecked Sendable {
         lock.lock()
         if let fg = cfg["forceGateway"] as? Bool {
             _forceGateway = fg
+        }
+        if let rawPol = cfg["playerPolicy"] as? [String: Any] {
+            let nextPol = parsePolicy(rawPol, defaults: .defaultHh3d, previous: _hh3dPolicy)
+            _hh3dPolicy = nextPol
+            if let enc = try? JSONEncoder().encode(nextPol) {
+                UserDefaults.standard.set(enc, forKey: Self.kHh3dPolicyKey)
+            }
         }
         if let rawSrv = cfg["blockedServerPatterns"] as? [Any] {
             let parsed = rawSrv.compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
@@ -526,6 +832,7 @@ public final class Hh3dResolver: @unchecked Sendable {
             }
         }
         lock.unlock()
+        scheduleAgentPatchFetchIfNeeded(isNguonc: false)
 
         guard let rawSites = cfg["sites"] as? [[String: Any]] else { return }
         var nextSites: [Hh3dSiteInfo] = []
@@ -570,16 +877,32 @@ public final class Hh3dResolver: @unchecked Sendable {
         _nguoncTicketUrl = valid
         lock.unlock()
         KeychainStore.shared.persistedNguoncTicketUrl = valid
+        scheduleAgentPatchFetchIfNeeded(isNguonc: true)
     }
 
     public func updateNguoncConfig(_ cfg: [String: Any]?) {
-        guard let cfg, let orig = cfg["origin"] as? String else { return }
-        let clean = orig.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard clean.hasPrefix("https://") || clean.hasPrefix("http://") else { return }
+        guard let cfg else { return }
+        var changedOrigin: String? = nil
         lock.lock()
-        _nguoncOrigin = clean
+        if let orig = cfg["origin"] as? String {
+            let clean = orig.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if clean.hasPrefix("https://") || clean.hasPrefix("http://") {
+                _nguoncOrigin = clean
+                changedOrigin = clean
+            }
+        }
+        if let rawPol = cfg["playerPolicy"] as? [String: Any] {
+            let nextPol = parsePolicy(rawPol, defaults: .defaultNguonc, previous: _nguoncPolicy)
+            _nguoncPolicy = nextPol
+            if let enc = try? JSONEncoder().encode(nextPol) {
+                UserDefaults.standard.set(enc, forKey: Self.kNguoncPolicyKey)
+            }
+        }
         lock.unlock()
-        KeychainStore.shared.persistedNguoncOrigin = clean
+        if let clean = changedOrigin {
+            KeychainStore.shared.persistedNguoncOrigin = clean
+        }
+        scheduleAgentPatchFetchIfNeeded(isNguonc: true)
     }
 
     public func currentNguoncOrigin() -> String {
@@ -1738,8 +2061,9 @@ public final class Hh3dResolver: @unchecked Sendable {
         let wantedEp = Self.extractEpisodeNumber(epName: epName, rawUrl: rawItemUrl)
 
         let encodedQ = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query
+        let kkOrig = currentCinemaOrigin("kk", fallback: "https://phimapi.com")
         let searchEndpoints = [
-            ("https://phimapi.com/v1/api/tim-kiem?keyword=\(encodedQ)&limit=6", "https://phimapi.com/phim/"),
+            ("\(kkOrig)/v1/api/tim-kiem?keyword=\(encodedQ)&limit=6", "\(kkOrig)/phim/"),
             ("https://ophim1.com/v1/api/tim-kiem?keyword=\(encodedQ)&limit=6", "https://ophim1.com/phim/")
         ]
 

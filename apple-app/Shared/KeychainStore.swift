@@ -555,6 +555,34 @@ public final class KeychainStore: @unchecked Sendable {
         }
     }
 
+    public var persistedFilm4kForceGateway: Bool {
+        get {
+            lock.lock(); defer { lock.unlock() }
+            return defaults.bool(forKey: "lxb_film4k_force_gateway_v1")
+        }
+        set {
+            lock.lock(); defer { lock.unlock() }
+            defaults.set(newValue, forKey: "lxb_film4k_force_gateway_v1")
+        }
+    }
+
+    public var persistedCinemaOrigins: [String: String] {
+        get {
+            lock.lock(); defer { lock.unlock() }
+            guard let data = defaults.data(forKey: "lxb_cinema_origins_v1"),
+                  let dict = try? JSONDecoder().decode([String: String].self, from: data) else {
+                return [:]
+            }
+            return dict
+        }
+        set {
+            lock.lock(); defer { lock.unlock() }
+            if let encoded = try? JSONEncoder().encode(newValue) {
+                defaults.set(encoded, forKey: "lxb_cinema_origins_v1")
+            }
+        }
+    }
+
     public var persistedFilm4kGroupNames: [String: String] {
         get {
             lock.lock(); defer { lock.unlock() }
