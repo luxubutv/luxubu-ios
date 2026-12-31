@@ -1654,6 +1654,12 @@ public final class LocalProxyServer: @unchecked Sendable {
             if !BackendClient.isBackendHost(next.url?.host) {
                 next.setValue(nil, forHTTPHeaderField: "X-Device")
                 next.setValue(nil, forHTTPHeaderField: "X-Access-Token")
+                next.setValue(nil, forHTTPHeaderField: "X-App-Key")
+                next.setValue(nil, forHTTPHeaderField: "X-App-Ts")
+                next.setValue(nil, forHTTPHeaderField: "X-App-Pkg")
+                next.setValue(nil, forHTTPHeaderField: "X-App-Ver")
+                next.setValue(nil, forHTTPHeaderField: "X-App-Shell")
+                next.setValue(nil, forHTTPHeaderField: "X-App-Proof")
             }
             completionHandler(next)
         }
@@ -2652,10 +2658,16 @@ public final class LocalProxyServer: @unchecked Sendable {
                     next.setValue(ori, forHTTPHeaderField: "Origin")
                 }
             }
-            // Never leak X-Device / X-Access-Token to external third-party streaming CDNs!
+            // Never leak X-Device / X-Access-Token / X-App-* proof headers to external third-party streaming CDNs!
             if !BackendClient.isBackendHost(next.url?.host) {
                 next.setValue(nil, forHTTPHeaderField: "X-Device")
                 next.setValue(nil, forHTTPHeaderField: "X-Access-Token")
+                next.setValue(nil, forHTTPHeaderField: "X-App-Key")
+                next.setValue(nil, forHTTPHeaderField: "X-App-Ts")
+                next.setValue(nil, forHTTPHeaderField: "X-App-Pkg")
+                next.setValue(nil, forHTTPHeaderField: "X-App-Ver")
+                next.setValue(nil, forHTTPHeaderField: "X-App-Shell")
+                next.setValue(nil, forHTTPHeaderField: "X-App-Proof")
             }
             completionHandler(next)
         }
